@@ -1,0 +1,387 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex
+
+import (
+	"net/netip"
+	"time"
+	"unsafe"
+
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/uring"
+)
+
+// DatagramPath identifies a UDP peer and optional local source/interface.
+// Peer must have an IP address and nonzero port. Local may be unspecified;
+// Interface selects an interface or IPv6 scope by index. Address zones must be
+// empty. ECN contains the two ECN bits (0 through 3), without DSCP bits.
+type DatagramPath struct {
+	Peer      netip.AddrPort
+	Local     netip.Addr
+	Interface uint32
+	ECN       uint8
+}
+
+// DatagramInfo preserves receive metadata. ObservedAt is the local CQE
+// observation time, not a kernel receive timestamp. LocalKnown and ECNKnown
+// distinguish absent control data from zero-valued facts. Truncated means
+// payload bytes were discarded; ControlTruncated means ancillary data was lost.
+type DatagramInfo struct {
+	DatagramPath
+	ObservedAt                  time.Time
+	LocalKnown, ECNKnown        bool
+	Truncated, ControlTruncated bool
+}
+
+// DatagramOptions provisions one UDP host before activation. Zero counts use
+// 8 receive slots, 32 output records, and 1500 bytes per packet. MaxPacket may
+// be at most 65535. Callbacks run on the runtime owner and must not block.
+// OnReceipt is for queued sends; OnAttempt and OnWritable require Attempts.
+type DatagramOptions struct {
+	Receives, Records, MaxPacket int
+	// Attempts selects TrySubmit instead of the queued TrySend writer.
+	Attempts   bool
+	OnPacket   func(PacketView)
+	OnReceipt  func(PacketReceipt)
+	OnAttempt  func(PacketAttempt)
+	OnWritable func(PacketWait, error)
+	OnError    func(error)
+}
+
+// Datagrams owns one UDP socket and bounded packet storage on a Runtime owner.
+// Mount Middleware before NewRuntime, then transfer a bound socket with BindFD.
+// It preserves datagram boundaries and never invokes Handler.HandleData.
+// A socket is not a protocol connection; protocol identity and reliability
+// belong to the caller. All operations are owner-goroutine only.
+type Datagrams struct {
+	options                              DatagramOptions
+	runtime                              *Runtime
+	inputs                               []packetInput
+	records                              []packetRecord
+	fd                                   int32
+	family                               int
+	local                                netip.AddrPort
+	bound, closing                       bool
+	free, head, tail                     int
+	outstanding                          int
+	rxSlot                               int
+	rxToken, txToken, rxCancel, txCancel takt.Token
+	rxPoll, txPoll                       bool
+	rxCancelRequested, txCancelRequested bool
+	rxRetired, txRetired                 *uring.ExtSQE
+	txCancelWanted                       bool
+	waitKind                             PacketWaitKind
+	waitGeneration, txWaitGeneration     uint64
+	dispatchDepth                        int
+}
+
+type packetRecord struct {
+	buffer             packetBuffer
+	generation         uint64
+	phase              uint8
+	size, length, next int
+	path               DatagramPath
+	result             DatagramResult
+	publishedAt        time.Time
+	targetErr          error
+}
+
+type packetInput struct {
+	buffer                       packetBuffer
+	generation                   uint64
+	length                       int
+	info                         DatagramInfo
+	delivering, retained, issued bool
+}
+
+// NewDatagrams allocates all packet backing before activation. A Datagrams
+// instance can bind only one Runtime and one socket during its lifetime.
+func NewDatagrams(o DatagramOptions) (*Datagrams, error) {
+	if o.Receives == 0 {
+		o.Receives = 8
+	}
+	if o.Records == 0 {
+		o.Records = 32
+	}
+	if o.MaxPacket == 0 {
+		o.MaxPacket = 1500
+	}
+	if o.Receives < 1 || o.Records < 1 || o.MaxPacket < 1 || o.MaxPacket > 65535 ||
+		o.Attempts && o.OnReceipt != nil || !o.Attempts && (o.OnAttempt != nil || o.OnWritable != nil) ||
+		!policyAllocationFits(o.Receives, unsafe.Sizeof(packetInput{})) ||
+		!policyAllocationFits(o.Records, unsafe.Sizeof(packetRecord{})) ||
+		!policyAllocationFits(o.Receives, uintptr(o.MaxPacket)) ||
+		!policyAllocationFits(o.Records, uintptr(o.MaxPacket)) {
+		return nil, ErrInvalidParam
+	}
+	p := &Datagrams{options: o, fd: -1, head: -1, tail: -1, rxSlot: -1,
+		inputs: make([]packetInput, o.Receives), records: make([]packetRecord, o.Records)}
+	in, out := make([]byte, o.Receives*o.MaxPacket), make([]byte, o.Records*o.MaxPacket)
+	for i := range p.inputs {
+		p.inputs[i].buffer.data = in[i*o.MaxPacket : (i+1)*o.MaxPacket : (i+1)*o.MaxPacket]
+	}
+	for i := range p.records {
+		p.records[i].buffer.data = out[i*o.MaxPacket : (i+1)*o.MaxPacket : (i+1)*o.MaxPacket]
+		p.records[i].next = i + 1
+	}
+	p.records[len(p.records)-1].next = -1
+	return p, nil
+}
+
+// Middleware registers this host's service and mandatory shutdown independently
+// of optional Handler delivery. It does not change downstream event order.
+func (p *Datagrams) Middleware() Middleware {
+	return func(next Handler) Handler { return newServiceHandler(next, p) }
+}
+
+func (p *Datagrams) boundRuntime() *Runtime { return p.runtime }
+func (p *Datagrams) runtimeFixed()          {}
+func (p *Datagrams) bindRuntime(r *Runtime) { p.runtime = r; r.datagrams = append(r.datagrams, p) }
+
+// LocalAddr returns the bound socket address. Received destination addresses
+// for wildcard sockets are carried by PacketView.Info instead.
+func (p *Datagrams) LocalAddr() netip.AddrPort { return p.local }
+
+// Close rejects further admission and requests retirement. Continue Runtime
+// polling (or Shutdown) and return all drafts, records, receipts and input loans.
+// Close does not promise that kernel requests have terminated. It is idempotent.
+func (p *Datagrams) Close() { p.closing = true }
+
+// Retired reports complete settlement, including caller-held capabilities.
+// Physical socket closure can precede return of packet loans and receipts.
+func (p *Datagrams) Retired() bool {
+	if !p.closing || p.fd >= 0 || p.rxToken != 0 || p.txToken != 0 || p.rxCancel != 0 || p.txCancel != 0 || p.outstanding != 0 || p.dispatchDepth != 0 {
+		return false
+	}
+	for i := range p.inputs {
+		if p.inputs[i].retained {
+			return false
+		}
+	}
+	return true
+}
+
+// Borrow reserves a writable output record. Capacity pressure returns
+// ErrWouldBlock without transferring or consuming any caller resource.
+func (p *Datagrams) Borrow(size int) (PacketDraft, error) {
+	if !p.bound || p.closing || p.runtime.isStopping() {
+		return PacketDraft{}, ErrClosed
+	}
+	if size < 0 || size > p.options.MaxPacket {
+		return PacketDraft{}, ErrInvalidParam
+	}
+	if p.free < 0 {
+		return PacketDraft{}, ErrWouldBlock
+	}
+	i := p.free
+	r := &p.records[i]
+	p.free = r.next
+	if r.generation == ^uint64(0) {
+		return PacketDraft{}, ErrWouldBlock
+	}
+	r.generation++
+	r.phase, r.size, r.length, r.next = frameDraft, size, 0, -1
+	r.result = DatagramResult{}
+	p.outstanding++
+	return PacketDraft{p, i, r.generation}, nil
+}
+
+// PacketDraft is a writable packet reservation. Commit consumes it; Abort
+// returns it. Copies are aliases, not additional reservations.
+type PacketDraft struct {
+	owner      *Datagrams
+	slot       int
+	generation uint64
+}
+
+func (d PacketDraft) lookup(phase uint8) *packetRecord {
+	if d.owner == nil {
+		return nil
+	}
+	r := &d.owner.records[d.slot]
+	if r.generation != d.generation || r.phase != phase {
+		return nil
+	}
+	return r
+}
+
+// Bytes returns writable storage clipped to the reserved size.
+func (d PacketDraft) Bytes() []byte {
+	if r := d.lookup(frameDraft); r != nil {
+		return r.buffer.data[:r.size:r.size]
+	}
+	return nil
+}
+
+// Commit seals one atomic datagram and its path. Empty datagrams are valid.
+// Rejection leaves the draft writable; success invalidates all writable views.
+func (d PacketDraft) Commit(length int, path DatagramPath) (Packet, error) {
+	r := d.lookup(frameDraft)
+	if r == nil {
+		return Packet{}, ErrClosed
+	}
+	if length < 0 || length > r.size || !d.owner.validPath(path) {
+		return Packet{}, ErrInvalidParam
+	}
+	r.length, r.path, r.phase = length, path, frameSealed
+	return Packet(d), nil
+}
+
+// Abort returns an uncommitted reservation, including after Close.
+func (d PacketDraft) Abort() error {
+	if d.lookup(frameDraft) == nil {
+		return ErrClosed
+	}
+	d.owner.returnRecord(d.slot)
+	return nil
+}
+
+// Packet is a sealed datagram. Successful TrySend or TrySubmit consumes it;
+// rejection leaves it retryable or returnable. Its backing must remain immutable.
+type Packet PacketDraft
+
+// Return releases a packet that has not been accepted.
+func (p Packet) Return() error {
+	d := PacketDraft(p)
+	if d.lookup(frameSealed) == nil {
+		return ErrClosed
+	}
+	d.owner.returnRecord(d.slot)
+	return nil
+}
+
+// TrySend atomically accepts a sealed packet from this host. Accepted packets
+// retain FIFO order, including across EAGAIN. A short send is a failed datagram;
+// its suffix is never resubmitted. Success is not peer acknowledgment.
+func (p *Datagrams) TrySend(packet Packet) (PacketReceipt, error) {
+	d := PacketDraft(packet)
+	if d.owner != p || p.options.Attempts {
+		return PacketReceipt{}, ErrInvalidParam
+	}
+	r := d.lookup(frameSealed)
+	if r == nil || p.closing || p.runtime.isStopping() {
+		return PacketReceipt{}, ErrClosed
+	}
+	r.phase = frameQueued
+	if p.tail < 0 {
+		p.head = d.slot
+	} else {
+		p.records[p.tail].next = d.slot
+	}
+	p.tail = d.slot
+	return PacketReceipt(d), nil
+}
+
+// DatagramResult separates the local outcome from backing release. ObservedAt
+// is the target CQE observation time, not a network transmission timestamp.
+// As with SendResult, late positive target progress may increase Written after
+// Close fixes Done/Err, until Released is true.
+type DatagramResult struct {
+	SendResult
+	ObservedAt time.Time
+}
+
+// PacketReceipt owns observation and return of an accepted output record.
+type PacketReceipt PacketDraft
+
+// Observe returns the current result, or false for an invalidated receipt.
+func (p PacketReceipt) Observe() (DatagramResult, bool) {
+	d := PacketDraft(p)
+	r := d.lookup(frameQueued)
+	if r == nil {
+		r = d.lookup(frameReceipt)
+	}
+	if r == nil {
+		return DatagramResult{}, false
+	}
+	return r.result, true
+}
+
+// Return releases a terminal receipt and its reserved packet capacity.
+// Before target release it returns ErrWouldBlock without changing ownership.
+func (p PacketReceipt) Return() error {
+	d := PacketDraft(p)
+	if r := d.lookup(frameQueued); r != nil {
+		return ErrWouldBlock
+	}
+	if d.lookup(frameReceipt) == nil {
+		return ErrClosed
+	}
+	d.owner.returnRecord(d.slot)
+	return nil
+}
+
+func (p *Datagrams) returnRecord(i int) {
+	r := &p.records[i]
+	r.phase, r.next = 0, p.free
+	p.free = i
+	p.outstanding--
+}
+
+// PacketView is a callback-scoped input borrow. Retain it before returning from
+// OnPacket to preserve its payload and ancillary backing. Do not mutate either.
+type PacketView struct {
+	owner      *Datagrams
+	slot       int
+	generation uint64
+}
+
+// Bytes returns the received payload, including an empty slice for an empty packet.
+func (v PacketView) Bytes() []byte {
+	b := &v.owner.inputs[v.slot]
+	return b.buffer.data[:b.length:b.length]
+}
+
+// Control returns the raw ancillary bytes, with capacity clipped to length.
+func (v PacketView) Control() []byte {
+	b := &v.owner.inputs[v.slot].buffer
+	n := min(int(b.msg.Controllen), len(b.control))
+	return b.control[:n:n]
+}
+
+// Info returns the received address, ECN, truncation and observation facts.
+func (v PacketView) Info() DatagramInfo { return v.owner.inputs[v.slot].info }
+
+// Retain holds this input slot and all metadata until PacketLoan.Return.
+// At most one loan may be issued for each callback, including after its return.
+func (v PacketView) Retain() (PacketLoan, error) {
+	if v.owner == nil {
+		return PacketLoan{}, ErrClosed
+	}
+	b := &v.owner.inputs[v.slot]
+	if b.generation != v.generation || !b.delivering {
+		return PacketLoan{}, ErrClosed
+	}
+	if b.issued {
+		return PacketLoan{}, ErrWouldBlock
+	}
+	b.issued, b.retained = true, true
+	return PacketLoan(v), nil
+}
+
+// PacketLoan retains one packet and its control metadata. Copies are aliases.
+type PacketLoan PacketView
+
+// View returns the retained borrow while the loan remains valid.
+func (l PacketLoan) View() (PacketView, bool) {
+	v := PacketView(l)
+	if v.owner == nil {
+		return PacketView{}, false
+	}
+	b := &v.owner.inputs[v.slot]
+	return v, b.generation == v.generation && b.retained
+}
+
+// Return releases the input slot. Duplicate or stale returns fail with ErrClosed.
+func (l PacketLoan) Return() error {
+	v, ok := l.View()
+	if !ok {
+		return ErrClosed
+	}
+	v.owner.inputs[v.slot].retained = false
+	return nil
+}

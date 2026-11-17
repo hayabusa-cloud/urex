@@ -1,0 +1,2362 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+// Refactored from code.hybscloud.com/sox.
+
+package urex
+
+import (
+	"context"
+	"errors"
+	"net"
+	"time"
+	"unsafe"
+
+	"code.hybscloud.com/iofd"
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/sock"
+	"code.hybscloud.com/spin"
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
+)
+
+const (
+	stopDrainTimeout = time.Second
+
+	// DefaultMaxPendingSendBytes bounds copied outbound data retained for one
+	// connection, including the send currently in flight.
+	DefaultMaxPendingSendBytes = 1 << 20
+
+	// DefaultMaxPendingSends bounds logical outbound messages retained for one
+	// connection, including the send currently in flight.
+	DefaultMaxPendingSends = 256
+)
+
+type runtimeRouteKind uint8
+
+const (
+	runtimeRouteAccept runtimeRouteKind = iota + 1
+	runtimeRouteRecv
+	runtimeRouteSend
+	runtimeRouteConnect
+	runtimeRouteTimerRead
+	runtimeRouteCancel
+)
+
+type runtimeCompletionRoute struct {
+	kind          runtimeRouteKind
+	fd            int32
+	readBuffer    *byte // Traced receive backing until the target's terminal CQE.
+	cancelTarget  takt.Token
+	retiredTarget *uring.ExtSQE // Target identity held until its cancel CQE.
+}
+
+// RuntimeOptions configures a [Runtime].
+type RuntimeOptions struct {
+	// Policy optionally binds bounded admission, typed local state, budgets
+	// and deadlines to this owner. Construct it with NewPolicy. Existing
+	// Handler middleware remains ordered independently of mandatory policy.
+	Policy RuntimePolicy
+	// Framed selects native bounded BinaryStream I/O. It requires Policy with
+	// matching resident capacity; raw Send and HandleData are replaced by the
+	// typed Framed output and chunk capabilities.
+	Framed *Framed
+	// Stream selects bounded raw byte I/O. It requires Policy with matching
+	// resident capacity and is mutually exclusive with Framed.
+	Stream *ByteStream
+
+	// MaxCompletions is the maximum CQEs polled per iteration.
+	MaxCompletions int
+
+	// ReadBufferSize is the per-connection receive buffer size in bytes.
+	// NewRuntime aligns it to the smallest fitting iobuf tier size via
+	// [AlignBufferSize].
+	ReadBufferSize int
+
+	// ListenBacklog is the TCP listen backlog.
+	ListenBacklog int
+
+	// MaxConnections is the requested number of pre-allocated read-buffer
+	// slots. The underlying [ReadPool] rounds this value up to a power of two,
+	// and pool exhaustion falls back to an owned allocation. This option is
+	// not a connection-admission limit; use [MaxConnectionsMiddleware] for
+	// that policy. Zero disables pooling.
+	MaxConnections int
+
+	// MaxPendingSendBytes is the maximum copied outbound payload retained for
+	// one connection. An arena of this size is allocated at connection admission
+	// and retained until retirement. Non-positive values use
+	// DefaultMaxPendingSendBytes.
+	MaxPendingSendBytes int
+
+	// MaxPendingSends is the maximum number of logical sends retained for one
+	// connection. The record ring is allocated at connection admission and
+	// reused for every send. Non-positive values use DefaultMaxPendingSends.
+	MaxPendingSends int
+
+	// Options are passed through to uring.New.
+	Options []func(*uring.Options)
+}
+
+// DefaultRuntimeOptions returns sensible defaults.
+// ReadBufferSize is set to the medium iobuf tier (8 KiB).
+func DefaultRuntimeOptions() RuntimeOptions {
+	return RuntimeOptions{
+		MaxCompletions:      defaultMaxCompletions,
+		ReadBufferSize:      AlignBufferSize(4096),
+		ListenBacklog:       128,
+		MaxPendingSendBytes: DefaultMaxPendingSendBytes,
+		MaxPendingSends:     DefaultMaxPendingSends,
+	}
+}
+
+// Runtime is the policyful io_uring-backed event loop above [Backend].
+// It manages listeners, connections, timers, and dispatches events to a
+// [Handler] through the standard ServeMux/Middleware pipeline.
+// Completion routes are stored in an internally sharded token table owned by
+// the event-loop goroutine.
+// When configured with MaxConnections, connection read buffers are
+// drawn from a pre-allocated code.hybscloud.com/iobuf pool.
+// Call Runtime methods and handle its callbacks on the same goroutine;
+// Runtime is not safe for concurrent use.
+type Runtime struct {
+	backend              *Backend
+	ring                 *uring.Uring
+	handler              Handler
+	opts                 RuntimeOptions
+	boundNodes           map[runtimeNodeID]struct{}
+	connFinalizers       []ConnFinalizer
+	disconnectFinalizers []connDisconnectFinalizer
+	closeFinalizers      []connCloseFinalizer
+	drivers              []*Driver
+	datagrams            []*Datagrams
+	packetRoutes         *tokenRouteTable[packetRoute]
+
+	routes              *tokenRouteTable[runtimeCompletionRoute]
+	connBufs            map[Conn][]byte
+	closing             map[Conn]struct{}
+	reading             map[Conn]struct{}
+	sends               map[Conn]*connSendState
+	listeners           map[Listener]struct{}
+	pendingConns        map[Conn]struct{}
+	pendingConnectAddrs map[Conn]*net.TCPAddr
+	pendingConnectRetry map[Conn]struct{}
+	pendingSubmit       map[Conn]struct{}
+	pendingRecv         map[Conn]struct{}
+	pendingAccept       map[Listener]struct{}
+	pendingTimer        map[int]struct{}
+	retiringTimers      map[int]struct{}
+	cancelRequested     map[takt.Token]struct{}
+	readPool            *ReadPool
+	timers              *timerState
+	nextSendReceipt     sendReceipt
+	writtenCompletion   sendCompletionIdentity
+
+	// Internal test hooks. Production runtimes leave these nil.
+	acceptStarter    func(Listener) error
+	connectStarter   func(Conn) error
+	recvStarter      func(Conn) error
+	sendStarter      func(Conn) error
+	closeStarter     func(Conn) error
+	timerReadStarter func(*timerEntry) error
+	cancelStarter    func(takt.Token) (takt.Token, error)
+	idleWait         func(*runtimeWait)
+
+	ctx            context.Context
+	cancel         context.CancelFunc
+	dispatchActive bool
+	// stopRequested defers handler-initiated shutdown until the outer runtime
+	// dispatch has finished its callbacks.
+	stopRequested  bool
+	shutdownActive bool
+	stopped        bool
+	// stopComplete distinguishes a terminally released runtime from a stop
+	// request whose bounded route drain must be retried.
+	stopComplete bool
+}
+
+// NewRuntime creates a Runtime with the given handler and options.
+// The uring ring is created and started internally. Built-in runtime-aware
+// handlers and middlewares in the supplied handler graph are bound to the new
+// Runtime before the constructor returns. Callers must eventually call
+// [Runtime.Stop] to release listeners, timers, connection state, and the
+// underlying ring. NewRuntime returns [ErrInvalidHandlerGraph] before creating
+// the ring when a handler node is a typed nil value or a custom child
+// container lacks stable typed pointer identity. [ErrHandlerBound] rejects a
+// node already bound to another runtime, even after that runtime stops. The
+// entire graph is checked before any binding changes. Custom [RuntimeBinder]
+// implementations must expose their owner through BoundRuntime. Reachable
+// [ConnFinalizer] instances are registered for mandatory connection cleanup.
+// A nil Handler uses [NoopHandler].
+func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
+	if handler == nil {
+		handler = NoopHandler{}
+	}
+	if err := validateRuntimeGraph(handler); err != nil {
+		return nil, err
+	}
+	if opts.Stream != nil {
+		if opts.Framed != nil || opts.Stream.storage == nil {
+			return nil, ErrInvalidParam
+		}
+		opts.Framed = opts.Stream.storage
+	}
+	if opts.Policy != nil {
+		p := opts.Policy.policyState()
+		if p == nil || len(p.slots) == 0 {
+			return nil, ErrInvalidParam
+		}
+		if p.runtime != nil {
+			return nil, ErrHandlerBound
+		}
+	}
+	if f := opts.Framed; f != nil {
+		if opts.Policy == nil || len(f.conns) != len(opts.Policy.policyState().slots) {
+			return nil, ErrInvalidParam
+		}
+		if f.runtime != nil {
+			return nil, ErrHandlerBound
+		}
+		if f.options.Messages > 0 {
+			p := opts.Policy.policyState()
+			ordinary := 0
+			for _, claim := range p.claims {
+				if !claim.control {
+					ordinary++
+				}
+			}
+			minimum := Resources{Bytes: f.options.InputBlocks * 8192, Blocks: f.options.InputBlocks,
+				Requests: 2, Records: 1, Spans: inputEnvelope(f.options.MaxMessage), Waiters: 1}
+			if !minimum.fits(p.budget.sub(p.controlReserve)) || ordinary < 2 || p.controlFree < 0 ||
+				!(Resources{Requests: 2}).fits(p.controlReserve) ||
+				!policyAllocationFits(3*len(p.slots), unsafe.Sizeof(policyDeadline{})) {
+				return nil, ErrInvalidParam
+			}
+		}
+	}
+	if opts.MaxCompletions < 1 {
+		opts.MaxCompletions = defaultMaxCompletions
+	}
+	if opts.ReadBufferSize < 1 {
+		opts.ReadBufferSize = AlignBufferSize(4096)
+	} else {
+		opts.ReadBufferSize = AlignBufferSize(opts.ReadBufferSize)
+	}
+	if opts.ListenBacklog < 1 {
+		opts.ListenBacklog = 128
+	}
+	if opts.MaxPendingSendBytes < 1 {
+		opts.MaxPendingSendBytes = DefaultMaxPendingSendBytes
+	}
+	if opts.MaxPendingSends < 1 {
+		opts.MaxPendingSends = DefaultMaxPendingSends
+	}
+
+	backend, err := NewBackend(runtimeBackendOptions(opts))
+	if err != nil {
+		return nil, err
+	}
+	ring := backend.Ring()
+
+	rt := &Runtime{
+		backend:             backend,
+		ring:                ring,
+		handler:             handler,
+		opts:                opts,
+		routes:              newTokenRouteTable[runtimeCompletionRoute](),
+		connBufs:            make(map[Conn][]byte),
+		closing:             make(map[Conn]struct{}),
+		reading:             make(map[Conn]struct{}),
+		sends:               make(map[Conn]*connSendState),
+		listeners:           make(map[Listener]struct{}),
+		pendingConns:        make(map[Conn]struct{}),
+		pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+		pendingConnectRetry: make(map[Conn]struct{}),
+		pendingSubmit:       make(map[Conn]struct{}),
+		pendingRecv:         make(map[Conn]struct{}),
+		pendingAccept:       make(map[Listener]struct{}),
+		pendingTimer:        make(map[int]struct{}),
+		retiringTimers:      make(map[int]struct{}),
+		cancelRequested:     make(map[takt.Token]struct{}),
+		timers:              newTimerState(),
+	}
+
+	if opts.MaxConnections > 0 {
+		tier := TierByBufSize(opts.ReadBufferSize)
+		rt.readPool = NewReadPool(opts.MaxConnections, tier)
+	}
+	bindRuntimeGraph(handler, rt)
+	if len(rt.datagrams) > 0 {
+		rt.packetRoutes = newBoundedTokenRouteTable[packetRoute](4 * len(rt.datagrams))
+	}
+	if opts.Policy != nil {
+		opts.Policy.policyState().runtime = rt
+	}
+	if opts.Framed != nil {
+		opts.Framed.runtime = rt
+		if opts.Framed.options.AssemblyTimeout > 0 {
+			opts.Policy.policyState().assemblyDeadlines()
+		}
+		rt.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4*len(opts.Framed.conns) + 2)
+		// Provision owner maps before the first native receive or cancellation.
+		n := max(9, 2*len(opts.Framed.conns))
+		rt.connBufs = make(map[Conn][]byte, n)
+		rt.sends = make(map[Conn]*connSendState, n)
+		rt.reading = make(map[Conn]struct{}, n)
+		rt.closing = make(map[Conn]struct{}, n)
+		rt.cancelRequested = make(map[takt.Token]struct{}, 2*n)
+	}
+
+	return rt, nil
+}
+
+func runtimeBackendOptions(opts RuntimeOptions) BackendOptions {
+	return BackendOptions{
+		MaxCompletions: opts.MaxCompletions,
+		Options:        opts.Options,
+	}
+}
+
+// Ring returns the underlying Uring instance for advanced use. Runtime owns
+// this ring; callers should release it through [Runtime.Stop], not by stopping
+// the returned ring directly.
+func (r *Runtime) Ring() *uring.Uring { return r.ring }
+
+// Listen creates a TCP listener on the given network and address,
+// then starts multishot accept. The network must be "tcp", "tcp4", or "tcp6".
+//
+// Returns ErrClosed if the Runtime is stopping or stopped. May be called
+// before [Runtime.Start]; in that case multishot accept is armed under
+// context.Background and HandleListen also fires under context.Background
+// (see [Runtime.ListenFD]).
+func (r *Runtime) Listen(network, address string) error {
+	if r.opts.Framed != nil && len(r.listeners) != 0 {
+		return ErrInvalidParam
+	}
+	if r.isStopping() {
+		return ErrClosed
+	}
+	addr, err := net.ResolveTCPAddr(network, address)
+	if err != nil {
+		return err
+	}
+
+	isIPv6 := normalizeListenTCPAddr(network, addr)
+	s, err := sock.NewNetTCPSocket(isIPv6)
+	if err != nil {
+		return err
+	}
+
+	if err := sock.SetReuseAddr(s.FD(), true); err != nil {
+		s.Close()
+		return err
+	}
+
+	sa := sock.TCPAddrToSockaddr(addr)
+	if sa == nil {
+		s.Close()
+		return ErrInvalidParam
+	}
+	if err := s.Bind(sa); err != nil {
+		s.Close()
+		return err
+	}
+
+	if err := s.Listen(r.opts.ListenBacklog); err != nil {
+		s.Close()
+		return err
+	}
+
+	fd := s.FD().Raw()
+	if err := r.ListenFD(fd); err != nil {
+		s.Close()
+		return err
+	}
+	return nil
+}
+
+func normalizeListenTCPAddr(network string, addr *net.TCPAddr) bool {
+	if len(addr.IP) == 0 {
+		if network == "tcp4" {
+			addr.IP = net.IPv4zero
+		} else {
+			addr.IP = net.IPv6unspecified
+		}
+	}
+	return addr.IP.To4() == nil
+}
+
+// ListenFD starts accepting connections on an already-listening socket fd.
+// On success, Runtime takes ownership, makes fd non-blocking, and closes it
+// when the listener retires. The caller must not close or perform independent
+// I/O on the transferred descriptor. [ErrDrainTimeout] retains that ownership;
+// retry shutdown on the same goroutine. Terminal shutdown closes fd rather
+// than returning an open descriptor to the caller. If setup fails, Runtime
+// restores the original blocking mode and does not take ownership. ListenFD
+// invokes HandleListen synchronously, using context.Background before Start.
+// Callback shutdown is deferred until the outer runtime dispatch returns.
+// Once setup succeeds, ListenFD returns nil even if deferred shutdown fails;
+// HandleError receives shutdown errors. An incomplete drain retains ownership
+// and requires a later Shutdown retry.
+func (r *Runtime) ListenFD(fd int32) error {
+	if r.opts.Framed != nil && len(r.listeners) != 0 {
+		return ErrInvalidParam
+	}
+	if r.isStopping() {
+		return ErrClosed
+	}
+	listenerFD := iofd.NewFD(int(fd))
+	flags, errno := zcall.Syscall4(iofd.SYS_FCNTL, uintptr(fd), iofd.F_GETFL, 0, 0)
+	if errno != 0 {
+		if errno == uintptr(zcall.EBADF) {
+			return iofd.ErrClosed
+		}
+		return zcall.Errno(errno)
+	}
+	changedNonblock := flags&iofd.O_NONBLOCK == 0
+	if changedNonblock {
+		if err := listenerFD.SetNonblock(true); err != nil {
+			return err
+		}
+	}
+	listener := Listener(fd)
+	ctx := r.runtimeContext()
+	r.listeners[listener] = struct{}{}
+	if err := r.startAccept(listener); err != nil {
+		delete(r.listeners, listener)
+		if changedNonblock {
+			if restoreErr := listenerFD.SetNonblock(false); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
+		}
+		return err
+	}
+	ownsDispatch := !r.dispatchActive
+	if ownsDispatch {
+		r.dispatchActive = true
+	}
+	r.handler.HandleListen(ctx, listener)
+	if ownsDispatch {
+		// Admission already transferred ownership. Shutdown reports its own
+		// errors; returning them here would misclassify admission as failed.
+		_ = r.finishDispatch(nil)
+	}
+	return nil
+}
+
+// RegisterTimer creates a periodic timer that fires HandleTicked at the
+// given interval. Timer resources are released at terminal [Runtime.Stop] or
+// [Runtime.Shutdown] completion; caller must not reference the returned id
+// after that terminal completion.
+//
+// Returns ErrClosed if the Runtime is stopping or stopped, or ErrInvalidParam if
+// interval is not positive. May be called before [Runtime.Start]. Timer ids
+// are not reused within the same Runtime instance, so calling
+// [Runtime.RemoveTimer] does not free its id for a later RegisterTimer.
+func (r *Runtime) RegisterTimer(interval time.Duration) (int, error) {
+	if r.opts.Framed != nil {
+		return 0, ErrInvalidParam
+	}
+	if r.isStopping() {
+		return 0, ErrClosed
+	}
+	if interval <= 0 {
+		return 0, ErrInvalidParam
+	}
+	id, entry, err := r.timers.register(interval)
+	if err != nil {
+		return 0, err
+	}
+	if err := r.submitTimerRead(entry); err != nil {
+		r.timers.remove(id)
+		return 0, err
+	}
+	return id, nil
+}
+
+// RemoveTimer stops and retires the timer with the given id. If a timer read
+// is live, Runtime keeps the timerfd open until cancellation and the target
+// completion have been observed. Shutdown requested by an error callback is
+// deferred until the outer runtime dispatch finishes.
+func (r *Runtime) RemoveTimer(id int) {
+	if r.dispatchActive || r.shutdownActive {
+		r.removeTimer(id)
+		return
+	}
+	r.dispatchActive = true
+	r.removeTimer(id)
+	_ = r.finishDispatch(nil)
+}
+
+func (r *Runtime) removeTimer(id int) {
+	ctx := r.runtimeContext()
+	if !r.beginTimerClose(ctx, id) && !r.isTimerRetiring(id) {
+		return
+	}
+	if err := r.progressTimerClose(id); err != nil {
+		r.handler.HandleError(ctx, err)
+	}
+}
+
+// Send submits an asynchronous send operation on the connection.
+// Runtime-owned copies preserve caller safety and per-connection send order;
+// completion triggers HandleWritten once the full logical buffer is written.
+// Runtime copies data before submit; caller may reuse data after Send returns.
+// Send storage is provisioned at connection admission and reused without
+// per-send allocation. A payload that wraps around the arena is submitted in
+// two ordered segments and still produces one logical HandleWritten event.
+//
+// Returns:
+//   - ErrInvalidParam if data is empty.
+//   - ErrClosed if the Runtime is stopping or stopped, or the connection is
+//     unknown or already closing.
+//   - ErrNotConnected if the connection is still waiting for its connect CQE.
+//   - ErrSendQueueFull when accepting data would exceed MaxPendingSendBytes or
+//     MaxPendingSends. The data was not copied; the caller may retry after
+//     write progress.
+//   - ErrWouldBlock as a backpressure hint when the io_uring submission queue
+//     is full. The runtime has accepted the data; subsequent [Runtime.Poll]
+//     calls retry submission while the connection remains open. The caller
+//     must not resubmit the same logical send.
+func (r *Runtime) Send(conn Conn, data []byte) error {
+	_, err := r.send(conn, data, nil)
+	return err
+}
+
+func (r *Runtime) sendForEff(handler *EffHandler, conn Conn, data []byte) (sendReceipt, error) {
+	return r.send(conn, data, handler)
+}
+
+func (r *Runtime) send(conn Conn, data []byte, handler *EffHandler) (sendReceipt, error) {
+	if r.opts.Framed != nil {
+		return 0, ErrFramedOnly
+	}
+	if len(data) == 0 {
+		return 0, ErrInvalidParam
+	}
+	if r.isStopping() || r.isClosing(conn) {
+		return 0, ErrClosed
+	}
+	if _, ok := r.connBufs[conn]; !ok {
+		return 0, ErrClosed
+	}
+	if _, ok := r.pendingConns[conn]; ok {
+		return 0, ErrNotConnected
+	}
+	state := r.sends[conn]
+	if r.opts.Policy != nil {
+		if err := r.opts.Policy.check(state.endpoint, SendFrontier, time.Now()); err != nil {
+			r.opts.Policy.policyState().abort(state.endpoint, err)
+			return 0, err
+		}
+	}
+	if !state.canEnqueue(len(data)) {
+		return 0, ErrSendQueueFull
+	}
+	var receipt sendReceipt
+	if handler != nil {
+		receipt = r.allocateSendReceipt()
+	}
+	wasIdle := state.current == nil
+	state.enqueue(data, handler, receipt)
+	if !wasIdle {
+		return receipt, nil
+	}
+
+	if err := r.submitSend(conn); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			// SQ-full: retain the accepted data for Poll to retry submission.
+			// ErrWouldBlock reports backpressure; the caller must not repeat
+			// the logical send.
+			r.markPendingSubmit(conn)
+			return receipt, err
+		}
+		state.reset()
+		return receipt, err
+	}
+	return receipt, nil
+}
+
+func (r *Runtime) allocateSendReceipt() sendReceipt {
+	r.nextSendReceipt++
+	if r.nextSendReceipt == 0 {
+		r.nextSendReceipt++
+	}
+	return r.nextSendReceipt
+}
+
+// Connect submits an asynchronous outbound TCP connect.
+//
+// The returned Conn is pending: it must not be used as the target of
+// [Runtime.Send] until HandleConnect has been delivered. Send returns
+// [ErrNotConnected] while the connection is pending. If the connect CQE
+// reports failure the Conn is invalidated and HandleDisconnect follows; the
+// caller should treat the Conn as dead in that case.
+//
+// Returns ErrClosed if the Runtime is stopping or stopped. On a failed SQE
+// submission the underlying socket fd is closed before the error propagates.
+func (r *Runtime) Connect(network, address string) (Conn, error) {
+	if r.isStopping() {
+		return 0, ErrClosed
+	}
+	addr, err := net.ResolveTCPAddr(network, address)
+	if err != nil {
+		return 0, err
+	}
+
+	isIPv6 := normalizeConnectTCPAddr(network, addr)
+	var endpoint Endpoint
+	if r.opts.Policy != nil {
+		endpoint, err = r.opts.Policy.admit(Admission{Conn: -1, Listener: -1, Outbound: true})
+		if err != nil {
+			return 0, err
+		}
+	}
+	s, err := sock.NewNetTCPSocket(isIPv6)
+	if err != nil {
+		if endpoint.owner != nil {
+			endpoint.owner.rollback(endpoint)
+		}
+		return 0, err
+	}
+
+	conn := Conn(s.FD().Raw())
+	if err := r.openEndpoint(conn, endpoint); err != nil {
+		s.Close()
+		if endpoint.owner != nil {
+			endpoint.owner.rollback(endpoint)
+		}
+		return 0, err
+	}
+	if r.pendingConns == nil {
+		r.pendingConns = make(map[Conn]struct{})
+	}
+	r.pendingConns[conn] = struct{}{}
+	if r.pendingConnectAddrs == nil {
+		r.pendingConnectAddrs = make(map[Conn]*net.TCPAddr)
+	}
+	r.pendingConnectAddrs[conn] = addr
+
+	if err := r.submitConnect(conn); err != nil {
+		delete(r.connBufs, conn)
+		delete(r.sends, conn)
+		delete(r.pendingConns, conn)
+		delete(r.pendingConnectAddrs, conn)
+		delete(r.pendingConnectRetry, conn)
+		s.Close()
+		if r.opts.Framed != nil {
+			r.opts.Framed.settled(&r.opts.Framed.conns[endpoint.slot])
+		}
+		if endpoint.owner != nil {
+			endpoint.owner.rollback(endpoint)
+		}
+		return 0, err
+	}
+	return conn, nil
+}
+
+func normalizeConnectTCPAddr(network string, addr *net.TCPAddr) bool {
+	if len(addr.IP) == 0 {
+		if network == "tcp6" {
+			addr.IP = net.IPv6unspecified
+		} else {
+			addr.IP = net.IPv4zero
+		}
+	}
+	return addr.IP.To4() == nil
+}
+
+// Close begins terminal retirement of the connection. Registered
+// [ConnFinalizer] instances retire their owned state before HandleDisconnect
+// is delivered. Context metadata remains available during delegated Disconnect;
+// Runtime removes remaining metadata and discards ordinary effect/session
+// suspensions after the root callback returns, even if delivery was suppressed.
+// Runtime then cancels and observes every live receive, send, or connect target
+// before closing the descriptor and delivering HandleClose.
+// Effects waiting for close completion remain until that callback;
+// afterward, any remaining waiter for the retired connection is discarded
+// without resumption. When no target is live, descriptor close and HandleClose
+// occur before Close returns.
+// A nil result does not imply that live targets have settled; continue driving
+// Poll or Shutdown to complete retirement. New sends are rejected immediately.
+//
+// Callbacks cannot advance Poll recursively: it returns ErrWouldBlock after
+// Start or ErrNotStarted before Start. A callback's Shutdown returns
+// ErrWouldBlock and defers shutdown until the outer runtime dispatch finishes.
+// An external Close returns any deferred shutdown error along with its own
+// close error.
+func (r *Runtime) Close(conn Conn) error {
+	if r.dispatchActive || r.shutdownActive {
+		return r.disconnectConn(r.runtimeContext(), conn)
+	}
+	r.dispatchActive = true
+	return r.finishDispatch(r.disconnectConn(r.runtimeContext(), conn))
+}
+
+// Start binds ctx to the Runtime and arms the event loop. It does not
+// perform any submissions; queue listeners with [Runtime.Listen] or
+// [Runtime.ListenFD] (either before or after Start). Then drive
+// [Runtime.Poll] in the same goroutine until [Runtime.Stop].
+//
+// If [Runtime.Listen] / [Runtime.ListenFD] is called before Start the
+// listener uses context.Background until Start binds a real ctx.
+//
+// Start, Poll, Stop, and Shutdown must be called from the same goroutine.
+//
+// Returns ErrAlreadyStarted if a context is already bound. Returns ErrClosed
+// once shutdown is requested, including while its drain is incomplete. An
+// incomplete drain retains the lifecycle for a same-goroutine shutdown retry;
+// it does not permit another Start. Callers must construct a new Runtime via
+// [NewRuntime] for a fresh lifecycle after terminal shutdown.
+func (r *Runtime) Start(ctx context.Context) error {
+	if r.isStopping() {
+		return ErrClosed
+	}
+	if r.ctx != nil {
+		return ErrAlreadyStarted
+	}
+	r.ctx, r.cancel = context.WithCancel(ctx)
+	return nil
+}
+
+// Poll processes one batch of ready completions. Useful after [Runtime.Start]
+// when integrating the Runtime into an external event loop instead of calling
+// [Runtime.Run]. Must be called from the same goroutine as Start, Stop, and
+// Shutdown.
+// Poll returns [ErrWouldBlock] when no completion, submission, cleanup, or
+// eligible driver step made progress, or when a callback attempts reentrant Poll;
+// external loops should apply readiness integration or backoff.
+// Before Start it returns [ErrNotStarted], including calls from callbacks.
+func (r *Runtime) Poll() error {
+	if r.ctx == nil {
+		return ErrNotStarted
+	}
+	return r.poll()
+}
+
+// Stop retires runtime-owned operations and resources, then stops the ring.
+// It must be called from the same goroutine as Start and Poll. When called by a
+// handler during Poll, Close, ListenFD, or RemoveTimer, retirement is deferred
+// until the outer dispatch has finished its callbacks. A completed Stop is
+// idempotent. If the bounded route drain reports ErrDrainTimeout, ownership is
+// retained and a later Stop call retries the drain.
+// Returning from Stop alone therefore does not establish terminal release.
+//
+// After terminal Stop completion the Runtime is permanently unusable. If Stop
+// reports ErrDrainTimeout through HandleError, the Runtime remains owned and
+// may only be advanced by a later Stop or Shutdown retry on the same goroutine.
+// Errors from individual teardown stages are routed to HandleError rather than
+// returned. Call [Runtime.Shutdown] when the caller needs an explicit result.
+func (r *Runtime) Stop() {
+	_ = r.Shutdown()
+}
+
+// Shutdown retires runtime-owned operations and resources, then stops the
+// ring. It has the same ownership and goroutine requirements as [Runtime.Stop],
+// but returns ErrDrainTimeout when live ownership remains and returns any ring
+// stop error after terminal release. During Runtime dispatch, including native
+// transport notifications and policy failure handlers, Shutdown records the stop
+// request and returns ErrWouldBlock; the outer dispatch performs shutdown after
+// its callbacks.
+// A recursive Shutdown from a shutdown callback also returns ErrWouldBlock. An
+// ErrDrainTimeout result requires a later Shutdown or Stop retry on the same
+// goroutine. Live drivers must retire, and packet hosts must settle their
+// requests and caller-held capabilities, before terminal shutdown.
+func (r *Runtime) Shutdown() error {
+	if r.stopComplete {
+		return nil
+	}
+	if r.shutdownActive {
+		return ErrWouldBlock
+	}
+	if r.dispatchActive {
+		r.stopRequested = true
+		return ErrWouldBlock
+	}
+	return r.shutdown()
+}
+
+func (r *Runtime) shutdown() error {
+	r.stopRequested = false
+	r.shutdownActive = true
+	defer func() {
+		r.shutdownActive = false
+		if r.opts.Policy != nil {
+			r.opts.Policy.policyState().finish()
+		}
+	}()
+
+	ctx := r.runtimeContext()
+	if !r.stopped {
+		r.stopped = true
+		for _, p := range r.datagrams {
+			p.Close()
+		}
+		r.stopDrivers()
+		r.beginAllTimerCloses(ctx)
+		r.closeOpenConnections(ctx)
+	}
+	r.closeListeners(ctx)
+	r.progressClosingTimers(ctx)
+	r.closeOpenConnections(ctx)
+	if !r.drain(ctx) {
+		r.handler.HandleError(ctx, ErrDrainTimeout)
+		return ErrDrainTimeout
+	}
+
+	// The final observed target in a batch may have made a resource closable.
+	// Complete those synchronous closes before releasing the ring.
+	r.closeListeners(ctx)
+	r.progressClosingTimers(ctx)
+	r.closeOpenConnections(ctx)
+	if r.opts.Policy != nil {
+		r.opts.Policy.policyState().finish()
+	}
+	if !r.shutdownReady() {
+		r.handler.HandleError(ctx, ErrDrainTimeout)
+		return ErrDrainTimeout
+	}
+
+	r.handler.HandleStop(ctx)
+	if r.timers != nil {
+		r.timers.closeAll()
+	}
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	var stopErr error
+	if r.ring != nil {
+		stopErr = r.ring.Stop()
+		if stopErr != nil {
+			r.handler.HandleError(ctx, stopErr)
+		}
+	}
+	r.stopComplete = true
+	return stopErr
+}
+
+func (r *Runtime) shutdownReady() bool {
+	if !r.driversRetired() || !r.datagramsRetired() {
+		return false
+	}
+	if r.opts.Policy != nil && r.opts.Policy.policyState().residents != 0 {
+		return false
+	}
+	timers := 0
+	if r.timers != nil {
+		timers = len(r.timers.timers)
+	}
+	pooledReads := 0
+	if r.readPool != nil {
+		pooledReads = len(r.readPool.inFlight)
+	}
+	return r.routes.Len() == 0 &&
+		len(r.connBufs) == 0 &&
+		len(r.closing) == 0 &&
+		len(r.reading) == 0 &&
+		len(r.sends) == 0 &&
+		len(r.listeners) == 0 &&
+		len(r.pendingConns) == 0 &&
+		len(r.pendingConnectAddrs) == 0 &&
+		len(r.pendingConnectRetry) == 0 &&
+		len(r.pendingSubmit) == 0 &&
+		len(r.pendingRecv) == 0 &&
+		len(r.pendingAccept) == 0 &&
+		len(r.pendingTimer) == 0 &&
+		len(r.retiringTimers) == 0 &&
+		timers == 0 &&
+		pooledReads == 0
+}
+
+// runtimeWait gives nearby completions a bounded pause phase before sleeping.
+// At the first scheduler-yield boundary, external readiness backoff takes over
+// until progress resets both stages.
+type runtimeWait struct {
+	spin    spin.Wait
+	backoff iox.Backoff
+}
+
+func (w *runtimeWait) wait() {
+	w.waitUntil(time.Time{})
+}
+
+func (w *runtimeWait) waitUntil(deadline time.Time) {
+	if !w.spin.WillYield() {
+		w.spin.Once()
+		return
+	}
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		nominal := w.backoff.Duration()
+		// Backoff caps before its ±12.5% jitter. Use its progression only
+		// when even the positive jitter fits the observed sleep budget.
+		if nominal+nominal/8 > remaining {
+			time.Sleep(remaining)
+			return
+		}
+	}
+	w.backoff.Wait()
+}
+
+func (w *runtimeWait) reset() {
+	w.spin.Reset()
+	w.backoff.Reset()
+}
+
+// Run is a convenience wrapper that calls Start, polls in a loop until
+// the context is canceled or an error occurs, then calls Shutdown. It
+// uses a bounded spin.Wait pause phase for idle ErrWouldBlock batches, then
+// sleeps with iox.Backoff until progress resets both stages. Sleep requests
+// are bounded by the context deadline, shortest registered timer period,
+// policy budget and driver deadlines. A shorter bounded sleep leaves
+// Backoff's progression unchanged.
+// Scheduler delay is outside this polling budget; it is not a timer-delivery
+// guarantee. Run blocks until the event loop exits. Caller-driven Poll does
+// not apply this wait policy.
+func (r *Runtime) Run(ctx context.Context) error {
+	if err := r.Start(ctx); err != nil {
+		return err
+	}
+	if r.opts.Policy != nil || len(r.drivers) > 0 || len(r.datagrams) > 0 {
+		// Cold activation on the owning goroutine provisions Go's sleep timer
+		// before the first policy wait. Subsequent sleeps reuse that timer.
+		time.Sleep(time.Nanosecond)
+	}
+	var wait runtimeWait
+	for !r.isStopping() {
+		select {
+		case <-r.ctx.Done():
+			return joinRuntimeErrors(r.ctx.Err(), r.Shutdown())
+		default:
+		}
+		if err := r.poll(); err != nil {
+			if errors.Is(err, ErrWouldBlock) {
+				if r.idleWait != nil {
+					r.idleWait(&wait)
+				} else if wait.spin.WillYield() {
+					wait.waitUntil(r.idleDeadline())
+				} else {
+					wait.wait()
+				}
+				continue
+			}
+			return joinRuntimeErrors(err, r.Shutdown())
+		}
+		wait.reset()
+	}
+	return r.Shutdown()
+}
+
+// idleDeadline limits parking to one timer period, not to a guessed timerfd
+// expiration. The kernel remains the authority for timer completion.
+func (r *Runtime) idleDeadline() time.Time {
+	deadline, _ := r.ctx.Deadline()
+	var period time.Duration
+	if r.timers != nil {
+		for _, entry := range r.timers.timers {
+			if entry.interval > 0 && (period == 0 || entry.interval < period) {
+				period = entry.interval
+			}
+		}
+	}
+	if period > 0 {
+		timerBudget := time.Now().Add(period)
+		if deadline.IsZero() || timerBudget.Before(deadline) {
+			deadline = timerBudget
+		}
+	}
+	if r.opts.Policy != nil {
+		p := r.opts.Policy.policyState()
+		bound := time.Now().Add(p.idleCeiling)
+		if due := p.nextDeadline(); !due.IsZero() && due.Before(bound) {
+			bound = due
+		}
+		if deadline.IsZero() || bound.Before(deadline) {
+			deadline = bound
+		}
+	}
+	return r.driverDeadline(deadline)
+}
+
+func joinRuntimeErrors(primary, shutdown error) error {
+	if primary == nil {
+		return shutdown
+	}
+	if shutdown == nil {
+		return primary
+	}
+	return errors.Join(primary, shutdown)
+}
+
+func (r *Runtime) runtimeContext() context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
+}
+
+func (r *Runtime) isStopping() bool {
+	return r.stopRequested || r.stopped
+}
+
+func (r *Runtime) beginClose(conn Conn) bool {
+	if _, ok := r.closing[conn]; ok {
+		return false
+	}
+	if _, ok := r.connBufs[conn]; !ok {
+		return false
+	}
+	if state := r.sends[conn]; state != nil && state.endpoint.owner != nil {
+		state.endpoint.owner.stop(state.endpoint)
+	}
+	delete(r.connBufs, conn)
+	delete(r.pendingConns, conn)
+	delete(r.pendingConnectAddrs, conn)
+	delete(r.pendingConnectRetry, conn)
+	delete(r.pendingRecv, conn)
+	if r.readPool != nil && !r.isReading(conn) {
+		r.readPool.Release(conn)
+	}
+	if state := r.sends[conn]; state != nil {
+		state.discardQueued()
+	}
+	r.closing[conn] = struct{}{}
+	delete(r.pendingSubmit, conn)
+	if r.opts.Framed != nil {
+		r.opts.Framed.stop(&r.opts.Framed.conns[r.sends[conn].endpoint.slot])
+	}
+	for _, finalizer := range r.connFinalizers {
+		finalizer.FinalizeConn(conn)
+	}
+	return true
+}
+
+func (r *Runtime) submitClose(ctx context.Context, conn Conn) error {
+	if r.closeStarter != nil {
+		return r.closeStarter(conn)
+	}
+	admission := r.sends[conn]
+	errno := zcall.Close(uintptr(int32(conn)))
+	delete(r.closing, conn)
+	delete(r.reading, conn)
+	delete(r.sends, conn)
+	if r.readPool != nil {
+		r.readPool.Release(conn)
+	}
+	r.handler.HandleClose(ctx, int32(conn))
+	for _, finalizer := range r.closeFinalizers {
+		finalizer.finalizeClose(conn, admission)
+	}
+	if r.opts.Framed != nil && admission != nil {
+		r.opts.Framed.settled(&r.opts.Framed.conns[admission.endpoint.slot])
+	}
+	if admission != nil && admission.endpoint.owner != nil {
+		admission.endpoint.owner.settle(admission.endpoint)
+	}
+	if errno != 0 && errno != uintptr(zcall.EBADF) {
+		return zcall.Errno(errno)
+	}
+	return nil
+}
+
+func (r *Runtime) progressConnClose(ctx context.Context, conn Conn) error {
+	if !r.isClosing(conn) {
+		return nil
+	}
+
+	hasTargets := false
+	var firstErr error
+	if r.routes != nil {
+		r.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+			if r.opts.Framed != nil && route.kind == runtimeRouteCancel && route.fd == int32(conn) {
+				hasTargets = true
+				return true
+			}
+			if !isConnTargetRoute(route, conn) {
+				return true
+			}
+			hasTargets = true
+			if err := r.requestCancel(tok, route.fd); err != nil {
+				if !errors.Is(err, ErrWouldBlock) && firstErr == nil {
+					firstErr = err
+				}
+			}
+			return true
+		})
+	}
+	if hasTargets {
+		return firstErr
+	}
+	return r.submitClose(ctx, conn)
+}
+
+func (r *Runtime) requestCancel(tok takt.Token, fd int32) error {
+	if r.cancelRequested == nil {
+		r.cancelRequested = make(map[takt.Token]struct{})
+	}
+	if _, ok := r.cancelRequested[tok]; ok {
+		return nil
+	}
+	var (
+		cancelTok takt.Token
+		err       error
+	)
+	if r.cancelStarter != nil {
+		cancelTok, err = r.cancelStarter(tok)
+	} else {
+		cancelTok, err = submitBackendOpConcrete(r.backend, CancelOp{Target: tok})
+	}
+	if err != nil {
+		return err
+	}
+	r.cancelRequested[tok] = struct{}{}
+	r.routes.Store(cancelTok, runtimeCompletionRoute{kind: runtimeRouteCancel, fd: fd, cancelTarget: tok})
+	return nil
+}
+
+func (r *Runtime) progressClosingConns(ctx context.Context) {
+	for conn := range r.closing {
+		if err := r.progressConnClose(ctx, conn); err != nil {
+			r.handler.HandleError(ctx, err)
+		}
+	}
+}
+
+func isConnTargetRoute(route runtimeCompletionRoute, conn Conn) bool {
+	if route.fd != int32(conn) {
+		return false
+	}
+	switch route.kind {
+	case runtimeRouteRecv, runtimeRouteSend, runtimeRouteConnect:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Runtime) isClosing(conn Conn) bool {
+	_, ok := r.closing[conn]
+	return ok
+}
+
+func (r *Runtime) beginTimerClose(ctx context.Context, id int) bool {
+	if r.timers == nil {
+		return false
+	}
+	entry, ok := r.timers.timers[id]
+	if !ok {
+		return false
+	}
+	if r.retiringTimers == nil {
+		r.retiringTimers = make(map[int]struct{})
+	}
+	if _, ok := r.retiringTimers[id]; ok {
+		return false
+	}
+	r.retiringTimers[id] = struct{}{}
+	delete(r.pendingTimer, id)
+	if entry.fd != nil {
+		if err := entry.fd.Disarm(); err != nil {
+			r.handler.HandleError(ctx, err)
+		}
+	}
+	return true
+}
+
+func (r *Runtime) beginAllTimerCloses(ctx context.Context) {
+	if r.timers == nil {
+		return
+	}
+	for id := range r.timers.timers {
+		r.beginTimerClose(ctx, id)
+	}
+}
+
+func (r *Runtime) progressTimerClose(id int) error {
+	if !r.isTimerRetiring(id) || r.timers == nil {
+		return nil
+	}
+	entry := r.timers.timers[id]
+	if entry == nil {
+		delete(r.retiringTimers, id)
+		return nil
+	}
+
+	fd := int32(-1)
+	if entry.fd != nil {
+		fd = entry.fd.Raw()
+	}
+	hasTargets := false
+	var firstErr error
+	r.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+		if route.kind != runtimeRouteTimerRead || route.fd != fd {
+			return true
+		}
+		hasTargets = true
+		if err := r.requestCancel(tok, route.fd); err != nil && !errors.Is(err, ErrWouldBlock) && firstErr == nil {
+			firstErr = err
+		}
+		return true
+	})
+	if hasTargets {
+		return firstErr
+	}
+
+	var closeErr error
+	if entry.fd != nil {
+		closeErr = entry.fd.Close()
+	}
+	delete(r.timers.timers, id)
+	delete(r.retiringTimers, id)
+	return closeErr
+}
+
+func (r *Runtime) progressClosingTimers(ctx context.Context) {
+	for id := range r.retiringTimers {
+		if err := r.progressTimerClose(id); err != nil {
+			r.handler.HandleError(ctx, err)
+		}
+	}
+}
+
+func (r *Runtime) isTimerRetiring(id int) bool {
+	_, ok := r.retiringTimers[id]
+	return ok
+}
+
+func (r *Runtime) closeListeners(ctx context.Context) {
+	for listener := range r.listeners {
+		delete(r.pendingAccept, listener)
+		hasTargets := false
+		r.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+			if route.kind != runtimeRouteAccept || route.fd != int32(listener) {
+				return true
+			}
+			hasTargets = true
+			if err := r.requestCancel(tok, route.fd); err != nil && !errors.Is(err, ErrWouldBlock) {
+				r.handler.HandleError(ctx, err)
+			}
+			return true
+		})
+		if hasTargets {
+			continue
+		}
+		errno := zcall.Close(uintptr(int32(listener)))
+		if errno != 0 && errno != uintptr(zcall.EBADF) {
+			r.handler.HandleError(ctx, zcall.Errno(errno))
+		}
+		delete(r.listeners, listener)
+	}
+}
+
+func (r *Runtime) drain(ctx context.Context) bool {
+	if r.routes.Len() == 0 && r.driversRetired() && r.datagramsRetired() {
+		return true
+	}
+	deadline := time.Now().Add(stopDrainTimeout)
+	var wait runtimeWait
+	for time.Now().Before(deadline) {
+		if !r.submitDrainCancels(ctx, r.cancelRequested) {
+			return false
+		}
+		n, err := r.backend.pollExtended(len(r.backend.cqes))
+		if err != nil {
+			r.handler.HandleError(ctx, err)
+			return false
+		}
+		if n > 0 {
+			for i := range n {
+				r.handleExtCQE(ctx, &r.backend.cqes[i])
+			}
+			r.closeListeners(ctx)
+			r.progressClosingTimers(ctx)
+			r.progressClosingConns(ctx)
+		}
+		progress := r.pumpDatagrams()
+		if len(r.drivers) > 0 && r.stepDrivers(time.Now()) {
+			progress = true
+		}
+		if r.routes.Len() == 0 && r.driversRetired() && r.datagramsRetired() {
+			return true
+		}
+		if n > 0 || progress {
+			wait.reset()
+		} else {
+			wait.waitUntil(r.driverDeadline(deadline))
+		}
+	}
+	return r.routes.Len() == 0 && r.driversRetired() && r.datagramsRetired()
+}
+
+func (r *Runtime) submitDrainCancels(ctx context.Context, cancelled map[takt.Token]struct{}) bool {
+	if cancelled == nil {
+		if r.cancelRequested == nil {
+			r.cancelRequested = make(map[takt.Token]struct{})
+		}
+		cancelled = r.cancelRequested
+	}
+	ok := true
+	r.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+		if route.kind == runtimeRouteCancel {
+			return true
+		}
+		if _, ok := cancelled[tok]; ok {
+			return true
+		}
+		if err := r.requestCancel(tok, route.fd); err != nil {
+			if errors.Is(err, ErrWouldBlock) {
+				return true
+			}
+			r.handler.HandleError(ctx, err)
+			ok = false
+			return false
+		}
+		cancelled[tok] = struct{}{}
+		return true
+	})
+	return ok
+}
+
+func (r *Runtime) closeOpenConnections(ctx context.Context) {
+	for conn := range r.connBufs {
+		if !r.beginClose(conn) {
+			continue
+		}
+		r.notifyDisconnect(ctx, conn)
+	}
+	r.progressClosingConns(ctx)
+}
+
+func (r *Runtime) notifyDisconnect(ctx context.Context, conn Conn) {
+	r.handler.HandleDisconnect(ctx, conn)
+	for _, finalizer := range r.disconnectFinalizers {
+		finalizer.finalizeDisconnect(conn)
+	}
+}
+
+// --- Internal dispatch ---
+//
+// Internal methods trust their callers: no redundant nil checks, no
+// parameter validation. The event loop hot path (poll → handleCQE →
+// on* → startRecv) is kept as tight as possible.
+
+func (r *Runtime) poll() error {
+	if r.dispatchActive || r.shutdownActive {
+		return ErrWouldBlock
+	}
+	if r.isStopping() {
+		return ErrClosed
+	}
+	r.dispatchActive = true
+	ctx := r.ctx
+
+	r.progressClosingConns(ctx)
+	if r.stopRequested {
+		return r.finishDispatch(nil)
+	}
+	r.progressClosingTimers(ctx)
+	if r.stopRequested {
+		return r.finishDispatch(nil)
+	}
+	progress := false
+	if r.opts.Policy == nil {
+		progress = r.flushPendingWork(ctx)
+	}
+	if r.stopRequested {
+		return r.finishDispatch(nil)
+	}
+	n, err := r.backend.pollExtended(len(r.backend.cqes))
+	if err != nil {
+		return r.finishDispatch(err)
+	}
+	if r.opts.Policy != nil {
+		now := time.Now()
+		for i := range n {
+			cqe := &r.backend.cqes[i]
+			if cqe.Ext == nil || cqe.Res <= 0 {
+				continue
+			}
+			route, ok := r.routes.Load(loadToken(cqe.Ext))
+			if !ok || route.kind != runtimeRouteRecv && route.kind != runtimeRouteSend {
+				continue
+			}
+			if state := r.sends[Conn(route.fd)]; state != nil {
+				r.opts.Policy.progress(state.endpoint, now)
+			}
+		}
+		if r.opts.Policy.policyState().expire(now) {
+			progress = true
+		}
+	}
+
+	for i := range n {
+		r.handleExtCQE(ctx, &r.backend.cqes[i])
+	}
+	if r.opts.Policy != nil && !r.stopRequested && r.flushPendingWork(ctx) {
+		progress = true
+	}
+	if r.opts.Framed != nil && !r.stopRequested && r.opts.Framed.pump(ctx) {
+		progress = true
+	}
+	if !r.stopRequested && r.pumpDatagrams() {
+		progress = true
+	}
+	if !r.stopRequested && len(r.drivers) > 0 && r.stepDrivers(time.Now()) {
+		progress = true
+	}
+	if n == 0 && !progress {
+		return r.finishDispatch(ErrWouldBlock)
+	}
+	return r.finishDispatch(nil)
+}
+
+func (r *Runtime) flushPendingWork(ctx context.Context) bool {
+	progress := r.flushPendingSubmits(ctx)
+	if !r.stopRequested && r.flushPendingRouteArms(ctx) {
+		progress = true
+	}
+	return progress
+}
+
+func (r *Runtime) finishDispatch(dispatchErr error) error {
+	r.dispatchActive = false
+	if r.opts.Policy != nil {
+		r.opts.Policy.policyState().finish()
+	}
+	if r.stopRequested {
+		return r.finishDispatchShutdown(dispatchErr)
+	}
+	return dispatchErr
+}
+
+func (r *Runtime) finishDispatchShutdown(dispatchErr error) error {
+	return joinRuntimeErrors(dispatchErr, r.shutdown())
+}
+
+// flushPendingSubmits retries connection sends that previously failed with
+// ErrWouldBlock because the SQ was full. It is best-effort: any conn that
+// still cannot reserve an SQ slot remains in the set for the next call.
+// Other submission errors are treated as terminal for the connection. The
+// return value reports whether an entry left the pending set.
+func (r *Runtime) flushPendingSubmits(ctx context.Context) bool {
+	if len(r.pendingSubmit) == 0 {
+		return false
+	}
+	progress := false
+	for conn := range r.pendingSubmit {
+		if r.isStopping() {
+			return progress
+		}
+		if r.isClosing(conn) {
+			delete(r.pendingSubmit, conn)
+			progress = true
+			continue
+		}
+		state := r.sends[conn]
+		if state == nil || state.current == nil {
+			delete(r.pendingSubmit, conn)
+			progress = true
+			continue
+		}
+		err := r.submitSend(conn)
+		if err == nil {
+			delete(r.pendingSubmit, conn)
+			progress = true
+			continue
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			continue
+		}
+		delete(r.pendingSubmit, conn)
+		progress = true
+		r.failSend(ctx, conn, err)
+	}
+	return progress
+}
+
+// flushPendingRouteArms retries connect, receive, accept, and timer read arms that
+// previously reached an SQ-full no-progress frontier. Ownership stays with
+// the runtime while ErrWouldBlock persists; other errors are terminal. The
+// return value reports whether an entry left any pending set.
+func (r *Runtime) flushPendingRouteArms(ctx context.Context) bool {
+	progress := r.flushPendingConnectArms(ctx)
+	if r.isStopping() {
+		return progress
+	}
+	if r.flushPendingRecvArms(ctx) {
+		progress = true
+	}
+	if r.isStopping() {
+		return progress
+	}
+	if r.flushPendingAcceptArms(ctx) {
+		progress = true
+	}
+	if r.isStopping() {
+		return progress
+	}
+	if r.flushPendingTimerReadArms(ctx) {
+		progress = true
+	}
+	return progress
+}
+
+func (r *Runtime) flushPendingConnectArms(ctx context.Context) bool {
+	if len(r.pendingConnectRetry) == 0 {
+		return false
+	}
+	progress := false
+	for conn := range r.pendingConnectRetry {
+		if r.isStopping() {
+			return progress
+		}
+		if r.isClosing(conn) {
+			delete(r.pendingConnectRetry, conn)
+			progress = true
+			continue
+		}
+		if _, ok := r.connBufs[conn]; !ok {
+			delete(r.pendingConnectRetry, conn)
+			progress = true
+			continue
+		}
+		if _, ok := r.pendingConns[conn]; !ok {
+			delete(r.pendingConnectRetry, conn)
+			progress = true
+			continue
+		}
+		err := r.submitConnect(conn)
+		if err == nil {
+			delete(r.pendingConnectRetry, conn)
+			progress = true
+			continue
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			continue
+		}
+		delete(r.pendingConnectRetry, conn)
+		progress = true
+		r.failConnect(ctx, conn, err)
+	}
+	return progress
+}
+
+func (r *Runtime) flushPendingRecvArms(ctx context.Context) bool {
+	if len(r.pendingRecv) == 0 {
+		return false
+	}
+	progress := false
+	for conn := range r.pendingRecv {
+		if r.isStopping() {
+			return progress
+		}
+		if r.isClosing(conn) {
+			delete(r.pendingRecv, conn)
+			progress = true
+			continue
+		}
+		if _, ok := r.connBufs[conn]; !ok {
+			delete(r.pendingRecv, conn)
+			progress = true
+			continue
+		}
+		if r.isReading(conn) {
+			delete(r.pendingRecv, conn)
+			progress = true
+			continue
+		}
+		err := r.startRecv(conn)
+		if err == nil {
+			delete(r.pendingRecv, conn)
+			progress = true
+			continue
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			continue
+		}
+		delete(r.pendingRecv, conn)
+		progress = true
+		r.handleRecvArmError(ctx, conn, err)
+	}
+	return progress
+}
+
+func (r *Runtime) flushPendingAcceptArms(ctx context.Context) bool {
+	if len(r.pendingAccept) == 0 {
+		return false
+	}
+	progress := false
+	for listener := range r.pendingAccept {
+		if r.isStopping() {
+			return progress
+		}
+		if _, ok := r.listeners[listener]; !ok {
+			delete(r.pendingAccept, listener)
+			progress = true
+			continue
+		}
+		err := r.startAccept(listener)
+		if err == nil {
+			delete(r.pendingAccept, listener)
+			progress = true
+			continue
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			continue
+		}
+		delete(r.pendingAccept, listener)
+		progress = true
+		r.handleAcceptArmError(ctx, listener, err)
+	}
+	return progress
+}
+
+func (r *Runtime) flushPendingTimerReadArms(ctx context.Context) bool {
+	if len(r.pendingTimer) == 0 || r.timers == nil {
+		return false
+	}
+	progress := false
+	for id := range r.pendingTimer {
+		if r.isStopping() {
+			return progress
+		}
+		entry := r.timers.timers[id]
+		if entry == nil {
+			delete(r.pendingTimer, id)
+			progress = true
+			continue
+		}
+		err := r.submitTimerRead(entry)
+		if err == nil {
+			delete(r.pendingTimer, id)
+			progress = true
+			continue
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			continue
+		}
+		delete(r.pendingTimer, id)
+		progress = true
+		r.handleTimerReadArmError(ctx, entry, err)
+	}
+	return progress
+}
+
+func (r *Runtime) handleExtCQE(ctx context.Context, cqe *uring.ExtCQE) {
+	if cqe == nil || cqe.Ext == nil {
+		return
+	}
+
+	tok := loadToken(cqe.Ext)
+	if r.packetRoutes != nil {
+		if route, ok := r.packetRoutes.Load(tok); ok {
+			r.packetRoutes.Delete(tok)
+			// Settle this identity before callbacks can submit a new target/cancel.
+			route.owner.recycle(route.kind, cqe.Ext)
+			route.owner.complete(route.kind, cqe)
+			return
+		}
+	}
+	route, ok := r.routes.Load(tok)
+	if !ok {
+		r.recycleCompletionExt(cqe)
+		return
+	}
+	cancelPending := false
+	if route.kind != runtimeRouteAccept || !cqe.HasMore() {
+		r.routes.Delete(tok)
+		_, cancelPending = r.cancelRequested[tok]
+		delete(r.cancelRequested, tok)
+	}
+	if r.opts.Framed != nil {
+		if state := r.sends[Conn(route.fd)]; state != nil {
+			if isConnTargetRoute(route, Conn(route.fd)) {
+				state.endpoint.owner.observe(state.endpoint, TargetObservation, 1)
+			} else if route.kind == runtimeRouteCancel {
+				state.endpoint.owner.observe(state.endpoint, CancelObservation, 1)
+			}
+		}
+	}
+
+	view := &uring.CQEView{Res: cqe.Res, Flags: cqe.Flags}
+	switch route.kind {
+	case runtimeRouteAccept:
+		r.onAccept(ctx, view, route.fd)
+	case runtimeRouteRecv:
+		r.onRecv(ctx, view, route.fd)
+	case runtimeRouteSend:
+		r.onSend(ctx, view, route.fd)
+	case runtimeRouteConnect:
+		r.onConnect(ctx, view, route.fd)
+	case runtimeRouteTimerRead:
+		r.onTimerRead(ctx, view, route.fd)
+	case runtimeRouteCancel:
+	}
+	switch {
+	case isConnTargetRoute(route, Conn(route.fd)) && r.isClosing(Conn(route.fd)):
+		if err := r.progressConnClose(ctx, Conn(route.fd)); err != nil {
+			r.handler.HandleError(ctx, err)
+		}
+	case route.kind == runtimeRouteTimerRead && r.timers != nil:
+		if entry := r.timers.findByFD(route.fd); entry != nil && r.isTimerRetiring(entry.id) {
+			if err := r.progressTimerClose(entry.id); err != nil {
+				r.handler.HandleError(ctx, err)
+			}
+		}
+	case route.kind == runtimeRouteAccept && r.isStopping():
+		r.closeListeners(ctx)
+	}
+	if route.retiredTarget != nil {
+		r.recycleCompletionExt(&uring.ExtCQE{Ext: route.retiredTarget})
+	}
+	if cancelPending && r.holdCancelledTarget(tok, cqe.Ext) {
+		return
+	}
+	r.recycleCompletionExt(cqe)
+}
+
+func (r *Runtime) holdCancelledTarget(target takt.Token, ext *uring.ExtSQE) bool {
+	held := false
+	r.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+		if route.kind != runtimeRouteCancel || route.cancelTarget != target {
+			return true
+		}
+		route.retiredTarget = ext
+		r.routes.Store(tok, route)
+		held = true
+		return false
+	})
+	return held
+}
+
+func (r *Runtime) rememberRoute(tok takt.Token, kind runtimeRouteKind, fd int32) {
+	if r.routes == nil {
+		r.routes = newTokenRouteTable[runtimeCompletionRoute]()
+	}
+	route := runtimeCompletionRoute{kind: kind, fd: fd}
+	if kind == runtimeRouteRecv {
+		if buf := r.connBufs[Conn(fd)]; len(buf) > 0 {
+			route.readBuffer = &buf[0]
+		}
+	}
+	r.routes.Store(tok, route)
+}
+
+func (r *Runtime) recycleCompletionExt(cqe *uring.ExtCQE) {
+	if cqe == nil || cqe.Ext == nil || cqe.HasMore() || r.ring == nil {
+		return
+	}
+	r.ring.PutExtSQE(cqe.Ext)
+}
+
+func runtimeCQEError(cqe *uring.CQEView) error {
+	if cqe == nil || cqe.Res >= 0 {
+		return nil
+	}
+	errno := zcall.Errno(-cqe.Res)
+	if errno == zcall.EAGAIN {
+		return ErrWouldBlock
+	}
+	return errno
+}
+
+func (r *Runtime) onAccept(ctx context.Context, cqe *uring.CQEView, listenerFD int32) {
+	listener := Listener(listenerFD)
+	if err := runtimeCQEError(cqe); err != nil {
+		if r.isStopping() && errors.Is(err, zcall.Errno(zcall.ECANCELED)) {
+			return
+		}
+		if errors.Is(err, ErrWouldBlock) {
+			if !cqe.HasMore() && !r.isStopping() {
+				r.handleAcceptArmError(ctx, listener, err)
+			}
+			return
+		}
+		r.handler.HandleError(ctx, err)
+		if !cqe.HasMore() && !r.isStopping() {
+			r.rearmAccept(ctx, listener)
+		}
+		return
+	}
+	conn := Conn(cqe.Res)
+	var endpoint Endpoint
+	if r.opts.Policy != nil {
+		if r.isStopping() {
+			zcall.Close(uintptr(int32(conn)))
+			return
+		}
+		var err error
+		endpoint, err = r.opts.Policy.admit(Admission{Conn: conn, Listener: listener})
+		if err != nil {
+			// No target references this newly accepted descriptor. Rejection
+			// needs neither ordinary quota nor an SQ entry to close it.
+			zcall.Close(uintptr(int32(conn)))
+			r.handler.HandleError(ctx, err)
+			if !cqe.HasMore() && !r.isStopping() {
+				r.rearmAccept(ctx, listener)
+			}
+			return
+		}
+	}
+	if err := r.openEndpoint(conn, endpoint); err != nil {
+		zcall.Close(uintptr(int32(conn)))
+		if endpoint.owner != nil {
+			endpoint.owner.rollback(endpoint)
+		}
+		r.handler.HandleError(ctx, err)
+		if !cqe.HasMore() && !r.isStopping() {
+			r.rearmAccept(ctx, listener)
+		}
+		return
+	}
+	state := r.sends[conn]
+	r.handler.HandleAccept(ctx, conn, listener)
+	if !cqe.HasMore() && !r.isStopping() {
+		r.rearmAccept(ctx, listener)
+	}
+	if _, ok := r.connBufs[conn]; !ok || r.sends[conn] != state {
+		return // handler closed the connection
+	}
+	if r.isStopping() {
+		r.Close(conn)
+		return
+	}
+	if err := r.activateStream(conn); err != nil {
+		r.handleRecvArmError(ctx, conn, err)
+		return
+	}
+	if err := r.startRecv(conn); err != nil {
+		r.handleRecvArmError(ctx, conn, err)
+		return
+	}
+}
+
+func (r *Runtime) onRecv(ctx context.Context, cqe *uring.CQEView, fd int32) {
+	conn := Conn(fd)
+	// Admission identity survives callbacks that close and reuse the same fd.
+	state := r.sends[conn]
+	delete(r.reading, conn)
+	if f := r.opts.Framed; f != nil && state != nil {
+		f.inputComplete(&f.conns[state.endpoint.slot], max(0, int(cqe.Res)))
+	}
+	if _, ok := r.connBufs[conn]; !ok {
+		if r.readPool != nil {
+			r.readPool.Release(conn)
+		}
+		return
+	}
+	if r.isClosing(conn) {
+		if r.readPool != nil {
+			r.readPool.Release(conn)
+		}
+		return
+	}
+	if r.opts.Framed != nil {
+		r.opts.Framed.receive(ctx, &r.opts.Framed.conns[state.endpoint.slot], cqe)
+		return
+	}
+	if cqe.Res > 0 {
+		if r.opts.Policy != nil {
+			if err := r.opts.Policy.check(state.endpoint, DeliveryFrontier, time.Now()); err != nil {
+				r.opts.Policy.policyState().abort(state.endpoint, err)
+				return
+			}
+		}
+		r.handler.HandleData(ctx, conn, r.connBufs[conn][:cqe.Res])
+		if _, ok := r.connBufs[conn]; !ok || r.sends[conn] != state {
+			// HandleData may have closed the connection via Close/beginClose.
+			// The pooled read slot is released there after the in-flight read bit
+			// was cleared above, so this branch only needs to stop rearming.
+			return
+		}
+		if r.isStopping() {
+			return
+		}
+		if err := r.startRecv(conn); err != nil {
+			r.handleRecvArmError(ctx, conn, err)
+		}
+		return
+	}
+	// cqe.Res <= 0: error or peer closed (EOF).
+	if err := runtimeCQEError(cqe); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			r.handleRecvArmError(ctx, conn, err)
+			return
+		}
+		r.handler.HandleError(ctx, err)
+	}
+	if r.sends[conn] != state {
+		return
+	}
+	if err := r.disconnectConn(ctx, conn); err != nil {
+		r.handler.HandleError(ctx, err)
+	}
+}
+
+func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
+	conn := Conn(fd)
+	state := r.sends[conn]
+	if r.opts.Framed != nil && state != nil {
+		r.opts.Framed.written(&r.opts.Framed.conns[state.endpoint.slot], cqe)
+		return
+	}
+	if state == nil || state.current == nil {
+		if err := runtimeCQEError(cqe); err != nil && !r.isClosing(conn) {
+			if !errors.Is(err, ErrWouldBlock) {
+				r.handler.HandleError(ctx, err)
+			}
+		}
+		return
+	}
+
+	if err := runtimeCQEError(cqe); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			if r.isClosing(conn) {
+				return
+			}
+			r.markPendingSubmit(conn)
+			return
+		}
+		r.failSend(ctx, conn, err)
+		return
+	}
+	if r.isClosing(conn) {
+		// submitClose needs this admission identity to retire close waiters.
+		return
+	}
+	if cqe.Res == 0 {
+		r.failSend(ctx, conn, nil)
+		return
+	}
+	if !state.current.advance(int(cqe.Res)) {
+		if r.isStopping() {
+			return
+		}
+		if err := r.submitSend(conn); err != nil {
+			if errors.Is(err, ErrWouldBlock) {
+				r.markPendingSubmit(conn)
+				return
+			}
+			r.failSend(ctx, conn, err)
+		}
+		return
+	}
+
+	completed := *state.current
+	written := completed.total()
+	state.finishCurrent()
+	hasNext := state.current != nil
+
+	previousCompletion := r.writtenCompletion
+	r.writtenCompletion = sendCompletionIdentity{
+		handler: completed.handler,
+		receipt: completed.receipt,
+	}
+	r.handler.HandleWritten(ctx, conn, written)
+	r.writtenCompletion = previousCompletion
+	if r.isClosing(conn) || r.isStopping() || r.sends[conn] != state {
+		return
+	}
+	if hasNext {
+		if err := r.submitSend(conn); err != nil {
+			if errors.Is(err, ErrWouldBlock) {
+				r.markPendingSubmit(conn)
+				return
+			}
+			r.failSend(ctx, conn, err)
+		}
+	}
+}
+
+func (r *Runtime) failSend(ctx context.Context, conn Conn, err error) {
+	if r.isClosing(conn) {
+		return
+	}
+	state := r.sends[conn]
+	if _, open := r.connBufs[conn]; open {
+		if state != nil {
+			state.reset()
+		}
+	} else {
+		delete(r.sends, conn)
+	}
+	if err != nil {
+		r.handler.HandleError(ctx, err)
+	}
+	if r.sends[conn] != state {
+		return
+	}
+	if err := r.disconnectConn(ctx, conn); err != nil {
+		r.handler.HandleError(ctx, err)
+	}
+}
+
+// openConn provisions all send storage before exposing the connection to a
+// handler. Idle connections retain this bounded storage until retirement.
+func (r *Runtime) openConn(conn Conn) {
+	maxItems, maxBytes := r.opts.MaxPendingSends, r.opts.MaxPendingSendBytes
+	if maxItems < 1 {
+		maxItems = DefaultMaxPendingSends
+	}
+	if maxBytes < 1 {
+		maxBytes = DefaultMaxPendingSendBytes
+	}
+	if r.sends == nil {
+		r.sends = make(map[Conn]*connSendState)
+	}
+	r.sends[conn] = newConnSendState(maxItems, maxBytes)
+	r.connBufs[conn] = nil
+}
+
+func (r *Runtime) attachEndpoint(conn Conn, endpoint Endpoint) {
+	if endpoint.owner == nil {
+		return
+	}
+	r.sends[conn].endpoint = endpoint
+	endpoint.owner.slots[endpoint.slot].admission.Conn = conn
+}
+
+func (r *Runtime) markPendingSubmit(conn Conn) {
+	if r.pendingSubmit == nil {
+		r.pendingSubmit = make(map[Conn]struct{})
+	}
+	r.pendingSubmit[conn] = struct{}{}
+}
+
+func (r *Runtime) onConnect(ctx context.Context, cqe *uring.CQEView, fd int32) {
+	conn := Conn(fd)
+	if r.isClosing(conn) {
+		return
+	}
+	if err := runtimeCQEError(cqe); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			if r.isStopping() {
+				return
+			}
+			r.handleConnectWouldBlock(ctx, conn)
+			return
+		}
+		r.failConnect(ctx, conn, err)
+		return
+	}
+	delete(r.pendingConns, conn)
+	delete(r.pendingConnectAddrs, conn)
+	delete(r.pendingConnectRetry, conn)
+	state := r.sends[conn]
+	if r.opts.Policy != nil && r.opts.Policy.policyState().expired(state.endpoint, time.Now()) {
+		r.opts.Policy.policyState().abort(state.endpoint, ErrDeadline)
+		return
+	}
+	r.handler.HandleConnect(ctx, conn)
+	if _, ok := r.connBufs[conn]; !ok || r.sends[conn] != state {
+		return
+	}
+	if r.isStopping() {
+		r.Close(conn)
+		return
+	}
+	if err := r.activateStream(conn); err != nil {
+		r.handleRecvArmError(ctx, conn, err)
+		return
+	}
+	if err := r.startRecv(conn); err != nil {
+		r.handleRecvArmError(ctx, conn, err)
+		return
+	}
+}
+
+func (r *Runtime) onTimerRead(ctx context.Context, cqe *uring.CQEView, fd int32) {
+	entry := r.timers.findByFD(fd)
+	if entry == nil {
+		return
+	}
+	if r.isTimerRetiring(entry.id) {
+		return
+	}
+	if err := runtimeCQEError(cqe); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			r.handleTimerReadArmError(ctx, entry, err)
+			return
+		}
+		r.handler.HandleError(ctx, err)
+		r.RemoveTimer(entry.id)
+		return
+	}
+	if r.isStopping() {
+		r.RemoveTimer(entry.id)
+		return
+	}
+	keep := r.handler.HandleTicked(ctx, entry.id, time.Now())
+	if r.isStopping() {
+		r.RemoveTimer(entry.id)
+		return
+	}
+	if keep {
+		if current, ok := r.timers.timers[entry.id]; !ok || current != entry {
+			return
+		}
+		if err := r.submitTimerRead(entry); err != nil {
+			r.handleTimerReadArmError(ctx, entry, err)
+		}
+	} else {
+		r.RemoveTimer(entry.id)
+	}
+}
+
+func (r *Runtime) handleConnectWouldBlock(ctx context.Context, conn Conn) {
+	if _, ok := r.connBufs[conn]; !ok {
+		return
+	}
+	if r.pendingConns == nil {
+		r.pendingConns = make(map[Conn]struct{})
+	}
+	r.pendingConns[conn] = struct{}{}
+	if err := r.submitConnect(conn); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			if r.pendingConnectRetry == nil {
+				r.pendingConnectRetry = make(map[Conn]struct{})
+			}
+			r.pendingConnectRetry[conn] = struct{}{}
+			return
+		}
+		r.failConnect(ctx, conn, err)
+		return
+	}
+	delete(r.pendingConnectRetry, conn)
+}
+
+func (r *Runtime) failConnect(ctx context.Context, conn Conn, err error) {
+	state := r.sends[conn]
+	delete(r.pendingConns, conn)
+	delete(r.pendingConnectAddrs, conn)
+	delete(r.pendingConnectRetry, conn)
+	if err != nil {
+		r.handler.HandleError(ctx, err)
+	}
+	if r.sends[conn] != state {
+		return
+	}
+	if closeErr := r.disconnectConn(ctx, conn); closeErr != nil {
+		r.handler.HandleError(ctx, closeErr)
+	}
+}
+
+func (r *Runtime) handleRecvArmError(ctx context.Context, conn Conn, err error) {
+	if errors.Is(err, ErrWouldBlock) {
+		if r.pendingRecv == nil {
+			r.pendingRecv = make(map[Conn]struct{})
+		}
+		r.pendingRecv[conn] = struct{}{}
+		return
+	}
+	state := r.sends[conn]
+	r.handler.HandleError(ctx, err)
+	if r.sends[conn] != state {
+		return
+	}
+	if closeErr := r.disconnectConn(ctx, conn); closeErr != nil {
+		r.handler.HandleError(ctx, closeErr)
+	}
+}
+
+func (r *Runtime) handleAcceptArmError(ctx context.Context, listener Listener, err error) {
+	if errors.Is(err, ErrWouldBlock) {
+		if r.pendingAccept == nil {
+			r.pendingAccept = make(map[Listener]struct{})
+		}
+		r.pendingAccept[listener] = struct{}{}
+		return
+	}
+	r.handler.HandleError(ctx, err)
+	errno := zcall.Close(uintptr(int32(listener)))
+	if errno != 0 && errno != uintptr(zcall.EBADF) {
+		r.handler.HandleError(ctx, zcall.Errno(errno))
+	}
+	delete(r.listeners, listener)
+}
+
+func (r *Runtime) handleTimerReadArmError(ctx context.Context, entry *timerEntry, err error) {
+	if errors.Is(err, ErrWouldBlock) {
+		if r.pendingTimer == nil {
+			r.pendingTimer = make(map[int]struct{})
+		}
+		r.pendingTimer[entry.id] = struct{}{}
+		return
+	}
+	r.handler.HandleError(ctx, err)
+	r.RemoveTimer(entry.id)
+}
+
+func (r *Runtime) startAccept(listener Listener) error {
+	if r.acceptStarter != nil {
+		return r.acceptStarter(listener)
+	}
+	tok, err := submitStreamOpConcrete(r.backend, AcceptMultiShotOp{ListenerFD: int32(listener)})
+	if err != nil {
+		return err
+	}
+	r.rememberRoute(tok, runtimeRouteAccept, int32(listener))
+	return nil
+}
+
+func (r *Runtime) submitConnect(conn Conn) error {
+	if err := r.policyEligibility(conn); err != nil {
+		return err
+	}
+	if r.connectStarter != nil {
+		return r.connectStarter(conn)
+	}
+	addr := r.pendingConnectAddrs[conn]
+	if addr == nil {
+		return ErrNotConnected
+	}
+	tok, err := submitBackendOpConcrete(r.backend, ConnectOp{
+		FD:     int32(conn),
+		Remote: addr,
+	})
+	if err != nil {
+		return err
+	}
+	r.rememberRoute(tok, runtimeRouteConnect, int32(conn))
+	return nil
+}
+
+func (r *Runtime) startRecv(conn Conn) error {
+	if err := r.policyEligibility(conn); err != nil {
+		return err
+	}
+	if f := r.opts.Framed; f != nil {
+		c := &f.conns[r.sends[conn].endpoint.slot]
+		if r.isReading(conn) {
+			return nil
+		}
+		buf, err := f.inputBuffer(c)
+		if err != nil {
+			return err
+		}
+		r.connBufs[conn] = buf
+	}
+	if r.recvStarter != nil {
+		return r.recvStarter(conn)
+	}
+	buf := r.connBufs[conn]
+	if buf == nil {
+		if r.readPool != nil {
+			if idx := r.readPool.Acquire(conn); idx >= 0 {
+				buf = r.readPool.Buffer(conn)
+			}
+		}
+		if buf == nil {
+			buf = make([]byte, r.opts.ReadBufferSize)
+		}
+		r.connBufs[conn] = buf
+	}
+	tok, err := submitBackendOpConcrete(r.backend, ReadOp{
+		FD:  int32(conn),
+		Buf: buf,
+	})
+	if err != nil {
+		return err
+	}
+	r.rememberRoute(tok, runtimeRouteRecv, int32(conn))
+	r.reading[conn] = struct{}{}
+	if f := r.opts.Framed; f != nil {
+		f.conns[r.sends[conn].endpoint.slot].receiving.host = true
+	}
+	return nil
+}
+
+func (r *Runtime) submitTimerRead(entry *timerEntry) error {
+	if r.timerReadStarter != nil {
+		return r.timerReadStarter(entry)
+	}
+	tok, err := submitBackendOpConcrete(r.backend, ReadOp{
+		FD:  entry.fd.Raw(),
+		Buf: entry.buf[:],
+	})
+	if err != nil {
+		return err
+	}
+	r.rememberRoute(tok, runtimeRouteTimerRead, entry.fd.Raw())
+	return nil
+}
+
+func (r *Runtime) disconnectConn(ctx context.Context, conn Conn) error {
+	if !r.beginClose(conn) {
+		return nil
+	}
+	r.notifyDisconnect(ctx, conn)
+	return r.progressConnClose(ctx, conn)
+}
+
+func (r *Runtime) submitSend(conn Conn) error {
+	if err := r.policyEligibility(conn); err != nil {
+		return err
+	}
+	state := r.sends[conn]
+	if state == nil || state.current == nil {
+		return nil
+	}
+	if r.sendStarter != nil {
+		return r.sendStarter(conn)
+	}
+	tok, err := submitBackendOpConcrete(r.backend, SendOp{
+		FD:  int32(conn),
+		Buf: state.current.remaining(),
+	})
+	if err != nil {
+		return err
+	}
+	r.rememberRoute(tok, runtimeRouteSend, int32(conn))
+	return nil
+}
+
+func (r *Runtime) rearmAccept(ctx context.Context, listener Listener) {
+	if err := r.startAccept(listener); err != nil {
+		r.handleAcceptArmError(ctx, listener, err)
+	}
+}
+
+func (r *Runtime) isReading(conn Conn) bool {
+	_, ok := r.reading[conn]
+	return ok
+}
+
+// ListenAndServe is a convenience that creates a Runtime, listens on the
+// given address, and runs the event loop until the context is done. If bounded
+// shutdown leaves live ownership, it returns a [ShutdownError] carrying the
+// Runtime so the caller can retry shutdown on the same goroutine.
+func ListenAndServe(ctx context.Context, network, address string, handler Handler, opts ...RuntimeOptions) error {
+	o := DefaultRuntimeOptions()
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+
+	rt, err := NewRuntime(handler, o)
+	if err != nil {
+		return err
+	}
+
+	if err := rt.Listen(network, address); err != nil {
+		err = joinRuntimeErrors(err, rt.Shutdown())
+		return retainRuntimeOnIncompleteShutdown(rt, err)
+	}
+
+	err = rt.Run(ctx)
+	return retainRuntimeOnIncompleteShutdown(rt, err)
+}
+
+func retainRuntimeOnIncompleteShutdown(rt *Runtime, err error) error {
+	if rt == nil || rt.stopComplete {
+		return err
+	}
+	if err == nil {
+		err = ErrDrainTimeout
+	}
+	return &ShutdownError{Runtime: rt, Err: err}
+}

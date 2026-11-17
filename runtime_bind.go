@@ -1,0 +1,283 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex
+
+import (
+	"context"
+	"reflect"
+)
+
+type runtimeRef struct {
+	rt *Runtime
+}
+
+func newRuntimeRef(rt *Runtime) *runtimeRef { return &runtimeRef{rt: rt} }
+
+func (r *runtimeRef) bindRuntime(rt *Runtime) {
+	if r != nil {
+		r.rt = rt
+	}
+}
+
+func (r *runtimeRef) get() *Runtime {
+	if r == nil {
+		return nil
+	}
+	return r.rt
+}
+
+// runtimeBinder is implemented by handler types that hold a late-bound
+// *Runtime (typically via *runtimeRef). [bindRuntimeGraph] invokes
+// bindRuntime exactly once per reachable handler before serving begins.
+type runtimeBinder interface {
+	bindRuntime(*Runtime)
+	boundRuntime() *Runtime
+}
+
+// RuntimeBinder is the public late-binding contract for custom handlers that
+// need the Runtime created by [NewRuntime]. Implementations must be non-nil
+// pointers. BoundRuntime returns nil before binding and the assigned Runtime
+// thereafter. BindRuntime records that Runtime without invoking callbacks or
+// changing the graph. The runtime checks the whole graph before binding it.
+//
+// A bound instance belongs to one Runtime for its entire lifetime, including
+// after shutdown. Construct a separate instance for another runtime. Graph
+// construction and registration must be serialized with runtime use.
+type RuntimeBinder interface {
+	BoundRuntime() *Runtime
+	BindRuntime(*Runtime)
+}
+
+// ConnFinalizer retires owned per-connection state independently of Handler
+// event delivery. Implementations must be non-nil pointers reachable through
+// the handler graph. Runtime calls each registered instance once when a
+// connection starts closing, before HandleDisconnect and descriptor reuse,
+// even if a router or middleware suppresses those handler events.
+//
+// FinalizeConn must tolerate a connection for which it holds no state. It must
+// release only its own state, preserve views borrowed by active callbacks until
+// those calls return, and neither invoke Runtime methods nor forward Handler
+// events. Kernel request backing remains owned until target completion; this
+// hook does not authorize its release. Standalone handlers own their cleanup.
+type ConnFinalizer interface {
+	FinalizeConn(Conn)
+}
+
+// connDisconnectFinalizer releases connection state after Disconnect.
+// Runtime invokes it after the outer callback returns, even when that callback
+// suppressed delivery to the state owner.
+// It must not invoke callbacks or Runtime methods.
+type connDisconnectFinalizer interface {
+	finalizeDisconnect(Conn)
+}
+
+// connCloseFinalizer releases state awaiting physical descriptor closure.
+// The admission identifies the retired connection because HandleClose may
+// replace it. This hook only discharges state; it must not resume user code.
+type connCloseFinalizer interface {
+	finalizeClose(Conn, *connSendState)
+}
+
+// runtimeChildrenProvider is implemented by container handlers that
+// wrap one or more sub-handlers. The graph walker recurses into every
+// returned child uniformly. Returning nil means leaf or self-bound.
+//
+// Built-in container handlers that wrap a single downstream handler
+// inherit the implementation from [delegatingHandler] for free; only
+// containers with multiple children (combinedHandler, ServeMux,
+// CodeDispatcher, effMiddlewareHandler) override.
+type runtimeChildrenProvider interface {
+	runtimeChildren() []any
+}
+
+// RuntimeChildrenProvider exposes children held by a custom container handler
+// so [NewRuntime] can bind every runtime-aware node in the accepted graph.
+// Implementations must be non-nil pointers so graph cycles have stable typed
+// identity. Returned values may be Handlers or other RuntimeChildrenProvider
+// containers, and every returned value must be non-nil. Children must remain
+// stable after binding; use [ServeMux.HandleAny] for late registration.
+type RuntimeChildrenProvider interface {
+	RuntimeChildren() []any
+}
+
+type runtimeNodeID struct {
+	typ reflect.Type
+	ptr uintptr
+}
+
+// validateRuntimeGraph rejects typed nil nodes and public child
+// containers without stable typed pointer identity. Stable identity is
+// required to prove cycle termination before the runtime allocates kernel
+// resources.
+func validateRuntimeGraph(h Handler) error {
+	return validateAnyRuntime(h, nil, make(map[runtimeNodeID]struct{}))
+}
+
+func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) error {
+	if v == nil {
+		return ErrInvalidHandlerGraph
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		if rv.IsNil() {
+			return ErrInvalidHandlerGraph
+		}
+	}
+	if _, ok := v.(RuntimeChildrenProvider); ok {
+		if rv.Kind() != reflect.Pointer {
+			return ErrInvalidHandlerGraph
+		}
+	}
+	if markSeen(v, seen) {
+		return nil
+	}
+	if b, ok := v.(runtimeBinder); ok {
+		if owner := b.boundRuntime(); owner != nil && owner != rt {
+			return ErrHandlerBound
+		}
+		if _, fixed := v.(runtimeFixedNode); fixed && rt != nil && b.boundRuntime() == nil {
+			return ErrInvalidHandlerGraph
+		}
+	}
+	if d, ok := v.(*Driver); ok && d.options.Step == nil {
+		return ErrInvalidHandlerGraph
+	}
+	if p, ok := v.(*Datagrams); ok {
+		if len(p.inputs) == 0 || len(p.records) == 0 {
+			return ErrInvalidHandlerGraph
+		}
+	}
+	if b, ok := v.(interface{ BindRuntime(*Runtime) }); ok {
+		owner, ok := b.(RuntimeBinder)
+		if !ok || rv.Kind() != reflect.Pointer {
+			return ErrInvalidHandlerGraph
+		}
+		if bound := owner.BoundRuntime(); bound != nil && bound != rt {
+			return ErrHandlerBound
+		}
+	}
+	if _, ok := v.(ConnFinalizer); ok && rv.Kind() != reflect.Pointer {
+		return ErrInvalidHandlerGraph
+	}
+	if cp, ok := v.(runtimeChildrenProvider); ok {
+		for _, child := range cp.runtimeChildren() {
+			if err := validateAnyRuntime(child, rt, seen); err != nil {
+				return err
+			}
+		}
+	}
+	if cp, ok := v.(RuntimeChildrenProvider); ok {
+		for _, child := range cp.RuntimeChildren() {
+			if err := validateAnyRuntime(child, rt, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// bindRuntimeGraph walks the handler graph starting at h and binds every
+// reachable built-in or public runtime-aware node. Package containers use the
+// internal contracts; custom containers use [RuntimeChildrenProvider], and
+// custom runtime-aware leaves use [RuntimeBinder].
+func bindRuntimeGraph(h any, rt *Runtime) {
+	if h == nil || rt == nil {
+		return
+	}
+	if rt.boundNodes == nil {
+		rt.boundNodes = make(map[runtimeNodeID]struct{})
+	}
+	bindAnyRuntime(h, rt, rt.boundNodes)
+}
+
+// bindAnyRuntime is the uniform binding step. It binds the value if it
+// is a runtimeBinder, then recurses into its children if it is a
+// runtimeChildrenProvider. Cycles are short-circuited via the seen set.
+func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
+	if v == nil || markSeen(v, seen) {
+		return
+	}
+	if b, ok := v.(runtimeBinder); ok {
+		b.bindRuntime(rt)
+	}
+	if b, ok := v.(RuntimeBinder); ok {
+		b.BindRuntime(rt)
+	}
+	if f, ok := v.(ConnFinalizer); ok {
+		rt.connFinalizers = append(rt.connFinalizers, f)
+	}
+	if f, ok := v.(connDisconnectFinalizer); ok {
+		rt.disconnectFinalizers = append(rt.disconnectFinalizers, f)
+	}
+	if f, ok := v.(connCloseFinalizer); ok {
+		rt.closeFinalizers = append(rt.closeFinalizers, f)
+	}
+	if cp, ok := v.(runtimeChildrenProvider); ok {
+		for _, c := range cp.runtimeChildren() {
+			bindAnyRuntime(c, rt, seen)
+		}
+	}
+	if cp, ok := v.(RuntimeChildrenProvider); ok {
+		for _, c := range cp.RuntimeChildren() {
+			bindAnyRuntime(c, rt, seen)
+		}
+	}
+}
+
+// markSeen records typed pointer values to short-circuit graph cycles. The
+// dynamic type distinguishes an enclosing struct from an offset-zero child at
+// the same address. Non-pointer values pass through unmarked. Public containers
+// are validated as non-nil pointers before traversal; package-internal value
+// containers are acyclic by construction.
+func markSeen(v any, seen map[runtimeNodeID]struct{}) bool {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return false
+	}
+	id := runtimeNodeID{typ: rv.Type(), ptr: rv.Pointer()}
+	if _, ok := seen[id]; ok {
+		return true
+	}
+	seen[id] = struct{}{}
+	return false
+}
+
+func closeConn(ctx context.Context, rt *Runtime, conn Conn) {
+	if rt == nil {
+		return
+	}
+	if err := rt.Close(conn); err != nil {
+		rt.handler.HandleError(ctx, err)
+	}
+}
+
+// connAdmission captures the identity before a callback can close and replace
+// the connection. Send storage belongs to one admission, even while idle.
+func connAdmission(rt *Runtime, conn Conn) *connSendState {
+	if rt == nil {
+		return nil
+	}
+	return rt.sends[conn]
+}
+
+func connDispatchContinues(rt *Runtime, conn Conn, admission *connSendState) bool {
+	if rt == nil {
+		return true
+	}
+	if rt.isClosing(conn) || rt.sends[conn] != admission {
+		return false
+	}
+	_, ok := rt.connBufs[conn]
+	return ok
+}
+
+func closeConnAdmission(ctx context.Context, rt *Runtime, conn Conn, admission *connSendState) {
+	if connDispatchContinues(rt, conn, admission) {
+		closeConn(ctx, rt, conn)
+	}
+}
