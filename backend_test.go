@@ -1,0 +1,363 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/kont"
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
+)
+
+func backendNopExpr() kont.Expr[int32] {
+	return kont.ExprSuspend[int32](&kont.EffectFrame[kont.Erased]{
+		Operation: urex.NopOp{},
+		Resume: func(v kont.Erased) kont.Erased {
+			return v.(int32)
+		},
+		Next: kont.ReturnFrame{},
+	})
+}
+
+func newTestBackend(t *testing.T) *urex.Backend {
+	t.Helper()
+	opts := urex.DefaultBackendOptions()
+	opts.MaxCompletions = 16
+	opts.Options = []func(*uring.Options){
+		func(o *uring.Options) {
+			o.LockedBufferMem = 1 << 18
+		},
+		func(o *uring.Options) {
+			o.Entries = uring.EntriesPico
+		},
+	}
+	b, err := urex.NewBackend(opts)
+	if err != nil {
+		t.Skipf("NewBackend unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = b.Ring().Stop()
+	})
+	return b
+}
+
+func pollOne(t *testing.T, b *urex.Backend, tok takt.Token) urex.Completion {
+	t.Helper()
+	completions := make([]urex.Completion, 16)
+	deadline := time.Now().Add(2 * time.Second)
+	bo := iox.Backoff{}
+	for time.Now().Before(deadline) {
+		n, err := b.Poll(completions)
+		if err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		for i := range n {
+			if completions[i].Token == tok {
+				return completions[i]
+			}
+		}
+		bo.Wait()
+	}
+	t.Fatalf("token %d not found before deadline", tok)
+	return urex.Completion{}
+}
+
+func TestBackendSubmitNop(t *testing.T) {
+	b := newTestBackend(t)
+
+	tok, err := b.Submit(urex.NopOp{})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if tok == 0 {
+		t.Fatal("Submit returned zero token")
+	}
+}
+
+func TestBackendSubmitPollNop(t *testing.T) {
+	b := newTestBackend(t)
+
+	tok, err := b.Submit(urex.NopOp{})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	c := pollOne(t, b, tok)
+	if c.Err != nil {
+		t.Errorf("Nop completion error: %v", c.Err)
+	}
+	res := c.Value.Res
+	if res != 0 {
+		t.Errorf("Nop res = %d, want 0", res)
+	}
+}
+
+func TestBackendDefaultOptions(t *testing.T) {
+	opts := urex.DefaultBackendOptions()
+	if opts.MaxCompletions != 2048 {
+		t.Errorf("MaxCompletions = %d, want 2048", opts.MaxCompletions)
+	}
+}
+
+func TestBackendSubmitUnknownOpReturnsError(t *testing.T) {
+	b := newTestBackend(t)
+
+	type unknownOp struct{}
+	_, err := b.Submit(unknownOp{})
+	if err == nil {
+		t.Fatal("Submit unknown op should return error")
+	}
+}
+
+func TestBackendSubmitRejectsMultishotOps(t *testing.T) {
+	b := &urex.Backend{}
+
+	if _, err := b.Submit(urex.AcceptMultiShotOp{ListenerFD: 7}); !errors.Is(err, takt.ErrUnsupportedMultishot) {
+		t.Fatalf("AcceptMultiShotOp err = %v, want %v", err, takt.ErrUnsupportedMultishot)
+	}
+	if _, err := b.Submit(urex.ReceiveMultiShotOp{FD: 8}); !errors.Is(err, takt.ErrUnsupportedMultishot) {
+		t.Fatalf("ReceiveMultiShotOp err = %v, want %v", err, takt.ErrUnsupportedMultishot)
+	}
+}
+
+func TestBackendPollEmpty(t *testing.T) {
+	b := newTestBackend(t)
+
+	completions := make([]urex.Completion, 16)
+	n, err := b.Poll(completions)
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("Poll returned %d completions, want 0", n)
+	}
+}
+
+func TestBackendPollClosedRingReturnsWaitError(t *testing.T) {
+	b := newTestBackend(t)
+	if err := b.Ring().Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	completions := make([]urex.Completion, 16)
+	n, err := b.Poll(completions)
+	if n != 0 {
+		t.Fatalf("Poll returned %d completions, want 0", n)
+	}
+	if !errors.Is(err, uring.ErrClosed) {
+		t.Fatalf("Poll err = %v, want %v", err, uring.ErrClosed)
+	}
+}
+
+func TestBackendIntegratesWithTaktLoop(t *testing.T) {
+	b := newTestBackend(t)
+	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), takt.WithMaxCompletions(16))
+
+	result, done, err := l.SubmitExpr(backendNopExpr())
+	if err != nil {
+		t.Fatalf("SubmitExpr: %v", err)
+	}
+	if done {
+		t.Fatalf("SubmitExpr done = %v, want false with result %d", done, result)
+	}
+	if l.Pending() != 1 {
+		t.Fatalf("pending = %d, want 1", l.Pending())
+	}
+
+	results, err := l.Run()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results len = %d, want 1", len(results))
+	}
+	if results[0] != 0 {
+		t.Fatalf("result = %d, want 0", results[0])
+	}
+	if l.Pending() != 0 {
+		t.Fatalf("pending = %d, want 0", l.Pending())
+	}
+}
+
+func TestBackendTaktLoopReturnsPollError(t *testing.T) {
+	b := newTestBackend(t)
+	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), takt.WithMaxCompletions(16))
+
+	if _, done, err := l.SubmitExpr(backendNopExpr()); err != nil {
+		t.Fatalf("SubmitExpr: %v", err)
+	} else if done {
+		t.Fatal("SubmitExpr should leave the nop pending")
+	}
+
+	if err := b.Ring().Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	results, err := l.Poll()
+	if len(results) != 0 {
+		t.Fatalf("results len = %d, want 0", len(results))
+	}
+	if !errors.Is(err, uring.ErrClosed) {
+		t.Fatalf("Poll err = %v, want %v", err, uring.ErrClosed)
+	}
+	if l.Pending() != 0 {
+		t.Fatalf("pending = %d, want 0 (drained on fatal)", l.Pending())
+	}
+	if !errors.Is(l.Failed(), uring.ErrClosed) {
+		t.Fatalf("Failed() = %v, want %v", l.Failed(), uring.ErrClosed)
+	}
+}
+
+func TestBackendRing(t *testing.T) {
+	b := newTestBackend(t)
+
+	if b.Ring() == nil {
+		t.Fatal("Ring returned nil")
+	}
+}
+
+func TestBackendTokensUniqueWhileLive(t *testing.T) {
+	b := newTestBackend(t)
+
+	tok1, err := b.Submit(urex.NopOp{})
+	if err != nil {
+		t.Fatalf("Submit 1: %v", err)
+	}
+	tok2, err := b.Submit(urex.NopOp{})
+	if err != nil {
+		t.Fatalf("Submit 2: %v", err)
+	}
+	if tok1 == 0 || tok2 == 0 {
+		t.Fatalf("tokens = %d, %d; want non-zero", tok1, tok2)
+	}
+	if tok1 == tok2 {
+		t.Fatalf("live tokens aliased: %d", tok1)
+	}
+}
+
+func TestBackendCancelOpCancelsByReturnedToken(t *testing.T) {
+	b := newTestBackend(t)
+
+	target, err := b.Submit(urex.TimeoutOp{Duration: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Submit timeout: %v", err)
+	}
+	cancel, err := b.Submit(urex.CancelOp{Target: target})
+	if err != nil {
+		t.Fatalf("Submit cancel: %v", err)
+	}
+
+	completions := make([]urex.Completion, 16)
+	deadline := time.Now().Add(2 * time.Second)
+	bo := iox.Backoff{}
+	seenCancel := false
+	seenTarget := false
+	for time.Now().Before(deadline) && (!seenCancel || !seenTarget) {
+		n, err := b.Poll(completions)
+		if err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		for i := range n {
+			c := completions[i]
+			switch c.Token {
+			case cancel:
+				if c.Err != nil {
+					t.Fatalf("cancel completion err = %v, want nil", c.Err)
+				}
+				seenCancel = true
+			case target:
+				if !errors.Is(c.Err, zcall.ECANCELED) {
+					t.Fatalf("target completion err = %v, want %v", c.Err, zcall.ECANCELED)
+				}
+				value := c.Value
+				if value.Res != -int32(zcall.ECANCELED) {
+					t.Fatalf("target completion result = %d, want %d", value.Res, -int32(zcall.ECANCELED))
+				}
+				seenTarget = true
+			}
+		}
+		if !seenCancel || !seenTarget {
+			bo.Wait()
+		}
+	}
+	if !seenCancel {
+		t.Fatal("cancel completion not observed")
+	}
+	if !seenTarget {
+		t.Fatal("target cancellation completion not observed")
+	}
+}
+
+func TestBackendPollRemoveOpRemovesByReturnedToken(t *testing.T) {
+	b := newTestBackend(t)
+
+	var fds [2]int32
+	errno := zcall.Pipe2(&fds, zcall.O_NONBLOCK|zcall.O_CLOEXEC)
+	if errno != 0 {
+		t.Fatalf("Pipe2: %v", zcall.Errno(errno))
+	}
+	readFD, writeFD := uintptr(fds[0]), uintptr(fds[1])
+	t.Cleanup(func() {
+		zcall.Close(readFD)
+		zcall.Close(writeFD)
+	})
+
+	target, err := b.Submit(urex.PollAddOp{FD: int32(readFD), Events: uring.EPOLLIN})
+	if err != nil {
+		t.Fatalf("Submit poll add: %v", err)
+	}
+	if _, err := b.Ring().Wait(nil); err != nil {
+		t.Fatalf("Wait(nil): %v", err)
+	}
+
+	remove, err := b.Submit(urex.PollRemoveOp{Target: target})
+	if err != nil {
+		t.Fatalf("Submit poll remove: %v", err)
+	}
+
+	completions := make([]urex.Completion, 16)
+	deadline := time.Now().Add(2 * time.Second)
+	bo := iox.Backoff{}
+	seenRemove := false
+	seenTarget := false
+	for time.Now().Before(deadline) && (!seenRemove || !seenTarget) {
+		n, err := b.Poll(completions)
+		if err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		for i := range n {
+			c := completions[i]
+			switch c.Token {
+			case remove:
+				if c.Err != nil {
+					t.Fatalf("remove completion err = %v, want nil", c.Err)
+				}
+				seenRemove = true
+			case target:
+				if !errors.Is(c.Err, zcall.ECANCELED) {
+					t.Fatalf("target completion err = %v, want %v", c.Err, zcall.ECANCELED)
+				}
+				seenTarget = true
+			}
+		}
+		if !seenRemove || !seenTarget {
+			bo.Wait()
+		}
+	}
+	if !seenRemove {
+		t.Fatal("poll remove completion not observed")
+	}
+	if !seenTarget {
+		t.Fatal("target poll cancellation completion not observed")
+	}
+}

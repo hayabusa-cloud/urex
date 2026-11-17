@@ -1,0 +1,319 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+// Refactored from code.hybscloud.com/sox.
+
+package urex
+
+import (
+	"time"
+
+	"code.hybscloud.com/iofd"
+	"code.hybscloud.com/sock"
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/uring"
+)
+
+// NopOp is a no-op operation for testing and synchronization.
+type NopOp struct{}
+
+// AcceptOp accepts a new connection from a listener socket.
+type AcceptOp struct {
+	ListenerFD int32
+}
+
+// AcceptMultiShotOp performs multi-shot accept.
+// Submit it through [StreamBackend] or [Runtime]; generic [Backend.Submit]
+// rejects multishot operations because [takt.Loop] is one-shot.
+type AcceptMultiShotOp struct {
+	ListenerFD int32
+}
+
+// ConnectOp initiates a connection to a remote address.
+type ConnectOp struct {
+	FD     int32
+	Remote sock.Addr
+}
+
+// ReadOp reads from a file descriptor into a buffer.
+// Caller must keep Buf valid until the completion callback fires.
+type ReadOp struct {
+	FD  int32
+	Buf []byte
+}
+
+// WriteOp writes a buffer to a file descriptor.
+// Caller must keep Buf valid until the completion callback fires.
+type WriteOp struct {
+	FD  int32
+	Buf []byte
+}
+
+// ReadVOp performs vectored read from a file descriptor.
+// Caller must keep IOVs and their backing buffers valid until the completion
+// callback fires.
+type ReadVOp struct {
+	FD   int32
+	IOVs [][]byte
+}
+
+// WriteVOp performs vectored write to a file descriptor.
+// Caller must keep IOVs and their backing buffers valid until the completion
+// callback fires.
+type WriteVOp struct {
+	FD   int32
+	IOVs [][]byte
+}
+
+// ReadFixedOp reads using a registered buffer at the given index.
+// The registered buffer table must remain valid until the completion callback
+// fires.
+type ReadFixedOp struct {
+	FD       int32
+	BufIndex int
+}
+
+// WriteFixedOp writes from a registered buffer at the given index.
+// The registered buffer table must remain valid until the completion callback
+// fires.
+type WriteFixedOp struct {
+	FD       int32
+	BufIndex int
+	N        int
+}
+
+// ReceiveOp receives data from a socket via the low-level uring receive path.
+// If Buf is non-nil, it follows the underlying uring.Receive wrapper semantics:
+// MSG_WAITALL is used and caller must keep Buf valid until the completion
+// callback fires.
+// If Buf is nil, buffer selection from the kernel-provided buffer ring is used.
+type ReceiveOp struct {
+	FD  int32
+	Buf []byte
+}
+
+// ReceiveMultiShotOp performs multi-shot receive.
+// Submit it through [StreamBackend]; generic [Backend.Submit] rejects
+// multishot operations because [takt.Loop] is one-shot.
+// Buf must be nil: io_uring multishot receive requires buffer selection from a
+// kernel-provided buffer ring. Stream completions expose the selected buffer
+// identity through [CQEResult].
+type ReceiveMultiShotOp struct {
+	FD  int32
+	Buf []byte
+}
+
+// SendOp sends data to a socket via the low-level uring send path.
+// Caller must keep Buf valid until the completion callback fires.
+type SendOp struct {
+	FD  int32
+	Buf []byte
+}
+
+// CloseOp closes a file descriptor.
+type CloseOp struct {
+	FD int32
+}
+
+// ShutdownOp shuts down part of a full-duplex connection.
+type ShutdownOp struct {
+	FD  int32
+	How int
+}
+
+// CancelOp cancels an in-flight operation by the token returned from
+// [Backend.Submit].
+type CancelOp struct {
+	Target takt.Token
+}
+
+// TimeoutOp submits a timeout that completes after the given duration.
+type TimeoutOp struct {
+	Duration time.Duration
+}
+
+// LinkTimeoutOp attaches a timeout to the preceding linked SQE.
+type LinkTimeoutOp struct {
+	Duration time.Duration
+}
+
+// BindOp binds a socket to an address via IORING_OP_BIND.
+type BindOp struct {
+	FD   int32
+	Addr sock.Addr
+}
+
+// ListenOp starts listening on a bound socket via IORING_OP_LISTEN.
+type ListenOp struct {
+	FD      int32
+	Backlog int
+}
+
+// SpliceOp performs zero-copy data transfer between two file descriptors.
+type SpliceOp struct {
+	FDOut int32
+	FDIn  int32
+	N     int
+}
+
+// TeeOp duplicates data between two pipes without consuming the source.
+type TeeOp struct {
+	FDOut  int32
+	FDIn   int32
+	Length int
+}
+
+// SyncOp submits an fsync for the file descriptor in SQEContext.
+type SyncOp struct {
+	FD int32
+}
+
+// OpenAtOp opens a file relative to a directory file descriptor.
+type OpenAtOp struct {
+	FD        int32
+	Pathname  string
+	OpenFlags uint32
+	Mode      uint32
+}
+
+// PollAddOp adds a poll request for the given events.
+type PollAddOp struct {
+	FD     int32
+	Events int
+}
+
+// PollRemoveOp removes a previously submitted poll request by the token
+// returned from [Backend.Submit] for the matching [PollAddOp].
+type PollRemoveOp struct {
+	Target takt.Token
+}
+
+// backendOp is the backend-private submission hook for kernel-boundary
+// dispatch. Each [Backend] op implements submit, driving its own translation
+// into a [uring.Uring] call against the backend ring. The central type-switch
+// in [Backend.Submit] collapses into a single interface assertion plus a
+// direct method call, which the compiler can inline when the concrete op type
+// is known at the submission site.
+type backendOp interface {
+	submit(ring *uring.Uring, ctx uring.SQEContext) error
+}
+
+// streamOp is the route-producing counterpart to [backendOp]. Values
+// satisfying streamOp remain outside generic [Backend.Submit] because their
+// completions require a route/cancel carrier.
+type streamOp interface {
+	submitStream(ring *uring.Uring, ctx uring.SQEContext) error
+}
+
+func (op NopOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Nop(ctx)
+}
+
+func (op AcceptOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Accept(ctx.WithFD(iofd.FD(op.ListenerFD)))
+}
+
+func (op AcceptMultiShotOp) submitStream(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.SubmitAcceptMultishot(
+		ctx.WithFD(iofd.FD(op.ListenerFD)),
+		uring.WithIOPrio(uring.IORING_ACCEPT_POLL_FIRST),
+	)
+}
+
+func (op ConnectOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Connect(ctx.WithFD(iofd.FD(op.FD)), op.Remote)
+}
+
+func (op ReadOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Read(ctx.WithFD(iofd.FD(op.FD)), op.Buf)
+}
+
+func (op WriteOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Write(ctx.WithFD(iofd.FD(op.FD)), op.Buf)
+}
+
+func (op ReadVOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.ReadV(ctx.WithFD(iofd.FD(op.FD)), op.IOVs)
+}
+
+func (op WriteVOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.WriteV(ctx.WithFD(iofd.FD(op.FD)), op.IOVs)
+}
+
+func (op ReadFixedOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	_, err := ring.ReadFixed(ctx.WithFD(iofd.FD(op.FD)), op.BufIndex)
+	return err
+}
+
+func (op WriteFixedOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.WriteFixed(ctx.WithFD(iofd.FD(op.FD)), op.BufIndex, op.N)
+}
+
+func (op ReceiveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return submitReceive(ring, ctx, op.FD, op.Buf)
+}
+
+func (op ReceiveMultiShotOp) submitStream(ring *uring.Uring, ctx uring.SQEContext) error {
+	return submitReceiveMultishot(ring, ctx, op.FD, op.Buf)
+}
+
+func (op SendOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return submitSend(ring, ctx, op.FD, op.Buf)
+}
+
+func (op CloseOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Close(ctx.WithFD(iofd.FD(op.FD)))
+}
+
+func (op ShutdownOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Shutdown(ctx.WithFD(iofd.FD(op.FD)), op.How)
+}
+
+func (op CancelOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.AsyncCancel(ctx, uint64(op.Target))
+}
+
+func (op TimeoutOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Timeout(ctx, op.Duration)
+}
+
+func (op LinkTimeoutOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.LinkTimeout(ctx, op.Duration)
+}
+
+func (op BindOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Bind(ctx.WithFD(iofd.FD(op.FD)), op.Addr)
+}
+
+func (op ListenOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Listen(ctx.WithFD(iofd.FD(op.FD)), func(opt *uring.OpOption) {
+		opt.Backlog = op.Backlog
+	})
+}
+
+func (op SpliceOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Splice(ctx.WithFD(iofd.FD(op.FDOut)), iofd.FD(op.FDIn), op.N)
+}
+
+func (op TeeOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Tee(ctx.WithFD(iofd.FD(op.FDOut)), iofd.FD(op.FDIn), op.Length)
+}
+
+func (op SyncOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.Sync(ctx.WithFD(iofd.FD(op.FD)))
+}
+
+func (op OpenAtOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.OpenAt(ctx.WithFD(iofd.FD(op.FD)), op.Pathname, op.OpenFlags, op.Mode)
+}
+
+func (op PollAddOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.PollAdd(ctx.WithFD(iofd.FD(op.FD)), op.Events)
+}
+
+func (op PollRemoveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
+	return ring.PollUpdate(ctx, uint64(op.Target), 0, 0, 0)
+}
