@@ -1,0 +1,3283 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex
+
+import (
+	"context"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/cove"
+	"code.hybscloud.com/iofd"
+	"code.hybscloud.com/sock"
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
+)
+
+func tokenExtCQE(tok takt.Token, res int32, flags uint32) *uring.ExtCQE {
+	ext := &uring.ExtSQE{}
+	storeToken(ext, tok)
+	return &uring.ExtCQE{Res: res, Flags: flags, Ext: ext}
+}
+
+func TestTokenFromContextUsesRawSQEContext(t *testing.T) {
+	ctx := uring.ForFD(17).WithOp(uring.IORING_OP_RECV).WithBufGroup(9)
+	if got := tokenFromContext(ctx); uint64(got) != ctx.Raw() {
+		t.Fatalf("tokenFromContext = %#x, want raw context %#x", uint64(got), ctx.Raw())
+	}
+}
+
+func TestRememberRouteInitializesRouteTable(t *testing.T) {
+	t.Parallel()
+
+	var rt Runtime
+	const tok = takt.Token(123)
+	rt.rememberRoute(tok, runtimeRouteSend, 45)
+
+	route, ok := rt.routes.Load(tok)
+	if !ok {
+		t.Fatal("rememberRoute should initialize and store route table entry")
+	}
+	if route.kind != runtimeRouteSend || route.fd != 45 {
+		t.Fatalf("route = %#v, want send fd 45", route)
+	}
+}
+
+func TestNewRuntimeAlignsConfiguredReadBufferSize(t *testing.T) {
+	opts := DefaultRuntimeOptions()
+	opts.ReadBufferSize = 1000
+	opts.MaxConnections = 1
+	opts.Options = []func(*uring.Options){
+		func(o *uring.Options) {
+			o.LockedBufferMem = 1 << 18
+			o.Entries = uring.EntriesPico
+		},
+	}
+
+	rt, err := NewRuntime(NoopHandler{}, opts)
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	t.Cleanup(rt.Stop)
+
+	const want = 2048
+	if rt.opts.ReadBufferSize != want {
+		t.Fatalf("ReadBufferSize = %d, want %d", rt.opts.ReadBufferSize, want)
+	}
+	if rt.readPool == nil || rt.readPool.Size() != want {
+		t.Fatalf("read pool size = %v, want %d", rt.readPool, want)
+	}
+}
+
+func newInternalTestRuntime(t *testing.T, handler Handler) *Runtime {
+	t.Helper()
+
+	opts := DefaultRuntimeOptions()
+	opts.MaxCompletions = 16
+	opts.Options = []func(*uring.Options){
+		func(o *uring.Options) {
+			o.LockedBufferMem = 1 << 18
+		},
+		func(o *uring.Options) {
+			o.Entries = uring.EntriesPico
+		},
+	}
+	rt, err := NewRuntime(handler, opts)
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	t.Cleanup(rt.Stop)
+	return rt
+}
+
+type runtimeFailureHandler struct {
+	NoopHandler
+	errors       []error
+	disconnected []Conn
+}
+
+func (h *runtimeFailureHandler) HandleError(_ context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+func (h *runtimeFailureHandler) HandleDisconnect(_ context.Context, conn Conn) {
+	h.disconnected = append(h.disconnected, conn)
+}
+
+type runtimeReentrantCloseHandler struct {
+	NoopHandler
+	rt                  *Runtime
+	conn                Conn
+	closeOnError        bool
+	closeOnDisconnect   bool
+	errors              int
+	disconnects         int
+	closingOnDisconnect bool
+	closeErr            error
+}
+
+func (h *runtimeReentrantCloseHandler) HandleError(context.Context, error) {
+	h.errors++
+	if h.closeOnError {
+		h.closeErr = h.rt.Close(h.conn)
+	}
+}
+
+func (h *runtimeReentrantCloseHandler) HandleDisconnect(_ context.Context, conn Conn) {
+	h.disconnects++
+	h.closingOnDisconnect = h.closingOnDisconnect || h.rt.isClosing(conn)
+	if h.closeOnDisconnect {
+		h.closeErr = h.rt.Close(conn)
+	}
+}
+
+func TestRuntimeTerminalPathsBeginCloseBeforeDisconnectExactlyOnce(t *testing.T) {
+	const conn = Conn(72)
+	errSentinel := errors.New("terminal failure")
+
+	tests := []struct {
+		name              string
+		closeOnError      bool
+		closeOnDisconnect bool
+		wantErrors        int
+		invoke            func(*Runtime)
+	}{
+		{
+			name:              "recv EOF",
+			closeOnDisconnect: true,
+			invoke: func(rt *Runtime) {
+				rt.onRecv(context.Background(), &uring.CQEView{}, int32(conn))
+			},
+		},
+		{
+			name:         "recv completion failure",
+			closeOnError: true,
+			wantErrors:   1,
+			invoke: func(rt *Runtime) {
+				rt.onRecv(context.Background(), &uring.CQEView{Res: -int32(zcall.EINVAL)}, int32(conn))
+			},
+		},
+		{
+			name:         "recv arm failure",
+			closeOnError: true,
+			wantErrors:   1,
+			invoke: func(rt *Runtime) {
+				rt.handleRecvArmError(context.Background(), conn, errSentinel)
+			},
+		},
+		{
+			name:         "connect failure",
+			closeOnError: true,
+			wantErrors:   1,
+			invoke: func(rt *Runtime) {
+				rt.failConnect(context.Background(), conn, errSentinel)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := &runtimeReentrantCloseHandler{
+				conn:              conn,
+				closeOnError:      tt.closeOnError,
+				closeOnDisconnect: tt.closeOnDisconnect,
+			}
+			rt := withTestSendStorage(&Runtime{
+				handler:             handler,
+				connBufs:            map[Conn][]byte{conn: make([]byte, 8)},
+				closing:             make(map[Conn]struct{}),
+				reading:             map[Conn]struct{}{conn: {}},
+				pendingConns:        map[Conn]struct{}{conn: {}},
+				pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+				pendingConnectRetry: make(map[Conn]struct{}),
+				closeStarter:        func(Conn) error { return nil },
+			})
+			handler.rt = rt
+
+			tt.invoke(rt)
+
+			if handler.closeErr != nil {
+				t.Fatalf("reentrant Close: %v", handler.closeErr)
+			}
+			if handler.errors != tt.wantErrors {
+				t.Fatalf("error callbacks = %d, want %d", handler.errors, tt.wantErrors)
+			}
+			if handler.disconnects != 1 {
+				t.Fatalf("disconnect callbacks = %d, want 1", handler.disconnects)
+			}
+			if !handler.closingOnDisconnect {
+				t.Fatal("HandleDisconnect observed a connection that was not closing")
+			}
+		})
+	}
+}
+
+func TestRuntimePollIdleReturnsWouldBlock(t *testing.T) {
+	rt := newInternalTestRuntime(t, NoopHandler{})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if err := rt.Poll(); !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("idle Poll err = %v, want %v", err, ErrWouldBlock)
+	}
+}
+
+func TestRuntimePollRejectsReentrantCall(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{
+		ctx:            context.Background(),
+		dispatchActive: true,
+	}
+	if err := rt.Poll(); !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("reentrant Poll err = %v, want ErrWouldBlock", err)
+	}
+}
+
+func TestRuntimePollReportsRetryProgress(t *testing.T) {
+	t.Run("send", func(t *testing.T) {
+		const conn = Conn(401)
+		calls := 0
+		rt := &Runtime{
+			backend:       &Backend{},
+			handler:       NoopHandler{},
+			closing:       make(map[Conn]struct{}),
+			sends:         map[Conn]*connSendState{conn: testSendState("payload")},
+			pendingSubmit: map[Conn]struct{}{conn: {}},
+			sendStarter: func(got Conn) error {
+				calls++
+				if got != conn {
+					t.Fatalf("send conn = %d, want %d", got, conn)
+				}
+				return nil
+			},
+			ctx: context.Background(),
+		}
+
+		if err := rt.Poll(); err != nil {
+			t.Fatalf("Poll after send retry progress: %v", err)
+		}
+		if calls != 1 || len(rt.pendingSubmit) != 0 {
+			t.Fatalf("send retry = calls:%d pending:%d, want 1 and 0", calls, len(rt.pendingSubmit))
+		}
+	})
+
+	t.Run("route-arm", func(t *testing.T) {
+		const conn = Conn(402)
+		calls := 0
+		rt := withTestSendStorage(&Runtime{
+			backend:     &Backend{},
+			handler:     NoopHandler{},
+			connBufs:    map[Conn][]byte{conn: make([]byte, 8)},
+			closing:     make(map[Conn]struct{}),
+			reading:     make(map[Conn]struct{}),
+			pendingRecv: map[Conn]struct{}{conn: {}},
+			recvStarter: func(got Conn) error {
+				calls++
+				if got != conn {
+					t.Fatalf("recv conn = %d, want %d", got, conn)
+				}
+				return nil
+			},
+			ctx: context.Background(),
+		})
+
+		if err := rt.Poll(); err != nil {
+			t.Fatalf("Poll after route-arm retry progress: %v", err)
+		}
+		if calls != 1 || len(rt.pendingRecv) != 0 {
+			t.Fatalf("route-arm retry = calls:%d pending:%d, want 1 and 0", calls, len(rt.pendingRecv))
+		}
+	})
+}
+
+func TestRuntimeStartBindsContextOnce(t *testing.T) {
+	t.Parallel()
+
+	first := context.WithValue(context.Background(), struct{ name string }{"ctx"}, "first")
+	second := context.WithValue(context.Background(), struct{ name string }{"ctx"}, "second")
+	rt := &Runtime{}
+
+	if err := rt.Start(first); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	firstCtx, firstCancel := rt.ctx, rt.cancel
+	if err := rt.Start(second); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start err = %v, want %v", err, ErrAlreadyStarted)
+	}
+	if rt.ctx != firstCtx || rt.cancel == nil || firstCancel == nil {
+		t.Fatal("second Start replaced the bound context or cancellation function")
+	}
+	firstCancel()
+}
+
+func TestRuntimeSendRejectsBeforeCopyAtConfiguredBounds(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(75)
+	rt := withTestSendStorage(&Runtime{
+		opts: RuntimeOptions{
+			MaxPendingSendBytes: 4,
+			MaxPendingSends:     1,
+		},
+		connBufs: map[Conn][]byte{conn: nil},
+		closing:  make(map[Conn]struct{}),
+		sends:    make(map[Conn]*connSendState),
+		sendStarter: func(Conn) error {
+			return nil
+		},
+	})
+
+	first := []byte("abcd")
+	if err := rt.Send(conn, first); err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	if err := rt.Send(conn, []byte("e")); !errors.Is(err, ErrSendQueueFull) {
+		t.Fatalf("second Send err = %v, want %v", err, ErrSendQueueFull)
+	}
+	first[0] = 'x'
+	if got := string(rt.sends[conn].current.buf); got != "abcd" {
+		t.Fatalf("accepted send copy = %q, want %q", got, "abcd")
+	}
+	if rt.sends[conn].bytes != 4 || rt.sends[conn].items != 1 {
+		t.Fatalf("send accounting = (%d bytes,%d items), want (4,1)", rt.sends[conn].bytes, rt.sends[conn].items)
+	}
+}
+
+func TestFailSendClosingSuppressesTerminalCallbacks(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(70)
+	handler := &runtimeFailureHandler{}
+	rt := &Runtime{
+		handler: handler,
+		closing: map[Conn]struct{}{conn: {}},
+		sends: map[Conn]*connSendState{
+			conn: testSendState("x"),
+		},
+	}
+
+	admission := rt.sends[conn]
+	rt.failSend(context.Background(), conn, uring.ErrInvalidParam)
+
+	if rt.sends[conn] != admission {
+		t.Fatal("failSend lost the admission identity before physical close")
+	}
+	if len(handler.errors) != 0 {
+		t.Fatalf("errors = %v, want none while closing", handler.errors)
+	}
+	if len(handler.disconnected) != 0 {
+		t.Fatalf("disconnects = %v, want none while closing", handler.disconnected)
+	}
+}
+
+func TestFailConnectCleansPendingAndDisconnectsOpenConn(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(71)
+	errSentinel := errors.New("connect failed")
+	handler := &runtimeFailureHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:             handler,
+		connBufs:            map[Conn][]byte{conn: nil},
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: {IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: map[Conn]struct{}{conn: {}},
+		closeStarter:        func(Conn) error { return nil },
+	})
+
+	rt.failConnect(context.Background(), conn, errSentinel)
+
+	if _, ok := rt.pendingConns[conn]; ok {
+		t.Fatal("failConnect should clear pending connect marker")
+	}
+	if _, ok := rt.pendingConnectAddrs[conn]; ok {
+		t.Fatal("failConnect should clear pending connect address")
+	}
+	if _, ok := rt.pendingConnectRetry[conn]; ok {
+		t.Fatal("failConnect should clear pending connect retry")
+	}
+	if len(handler.errors) != 1 || handler.errors[0] != errSentinel {
+		t.Fatalf("errors = %v, want [%v]", handler.errors, errSentinel)
+	}
+	if len(handler.disconnected) != 1 || handler.disconnected[0] != conn {
+		t.Fatalf("disconnects = %v, want [%d]", handler.disconnected, conn)
+	}
+}
+
+func TestSubmitConnectMissingAddress(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{pendingConnectAddrs: make(map[Conn]*net.TCPAddr)}
+	if err := rt.submitConnect(Conn(72)); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("submitConnect missing address: err = %v, want ErrNotConnected", err)
+	}
+}
+
+func TestSubmitSendWithoutCurrentIsNoop(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(73)
+	rt := &Runtime{
+		sends: map[Conn]*connSendState{
+			conn: {},
+		},
+	}
+	if err := rt.submitSend(conn); err != nil {
+		t.Fatalf("submitSend without current send: err = %v, want nil", err)
+	}
+}
+
+func TestMarkPendingSubmitInitializesMap(t *testing.T) {
+	t.Parallel()
+
+	var rt Runtime
+	const conn = Conn(74)
+	rt.markPendingSubmit(conn)
+	if _, ok := rt.pendingSubmit[conn]; !ok {
+		t.Fatal("markPendingSubmit should initialize pendingSubmit and store conn")
+	}
+}
+
+func testRuntimeRoutes(entries map[takt.Token]runtimeCompletionRoute) *tokenRouteTable[runtimeCompletionRoute] {
+	routes := newTokenRouteTable[runtimeCompletionRoute]()
+	for tok, route := range entries {
+		routes.Store(tok, route)
+	}
+	return routes
+}
+
+type runtimeCloseHandler struct {
+	NoopHandler
+	disconnected []Conn
+	closed       []int32
+	errors       []error
+}
+
+func (h *runtimeCloseHandler) HandleDisconnect(_ context.Context, conn Conn) {
+	h.disconnected = append(h.disconnected, conn)
+}
+
+func (h *runtimeCloseHandler) HandleClose(_ context.Context, fd int32) {
+	h.closed = append(h.closed, fd)
+}
+
+func (h *runtimeCloseHandler) HandleError(_ context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+type runtimeListenHandler struct {
+	NoopHandler
+	listened []Listener
+}
+
+func (h *runtimeListenHandler) HandleListen(_ context.Context, listener Listener) {
+	h.listened = append(h.listened, listener)
+}
+
+type runtimeSendHandler struct {
+	NoopHandler
+	written      []int
+	errors       []error
+	disconnected []Conn
+}
+
+func (h *runtimeSendHandler) HandleWritten(_ context.Context, _ Conn, n int) {
+	h.written = append(h.written, n)
+}
+
+func (h *runtimeSendHandler) HandleError(_ context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+func (h *runtimeSendHandler) HandleDisconnect(_ context.Context, conn Conn) {
+	h.disconnected = append(h.disconnected, conn)
+}
+
+func testTCPListenerFD(t *testing.T) (*net.TCPListener, int32) {
+	t.Helper()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("tcp listener unavailable: %v", err)
+	}
+	tcpLn, ok := ln.(*net.TCPListener)
+	if !ok {
+		ln.Close()
+		t.Fatalf("listener type = %T, want *net.TCPListener", ln)
+	}
+	raw, err := tcpLn.SyscallConn()
+	if err != nil {
+		tcpLn.Close()
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var fd int32
+	if err := raw.Control(func(p uintptr) {
+		fd = int32(p)
+	}); err != nil {
+		tcpLn.Close()
+		t.Fatalf("raw.Control: %v", err)
+	}
+	return tcpLn, fd
+}
+
+func TestRuntimeListenRejectsResolveError(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{}
+	if err := rt.Listen("tcp", "127.0.0.1:not-a-port"); err == nil {
+		t.Fatal("Listen with invalid address returned nil error")
+	}
+}
+
+func TestNormalizeListenTCPAddr(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		network string
+		addr    *net.TCPAddr
+		wantIP  net.IP
+		wantV6  bool
+	}{
+		{name: "tcp wildcard", network: "tcp", addr: &net.TCPAddr{}, wantIP: net.IPv6unspecified, wantV6: true},
+		{name: "tcp4 wildcard", network: "tcp4", addr: &net.TCPAddr{}, wantIP: net.IPv4zero},
+		{name: "tcp6 wildcard", network: "tcp6", addr: &net.TCPAddr{}, wantIP: net.IPv6unspecified, wantV6: true},
+		{name: "explicit IPv4", network: "tcp", addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, wantIP: net.IPv4(127, 0, 0, 1)},
+		{name: "explicit IPv6", network: "tcp", addr: &net.TCPAddr{IP: net.IPv6loopback}, wantIP: net.IPv6loopback, wantV6: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotV6 := normalizeListenTCPAddr(tt.network, tt.addr)
+			if !tt.addr.IP.Equal(tt.wantIP) {
+				t.Fatalf("normalized IP = %v, want %v", tt.addr.IP, tt.wantIP)
+			}
+			if gotV6 != tt.wantV6 {
+				t.Fatalf("IPv6 = %t, want %t", gotV6, tt.wantV6)
+			}
+		})
+	}
+}
+
+func TestRuntimeConnectRejectsResolveError(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{}
+	if _, err := rt.Connect("tcp", "127.0.0.1:not-a-port"); err == nil {
+		t.Fatal("Connect with invalid address returned nil error")
+	}
+}
+
+func TestNormalizeConnectTCPAddr(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		network string
+		addr    *net.TCPAddr
+		wantIP  net.IP
+		wantV6  bool
+	}{
+		{name: "tcp unspecified", network: "tcp", addr: &net.TCPAddr{}, wantIP: net.IPv4zero},
+		{name: "tcp4 unspecified", network: "tcp4", addr: &net.TCPAddr{}, wantIP: net.IPv4zero},
+		{name: "tcp6 unspecified", network: "tcp6", addr: &net.TCPAddr{}, wantIP: net.IPv6unspecified, wantV6: true},
+		{name: "explicit IPv4 unspecified", network: "tcp", addr: &net.TCPAddr{IP: net.IPv4zero}, wantIP: net.IPv4zero},
+		{name: "explicit IPv6 unspecified", network: "tcp", addr: &net.TCPAddr{IP: net.IPv6unspecified}, wantIP: net.IPv6unspecified, wantV6: true},
+		{name: "explicit IPv4", network: "tcp", addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, wantIP: net.IPv4(127, 0, 0, 1)},
+		{name: "explicit IPv6", network: "tcp", addr: &net.TCPAddr{IP: net.IPv6loopback}, wantIP: net.IPv6loopback, wantV6: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotV6 := normalizeConnectTCPAddr(tt.network, tt.addr)
+			if !tt.addr.IP.Equal(tt.wantIP) {
+				t.Fatalf("normalized IP = %v, want %v", tt.addr.IP, tt.wantIP)
+			}
+			if gotV6 != tt.wantV6 {
+				t.Fatalf("IPv6 = %t, want %t", gotV6, tt.wantV6)
+			}
+		})
+	}
+}
+
+func TestRuntimeConnectUnspecifiedAddressReachesSubmit(t *testing.T) {
+	for _, network := range []string{"tcp", "tcp4", "tcp6"} {
+		t.Run(network, func(t *testing.T) {
+			var submitted *net.TCPAddr
+			rt := withTestSendStorage(&Runtime{
+				handler:             NoopHandler{},
+				connBufs:            make(map[Conn][]byte),
+				pendingConns:        make(map[Conn]struct{}),
+				pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+			})
+			rt.connectStarter = func(conn Conn) error {
+				submitted = rt.pendingConnectAddrs[conn]
+				return ErrWouldBlock
+			}
+
+			_, err := rt.Connect(network, ":1")
+			if errors.Is(err, uring.ErrPermission) || errors.Is(err, sock.ErrAddressFamilyNotSupported) {
+				t.Skipf("socket setup unavailable: %v", err)
+			}
+			if !errors.Is(err, ErrWouldBlock) {
+				t.Fatalf("Connect unspecified address err = %v, want ErrWouldBlock", err)
+			}
+			if submitted == nil || len(submitted.IP) == 0 {
+				t.Fatalf("submitted address = %v, want concrete unspecified IP", submitted)
+			}
+		})
+	}
+}
+
+func TestRuntimeRegisterTimerStopped(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{stopped: true}
+	if _, err := rt.RegisterTimer(time.Second); !errors.Is(err, ErrClosed) {
+		t.Fatalf("RegisterTimer stopped err = %v, want ErrClosed", err)
+	}
+}
+
+func TestRuntimeRegisterTimerRejectsNonPositiveInterval(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		interval time.Duration
+	}{
+		{name: "zero", interval: 0},
+		{name: "negative", interval: -time.Nanosecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			timers := newTimerState()
+			rt := &Runtime{
+				timers:       timers,
+				pendingTimer: make(map[int]struct{}),
+				timerReadStarter: func(*timerEntry) error {
+					return nil
+				},
+			}
+			t.Cleanup(timers.closeAll)
+
+			id, err := rt.RegisterTimer(tt.interval)
+			if !errors.Is(err, ErrInvalidParam) {
+				t.Fatalf("RegisterTimer(%v) err = %v, want ErrInvalidParam", tt.interval, err)
+			}
+			if id != 0 {
+				t.Fatalf("RegisterTimer(%v) id = %d, want 0", tt.interval, id)
+			}
+			if got := len(timers.timers); got != 0 {
+				t.Fatalf("registered timers = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRuntimeRegisterTimerSubmitErrorRemovesTimer(t *testing.T) {
+	timers := newTimerState()
+	rt := &Runtime{
+		handler:      NoopHandler{},
+		timers:       timers,
+		pendingTimer: make(map[int]struct{}),
+		timerReadStarter: func(*timerEntry) error {
+			return ErrWouldBlock
+		},
+	}
+	t.Cleanup(timers.closeAll)
+
+	id, err := rt.RegisterTimer(time.Second)
+	if !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("RegisterTimer submit err = %v, want ErrWouldBlock", err)
+	}
+	if id != 0 {
+		t.Fatalf("RegisterTimer id = %d, want 0 on submit error", id)
+	}
+	if got := len(timers.timers); got != 0 {
+		t.Fatalf("timer count = %d, want 0 after submit failure", got)
+	}
+	if got := len(rt.pendingTimer); got != 0 {
+		t.Fatalf("pending timer count = %d, want 0 after submit failure cleanup", got)
+	}
+}
+
+func TestRuntimeListenFDStartAcceptErrorCleansListener(t *testing.T) {
+	var fds [2]int32
+	if errno := zcall.Pipe2(&fds, zcall.O_CLOEXEC); errno != 0 {
+		t.Fatalf("Pipe2: %v", zcall.Errno(errno))
+	}
+	fd := fds[0]
+	t.Cleanup(func() {
+		zcall.Close(uintptr(fds[0]))
+		zcall.Close(uintptr(fds[1]))
+	})
+
+	handler := &runtimeListenHandler{}
+	rt := &Runtime{
+		handler:       handler,
+		listeners:     make(map[Listener]struct{}),
+		pendingAccept: make(map[Listener]struct{}),
+		acceptStarter: func(Listener) error {
+			return ErrWouldBlock
+		},
+	}
+
+	if err := rt.ListenFD(fd); !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("ListenFD start accept err = %v, want ErrWouldBlock", err)
+	}
+	if got := len(rt.listeners); got != 0 {
+		t.Fatalf("listeners = %d, want 0 after start accept failure", got)
+	}
+	if got := len(handler.listened); got != 0 {
+		t.Fatalf("listened = %v, want no HandleListen on start failure", handler.listened)
+	}
+	flags, errno := zcall.Syscall4(iofd.SYS_FCNTL, uintptr(fd), iofd.F_GETFL, 0, 0)
+	if errno != 0 {
+		t.Fatalf("fcntl(F_GETFL): %v", zcall.Errno(errno))
+	}
+	if flags&iofd.O_NONBLOCK != 0 {
+		t.Fatal("ListenFD start failure did not restore the listener's blocking mode")
+	}
+}
+
+func TestRuntimeListenSetupStartAcceptErrorCleansSocket(t *testing.T) {
+	handler := &runtimeListenHandler{}
+	rt := &Runtime{
+		handler:       handler,
+		opts:          DefaultRuntimeOptions(),
+		listeners:     make(map[Listener]struct{}),
+		pendingAccept: make(map[Listener]struct{}),
+		acceptStarter: func(Listener) error {
+			return ErrWouldBlock
+		},
+	}
+
+	err := rt.Listen("tcp4", "127.0.0.1:0")
+	if errors.Is(err, uring.ErrPermission) {
+		t.Skipf("socket setup unavailable: %v", err)
+	}
+	if !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("Listen start accept err = %v, want ErrWouldBlock", err)
+	}
+	if got := len(rt.listeners); got != 0 {
+		t.Fatalf("listeners = %d, want 0 after Listen start failure", got)
+	}
+	if got := len(handler.listened); got != 0 {
+		t.Fatalf("listened = %v, want no HandleListen on Listen failure", handler.listened)
+	}
+}
+
+func TestRuntimeListenWildcardReachesAcceptArm(t *testing.T) {
+	for _, network := range []string{"tcp", "tcp4", "tcp6"} {
+		t.Run(network, func(t *testing.T) {
+			handler := &runtimeListenHandler{}
+			rt := &Runtime{
+				handler:       handler,
+				opts:          DefaultRuntimeOptions(),
+				listeners:     make(map[Listener]struct{}),
+				pendingAccept: make(map[Listener]struct{}),
+				acceptStarter: func(Listener) error {
+					return ErrWouldBlock
+				},
+			}
+
+			err := rt.Listen(network, ":0")
+			if errors.Is(err, uring.ErrPermission) || errors.Is(err, sock.ErrAddressFamilyNotSupported) {
+				t.Skipf("socket setup unavailable: %v", err)
+			}
+			if !errors.Is(err, ErrWouldBlock) {
+				t.Fatalf("Listen wildcard err = %v, want ErrWouldBlock", err)
+			}
+		})
+	}
+}
+
+func TestFatalAcceptArmErrorClosesOwnedListener(t *testing.T) {
+	tcpLn, fd := testTCPListenerFD(t)
+	handler := &runtimeCloseHandler{}
+	rt := &Runtime{
+		handler:       handler,
+		listeners:     map[Listener]struct{}{Listener(fd): {}},
+		pendingAccept: make(map[Listener]struct{}),
+	}
+
+	rt.handleAcceptArmError(context.Background(), Listener(fd), uring.ErrInvalidParam)
+
+	if _, ok := rt.listeners[Listener(fd)]; ok {
+		t.Fatal("fatal accept arm error retained listener bookkeeping")
+	}
+	if errno := zcall.Close(uintptr(fd)); errno != uintptr(zcall.EBADF) {
+		t.Fatalf("second listener close errno = %d, want EBADF", errno)
+	}
+	_ = tcpLn.Close()
+}
+
+func TestRuntimeConnectSubmitErrorCleansPendingState(t *testing.T) {
+	rt := withTestSendStorage(&Runtime{
+		handler:             NoopHandler{},
+		connBufs:            make(map[Conn][]byte),
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        make(map[Conn]struct{}),
+		pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+		pendingConnectRetry: make(map[Conn]struct{}),
+		connectStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	_, err := rt.Connect("tcp4", "127.0.0.1:1")
+	if errors.Is(err, uring.ErrPermission) {
+		t.Skipf("socket setup unavailable: %v", err)
+	}
+	if !errors.Is(err, ErrWouldBlock) {
+		t.Fatalf("Connect submit err = %v, want ErrWouldBlock", err)
+	}
+	if got := len(rt.connBufs); got != 0 {
+		t.Fatalf("connBufs = %d, want 0 after connect submit failure", got)
+	}
+	if got := len(rt.pendingConns); got != 0 {
+		t.Fatalf("pendingConns = %d, want 0 after connect submit failure", got)
+	}
+	if got := len(rt.pendingConnectAddrs); got != 0 {
+		t.Fatalf("pendingConnectAddrs = %d, want 0 after connect submit failure", got)
+	}
+	if got := len(rt.pendingConnectRetry); got != 0 {
+		t.Fatalf("pendingConnectRetry = %d, want 0 after connect submit failure", got)
+	}
+}
+
+func TestRuntimeRegisterTimerSuccessWithStarter(t *testing.T) {
+	timers := newTimerState()
+	calls := 0
+	rt := &Runtime{
+		handler:      NoopHandler{},
+		timers:       timers,
+		pendingTimer: make(map[int]struct{}),
+		timerReadStarter: func(*timerEntry) error {
+			calls++
+			return nil
+		},
+	}
+	t.Cleanup(timers.closeAll)
+
+	id, err := rt.RegisterTimer(time.Second)
+	if err != nil {
+		t.Fatalf("RegisterTimer: %v", err)
+	}
+	if id == 0 {
+		t.Fatal("RegisterTimer id = 0, want non-zero timer id")
+	}
+	if calls != 1 {
+		t.Fatalf("timer read starter calls = %d, want 1", calls)
+	}
+	if _, ok := timers.timers[id]; !ok {
+		t.Fatal("timer should remain registered after successful submit hook")
+	}
+}
+
+func TestRuntimeFlushPendingConnectArmWouldBlockRetainsRetry(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(301)
+	rt := withTestSendStorage(&Runtime{
+		handler:             NoopHandler{},
+		connBufs:            map[Conn][]byte{conn: nil},
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: {IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: map[Conn]struct{}{conn: {}},
+		connectStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.flushPendingConnectArms(context.Background())
+
+	if _, ok := rt.pendingConnectRetry[conn]; !ok {
+		t.Fatal("ErrWouldBlock connect arm should remain pending")
+	}
+}
+
+func TestRuntimeHandleConnectWouldBlockTerminalSubmitFailure(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(313)
+	errSentinel := errors.New("connect retry failed")
+	handler := &runtimeFailureHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler: handler,
+		connBufs: map[Conn][]byte{
+			conn: nil,
+		},
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: {IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: map[Conn]struct{}{conn: {}},
+		connectStarter: func(Conn) error {
+			return errSentinel
+		},
+		closeStarter: func(Conn) error { return nil },
+	})
+
+	rt.handleConnectWouldBlock(context.Background(), conn)
+
+	if _, ok := rt.pendingConns[conn]; ok {
+		t.Fatal("terminal connect retry failure should clear pending connect marker")
+	}
+	if _, ok := rt.pendingConnectAddrs[conn]; ok {
+		t.Fatal("terminal connect retry failure should clear address witness")
+	}
+	if _, ok := rt.pendingConnectRetry[conn]; ok {
+		t.Fatal("terminal connect retry failure should clear retry marker")
+	}
+	if len(handler.errors) != 1 || handler.errors[0] != errSentinel {
+		t.Fatalf("errors = %v, want [%v]", handler.errors, errSentinel)
+	}
+	if len(handler.disconnected) != 1 || handler.disconnected[0] != conn {
+		t.Fatalf("disconnects = %v, want [%d]", handler.disconnected, conn)
+	}
+}
+
+func TestRuntimeFlushPendingRecvArmWouldBlockRetainsRetry(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(302)
+	rt := withTestSendStorage(&Runtime{
+		handler:     NoopHandler{},
+		connBufs:    map[Conn][]byte{conn: make([]byte, 8)},
+		closing:     make(map[Conn]struct{}),
+		reading:     make(map[Conn]struct{}),
+		pendingRecv: map[Conn]struct{}{conn: {}},
+		recvStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.flushPendingRecvArms(context.Background())
+
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("ErrWouldBlock recv arm should remain pending")
+	}
+	if _, ok := rt.reading[conn]; ok {
+		t.Fatal("ErrWouldBlock recv arm should not mark a read in flight")
+	}
+}
+
+func TestRuntimeHandleRecvArmTerminalFailureReportsAndDisconnects(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(314)
+	errSentinel := errors.New("recv arm failed")
+	handler := &runtimeFailureHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:      handler,
+		connBufs:     map[Conn][]byte{conn: nil},
+		closing:      make(map[Conn]struct{}),
+		closeStarter: func(Conn) error { return nil },
+	})
+
+	rt.handleRecvArmError(context.Background(), conn, errSentinel)
+
+	if len(handler.errors) != 1 || handler.errors[0] != errSentinel {
+		t.Fatalf("errors = %v, want [%v]", handler.errors, errSentinel)
+	}
+	if len(handler.disconnected) != 1 || handler.disconnected[0] != conn {
+		t.Fatalf("disconnects = %v, want [%d]", handler.disconnected, conn)
+	}
+}
+
+func TestRuntimeFlushPendingAcceptArmWouldBlockRetainsRetry(t *testing.T) {
+	t.Parallel()
+
+	const listener = Listener(303)
+	rt := &Runtime{
+		handler:       NoopHandler{},
+		listeners:     map[Listener]struct{}{listener: {}},
+		pendingAccept: map[Listener]struct{}{listener: {}},
+		acceptStarter: func(Listener) error {
+			return ErrWouldBlock
+		},
+	}
+
+	rt.flushPendingAcceptArms(context.Background())
+
+	if _, ok := rt.pendingAccept[listener]; !ok {
+		t.Fatal("ErrWouldBlock accept arm should remain pending")
+	}
+}
+
+func TestRuntimeFlushPendingTimerReadArmWouldBlockRetainsRetry(t *testing.T) {
+	t.Parallel()
+
+	const id = 304
+	rt := &Runtime{
+		handler:      NoopHandler{},
+		timers:       &timerState{timers: map[int]*timerEntry{id: {id: id}}},
+		pendingTimer: map[int]struct{}{id: {}},
+		timerReadStarter: func(*timerEntry) error {
+			return ErrWouldBlock
+		},
+	}
+
+	rt.flushPendingTimerReadArms(context.Background())
+
+	if _, ok := rt.pendingTimer[id]; !ok {
+		t.Fatal("ErrWouldBlock timer read arm should remain pending")
+	}
+}
+
+func TestRuntimeHandleTimerReadArmTerminalFailureRemovesTimer(t *testing.T) {
+	timers := newTimerState()
+	id, entry, err := timers.register(time.Second)
+	if err != nil {
+		t.Skipf("timerfd unavailable: %v", err)
+	}
+	t.Cleanup(timers.closeAll)
+
+	errSentinel := errors.New("timer read arm failed")
+	handler := &runtimeCloseHandler{}
+	rt := &Runtime{
+		handler:      handler,
+		timers:       timers,
+		routes:       newTokenRouteTable[runtimeCompletionRoute](),
+		pendingTimer: map[int]struct{}{id: {}},
+	}
+
+	rt.handleTimerReadArmError(context.Background(), entry, errSentinel)
+
+	if _, ok := timers.timers[id]; ok {
+		t.Fatal("terminal timer read arm failure should remove timer")
+	}
+	if _, ok := rt.pendingTimer[id]; ok {
+		t.Fatal("terminal timer read arm failure should clear pending timer marker")
+	}
+	if len(handler.errors) != 1 || handler.errors[0] != errSentinel {
+		t.Fatalf("errors = %v, want [%v]", handler.errors, errSentinel)
+	}
+}
+
+func TestRuntimeFlushPendingRouteArmsDropsStaleMarkers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		closingConn = Conn(305)
+		missingConn = Conn(306)
+		readingConn = Conn(307)
+		listener    = Listener(308)
+		timerID     = 309
+	)
+	rt := withTestSendStorage(&Runtime{
+		handler:             NoopHandler{},
+		connBufs:            map[Conn][]byte{readingConn: make([]byte, 8)},
+		closing:             map[Conn]struct{}{closingConn: {}},
+		reading:             map[Conn]struct{}{readingConn: {}},
+		pendingConnectRetry: map[Conn]struct{}{closingConn: {}, missingConn: {}},
+		pendingRecv:         map[Conn]struct{}{closingConn: {}, missingConn: {}, readingConn: {}},
+		listeners:           make(map[Listener]struct{}),
+		pendingAccept:       map[Listener]struct{}{listener: {}},
+		timers:              &timerState{timers: make(map[int]*timerEntry)},
+		pendingTimer:        map[int]struct{}{timerID: {}},
+	})
+
+	rt.flushPendingRouteArms(context.Background())
+
+	if got := len(rt.pendingConnectRetry); got != 0 {
+		t.Fatalf("pendingConnectRetry = %d, want 0 stale markers", got)
+	}
+	if got := len(rt.pendingRecv); got != 0 {
+		t.Fatalf("pendingRecv = %d, want 0 stale markers", got)
+	}
+	if got := len(rt.pendingAccept); got != 0 {
+		t.Fatalf("pendingAccept = %d, want 0 stale markers", got)
+	}
+	if got := len(rt.pendingTimer); got != 0 {
+		t.Fatalf("pendingTimer = %d, want 0 stale markers", got)
+	}
+}
+
+func TestRuntimeOnSendReportsErrorWithoutState(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(310)
+	handler := &runtimeSendHandler{}
+	rt := &Runtime{
+		handler: handler,
+		closing: make(map[Conn]struct{}),
+		sends:   make(map[Conn]*connSendState),
+	}
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EINVAL)}, int32(conn))
+
+	if len(handler.errors) != 1 {
+		t.Fatalf("errors = %v, want one terminal send error", handler.errors)
+	}
+	if len(handler.disconnected) != 0 {
+		t.Fatalf("disconnects = %v, want none without open conn state", handler.disconnected)
+	}
+}
+
+func TestRuntimeOnSendFullCompletionDeliversWritten(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(311)
+	handler := &runtimeSendHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: map[Conn][]byte{conn: nil},
+		closing:  make(map[Conn]struct{}),
+		sends: map[Conn]*connSendState{
+			conn: testSendState("hello"),
+		},
+	})
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: 5}, int32(conn))
+
+	if rt.sends[conn].current != nil || rt.sends[conn].items != 0 {
+		t.Fatal("completed send should return its reusable storage")
+	}
+	if len(handler.written) != 1 || handler.written[0] != 5 {
+		t.Fatalf("written = %v, want [5]", handler.written)
+	}
+}
+
+func TestRuntimeOnSendAfterStopRetainsQueuedSuccessorForShutdown(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(313)
+	handler := &runtimeSendHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		stopped:  true,
+		connBufs: map[Conn][]byte{conn: nil},
+		closing:  make(map[Conn]struct{}),
+		sends: map[Conn]*connSendState{
+			conn: testSendState("hello", "next"),
+		},
+	})
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: 5}, int32(conn))
+
+	if state := rt.sends[conn]; state == nil || state.items != 1 || string(state.current.remaining()) != "next" {
+		t.Fatal("stop should leave queued successor for shutdown without submitting it")
+	}
+	if len(handler.written) != 1 || handler.written[0] != 5 {
+		t.Fatalf("written = %v, want [5]", handler.written)
+	}
+	if len(handler.errors) != 0 {
+		t.Fatalf("errors = %v, want none", handler.errors)
+	}
+	if len(handler.disconnected) != 0 {
+		t.Fatalf("disconnects = %v, want none", handler.disconnected)
+	}
+}
+
+func TestRuntimeOnSendZeroResultClearsCurrentWithoutOpenConn(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(312)
+	handler := &runtimeSendHandler{}
+	rt := &Runtime{
+		handler: handler,
+		closing: make(map[Conn]struct{}),
+		sends: map[Conn]*connSendState{
+			conn: testSendState("hello"),
+		},
+	}
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: 0}, int32(conn))
+
+	if _, ok := rt.sends[conn]; ok {
+		t.Fatal("zero-result send failure should clear send state")
+	}
+	if len(handler.errors) != 0 {
+		t.Fatalf("errors = %v, want none for nil failSend error", handler.errors)
+	}
+	if len(handler.disconnected) != 0 {
+		t.Fatalf("disconnects = %v, want none without open conn state", handler.disconnected)
+	}
+}
+
+func TestRuntimeDrainReturnsWhenNoRoutesRemain(t *testing.T) {
+	handler := &runtimeCloseHandler{}
+	rt := newInternalTestRuntime(t, handler)
+
+	rt.drain(context.Background())
+
+	if len(handler.errors) != 0 {
+		t.Fatalf("drain errors = %v, want none", handler.errors)
+	}
+}
+
+func TestRuntimeSubmitDrainCancelsRemembersCancelRoute(t *testing.T) {
+	handler := &runtimeCloseHandler{}
+	rt := newInternalTestRuntime(t, handler)
+
+	const original = takt.Token(123)
+	rt.rememberRoute(original, runtimeRouteRecv, 44)
+	cancelled := make(map[takt.Token]struct{})
+
+	rt.submitDrainCancels(context.Background(), cancelled)
+
+	if _, ok := cancelled[original]; !ok {
+		t.Fatal("submitDrainCancels should mark original token as cancelled")
+	}
+	foundCancelRoute := false
+	rt.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+		if tok != original && route.kind == runtimeRouteCancel {
+			foundCancelRoute = true
+		}
+		return true
+	})
+	if !foundCancelRoute {
+		t.Fatal("submitDrainCancels should remember the cancel submission route")
+	}
+	if len(handler.errors) != 0 {
+		t.Fatalf("submitDrainCancels errors = %v, want none", handler.errors)
+	}
+
+	rt.routes.Clear()
+}
+
+func TestSubmitDrainCancelsFailureDoesNotPoisonRetry(t *testing.T) {
+	t.Parallel()
+
+	const (
+		targetTok = takt.Token(201)
+		cancelTok = takt.Token(202)
+	)
+	handler := &runtimeCloseHandler{}
+	attempts := 0
+	rt := &Runtime{
+		handler:         handler,
+		routes:          testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteRecv, fd: 17}}),
+		cancelRequested: make(map[takt.Token]struct{}),
+		cancelStarter: func(target takt.Token) (takt.Token, error) {
+			attempts++
+			if attempts == 1 {
+				return 0, ErrInvalidParam
+			}
+			return cancelTok, nil
+		},
+	}
+
+	if rt.submitDrainCancels(context.Background(), rt.cancelRequested) {
+		t.Fatal("fatal cancel submission should stop the current drain attempt")
+	}
+	if _, ok := rt.cancelRequested[targetTok]; ok {
+		t.Fatal("failed cancellation must not poison a later Stop retry")
+	}
+	if !rt.submitDrainCancels(context.Background(), rt.cancelRequested) {
+		t.Fatal("later cancellation retry should succeed")
+	}
+	if _, ok := rt.cancelRequested[targetTok]; !ok {
+		t.Fatal("successful cancellation should mark the target")
+	}
+	if _, ok := rt.routes.Load(cancelTok); !ok {
+		t.Fatal("successful cancellation should remember its completion route")
+	}
+}
+
+func TestCloseFallbackReturnsNilAfterSynchronousClose(t *testing.T) {
+	handler := &runtimeCloseHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	exhaustExtSQEs(t, rt)
+
+	const conn = Conn(123456791)
+	rt.connBufs[conn] = nil
+
+	if err := rt.Close(conn); err != nil {
+		t.Fatalf("Close fallback: err = %v, want nil", err)
+	}
+	if _, ok := rt.closing[conn]; ok {
+		t.Fatal("synchronous close fallback should clear closing state")
+	}
+	if len(handler.disconnected) != 1 || handler.disconnected[0] != conn {
+		t.Fatalf("disconnected = %v, want [%d]", handler.disconnected, conn)
+	}
+	if len(handler.closed) != 1 || handler.closed[0] != int32(conn) {
+		t.Fatalf("closed = %v, want [%d]", handler.closed, conn)
+	}
+}
+
+func TestCloseRetainsDescriptorAndReadSlotUntilTargetCompletion(t *testing.T) {
+	t.Parallel()
+
+	const (
+		conn      = Conn(-1)
+		nextConn  = Conn(-2)
+		targetTok = takt.Token(41)
+		cancelTok = takt.Token(42)
+	)
+	handler := &runtimeCloseHandler{}
+	readPool := NewReadPool(1, TierSmall)
+	if idx := readPool.Acquire(conn); idx < 0 {
+		t.Fatal("Acquire(conn) = -1, want pooled slot")
+	}
+	rt := withTestSendStorage(&Runtime{
+		handler:             handler,
+		routes:              testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteRecv, fd: int32(conn)}}),
+		connBufs:            map[Conn][]byte{conn: readPool.Buffer(conn)},
+		closing:             make(map[Conn]struct{}),
+		reading:             map[Conn]struct{}{conn: {}},
+		sends:               make(map[Conn]*connSendState),
+		readPool:            readPool,
+		cancelRequested:     make(map[takt.Token]struct{}),
+		pendingConns:        make(map[Conn]struct{}),
+		pendingSubmit:       make(map[Conn]struct{}),
+		pendingRecv:         make(map[Conn]struct{}),
+		pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+		pendingConnectRetry: make(map[Conn]struct{}),
+		cancelStarter: func(target takt.Token) (takt.Token, error) {
+			if target != targetTok {
+				t.Fatalf("cancel target = %d, want %d", target, targetTok)
+			}
+			return cancelTok, nil
+		},
+	})
+
+	if err := rt.Close(conn); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, ok := rt.closing[conn]; !ok {
+		t.Fatal("connection should remain retiring while receive target is live")
+	}
+	if len(handler.closed) != 0 {
+		t.Fatalf("closed = %v, want none before target completion", handler.closed)
+	}
+	if idx := readPool.Acquire(nextConn); idx >= 0 {
+		t.Fatalf("Acquire(nextConn) = %d, want no reuse before target completion", idx)
+	}
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(cancelTok, 0, 0))
+	if len(handler.closed) != 0 {
+		t.Fatalf("closed = %v, cancellation CQE alone must not close descriptor", handler.closed)
+	}
+	if _, ok := rt.routes.Load(targetTok); !ok {
+		t.Fatal("cancellation CQE must not consume the target route")
+	}
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(targetTok, -int32(zcall.ECANCELED), 0))
+	if _, ok := rt.closing[conn]; ok {
+		t.Fatal("target completion should finish connection retirement")
+	}
+	if len(handler.closed) != 1 || handler.closed[0] != int32(conn) {
+		t.Fatalf("closed = %v, want [%d]", handler.closed, conn)
+	}
+	if idx := readPool.Acquire(nextConn); idx < 0 {
+		t.Fatal("read slot should become reusable after target completion")
+	}
+}
+
+func TestStopListenerRetainsDescriptorUntilAcceptTargetCompletion(t *testing.T) {
+	t.Parallel()
+
+	const (
+		listener  = Listener(-1)
+		targetTok = takt.Token(51)
+		cancelTok = takt.Token(52)
+	)
+	handler := &runtimeCloseHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:             handler,
+		stopped:             true,
+		listeners:           map[Listener]struct{}{listener: {}},
+		pendingAccept:       make(map[Listener]struct{}),
+		routes:              testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteAccept, fd: int32(listener)}}),
+		cancelRequested:     make(map[takt.Token]struct{}),
+		connBufs:            make(map[Conn][]byte),
+		closing:             make(map[Conn]struct{}),
+		reading:             make(map[Conn]struct{}),
+		pendingConns:        make(map[Conn]struct{}),
+		pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
+		pendingConnectRetry: make(map[Conn]struct{}),
+		pendingSubmit:       make(map[Conn]struct{}),
+		pendingRecv:         make(map[Conn]struct{}),
+		sends:               make(map[Conn]*connSendState),
+		cancelStarter: func(target takt.Token) (takt.Token, error) {
+			if target != targetTok {
+				t.Fatalf("cancel target = %d, want %d", target, targetTok)
+			}
+			return cancelTok, nil
+		},
+	})
+
+	rt.closeListeners(context.Background())
+	if _, ok := rt.listeners[listener]; !ok {
+		t.Fatal("listener must remain owned while accept target is live")
+	}
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(cancelTok, 0, 0))
+	if _, ok := rt.listeners[listener]; !ok {
+		t.Fatal("cancellation CQE alone must not retire listener")
+	}
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(targetTok, -int32(zcall.ECANCELED), 0))
+	if _, ok := rt.listeners[listener]; ok {
+		t.Fatal("terminal accept target should retire listener")
+	}
+	if len(handler.errors) != 0 {
+		t.Fatalf("expected shutdown cancellation should not report errors: %v", handler.errors)
+	}
+}
+
+func TestShutdownRetainsOwnershipAfterCancelSubmissionFailureAndCanRetry(t *testing.T) {
+	const (
+		conn      = Conn(-1)
+		targetTok = takt.Token(61)
+	)
+	handler := &runtimeCloseHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:         handler,
+		routes:          newTokenRouteTable[runtimeCompletionRoute](),
+		connBufs:        map[Conn][]byte{conn: {0}},
+		closing:         make(map[Conn]struct{}),
+		reading:         map[Conn]struct{}{conn: {}},
+		sends:           make(map[Conn]*connSendState),
+		cancelRequested: make(map[takt.Token]struct{}),
+	})
+	rt.rememberRoute(targetTok, runtimeRouteRecv, int32(conn))
+	rt.cancelStarter = func(takt.Token) (takt.Token, error) {
+		return 0, ErrInvalidParam
+	}
+
+	if err := rt.Shutdown(); !errors.Is(err, ErrDrainTimeout) {
+		t.Fatalf("first Shutdown error = %v, want ErrDrainTimeout", err)
+	}
+
+	if rt.stopComplete {
+		t.Fatal("failed target cancellation must not complete Shutdown")
+	}
+	if _, ok := rt.closing[conn]; !ok {
+		t.Fatal("incomplete Shutdown must retain connection ownership")
+	}
+	if _, ok := rt.routes.Load(targetTok); !ok {
+		t.Fatal("incomplete Shutdown must retain the target route")
+	}
+	if _, ok := rt.cancelRequested[targetTok]; ok {
+		t.Fatal("failed cancellation must remain retryable")
+	}
+	if world := rt.snapshotWorld(); !world.Stopping || !RuntimeWorldValid(world) {
+		t.Fatalf("incomplete Shutdown world = %#v, want valid Stopping state", world)
+	}
+
+	// Model the terminal target completion, then retry the retained shutdown.
+	rt.routes.Delete(targetTok)
+	if err := rt.Shutdown(); err != nil {
+		t.Fatalf("second Shutdown: %v", err)
+	}
+
+	if !rt.stopComplete {
+		t.Fatal("later Shutdown should complete after the target settles")
+	}
+	if world := rt.snapshotWorld(); !world.Stopped || !RuntimeWorldValid(world) {
+		t.Fatalf("completed Shutdown world = %#v, want valid Stopped state", world)
+	}
+}
+
+type runtimeReentrantShutdownHandler struct {
+	NoopHandler
+	rt              *Runtime
+	dataCalls       int
+	stopCalls       int
+	dataShutdownErr error
+	stopShutdownErr error
+}
+
+func (h *runtimeReentrantShutdownHandler) HandleData(context.Context, Conn, []byte) {
+	h.dataCalls++
+	h.dataShutdownErr = h.rt.Shutdown()
+}
+
+func (h *runtimeReentrantShutdownHandler) HandleStop(context.Context) {
+	h.stopCalls++
+	h.stopShutdownErr = h.rt.Shutdown()
+}
+
+func TestHandlerShutdownDefersToPollBoundary(t *testing.T) {
+	t.Parallel()
+
+	const (
+		conn = Conn(-1)
+		tok  = takt.Token(62)
+	)
+	handler := &runtimeReentrantShutdownHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:        handler,
+		routes:         testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{tok: {kind: runtimeRouteRecv, fd: int32(conn)}}),
+		connBufs:       map[Conn][]byte{conn: {'x'}},
+		closing:        make(map[Conn]struct{}),
+		reading:        map[Conn]struct{}{conn: {}},
+		ctx:            context.Background(),
+		dispatchActive: true,
+	})
+	handler.rt = rt
+
+	rt.handleExtCQE(rt.ctx, tokenExtCQE(tok, 1, 0))
+
+	if handler.dataCalls != 1 {
+		t.Fatalf("HandleData calls = %d, want 1", handler.dataCalls)
+	}
+	if !errors.Is(handler.dataShutdownErr, ErrWouldBlock) {
+		t.Fatalf("handler Shutdown err = %v, want ErrWouldBlock", handler.dataShutdownErr)
+	}
+	if !rt.stopRequested || rt.stopped || rt.stopComplete {
+		t.Fatalf("deferred stop state = requested:%t stopped:%t complete:%t", rt.stopRequested, rt.stopped, rt.stopComplete)
+	}
+	if world := rt.snapshotWorld(); !world.Stopping || !RuntimeWorldValid(world) {
+		t.Fatalf("deferred Shutdown world = %#v, want valid Stopping state", world)
+	}
+
+	if err := rt.finishDispatch(nil); err != nil {
+		t.Fatalf("finishDispatch: %v", err)
+	}
+	if rt.dispatchActive || rt.stopRequested || !rt.stopped || !rt.stopComplete {
+		t.Fatalf("terminal stop state = dispatch:%t requested:%t stopped:%t complete:%t", rt.dispatchActive, rt.stopRequested, rt.stopped, rt.stopComplete)
+	}
+	if handler.stopCalls != 1 {
+		t.Fatalf("HandleStop calls = %d, want 1", handler.stopCalls)
+	}
+	if !errors.Is(handler.stopShutdownErr, ErrWouldBlock) {
+		t.Fatalf("recursive Shutdown err = %v, want ErrWouldBlock", handler.stopShutdownErr)
+	}
+}
+
+func TestRetainRuntimeOnIncompleteShutdown(t *testing.T) {
+	rt := &Runtime{}
+	cause := errors.Join(context.Canceled, ErrDrainTimeout)
+	err := retainRuntimeOnIncompleteShutdown(rt, cause)
+	var shutdownErr *ShutdownError
+	if !errors.As(err, &shutdownErr) {
+		t.Fatalf("error = %T, want *ShutdownError", err)
+	}
+	if shutdownErr.Runtime != rt || !errors.Is(shutdownErr, context.Canceled) || !errors.Is(shutdownErr, ErrDrainTimeout) {
+		t.Fatalf("shutdown error = %#v, want retained runtime and joined causes", shutdownErr)
+	}
+
+	rt.stopComplete = true
+	if got := retainRuntimeOnIncompleteShutdown(rt, cause); got != cause {
+		t.Fatalf("completed shutdown error = %v, want original cause", got)
+	}
+}
+
+func TestCloseListenersClearsListenerAndPendingAccept(t *testing.T) {
+	t.Parallel()
+
+	const listener = Listener(-1)
+	handler := &runtimeCloseHandler{}
+	rt := &Runtime{
+		handler:       handler,
+		listeners:     map[Listener]struct{}{listener: {}},
+		pendingAccept: map[Listener]struct{}{listener: {}},
+	}
+
+	rt.closeListeners(context.Background())
+
+	if got := len(rt.listeners); got != 0 {
+		t.Fatalf("listeners length = %d, want 0", got)
+	}
+	if got := len(rt.pendingAccept); got != 0 {
+		t.Fatalf("pendingAccept length = %d, want 0", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("errors = %v, want none for EBADF listener cleanup", handler.errors)
+	}
+}
+
+func TestSubmitDrainCancelsWouldBlockPreservesRoutes(t *testing.T) {
+	handler := &runtimeCloseHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	exhaustExtSQEs(t, rt)
+
+	const (
+		targetTok  = takt.Token(31)
+		cancelTok  = takt.Token(32)
+		alreadyTok = takt.Token(33)
+	)
+	rt.routes = testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
+		targetTok:  {kind: runtimeRouteRecv, fd: 41},
+		cancelTok:  {kind: runtimeRouteCancel, fd: 0},
+		alreadyTok: {kind: runtimeRouteSend, fd: 42},
+	})
+	cancelled := map[takt.Token]struct{}{alreadyTok: {}}
+
+	rt.submitDrainCancels(context.Background(), cancelled)
+
+	if _, ok := rt.routes.Load(targetTok); !ok {
+		t.Fatal("ErrWouldBlock cancel submission should preserve target route")
+	}
+	if _, ok := cancelled[targetTok]; ok {
+		t.Fatal("ErrWouldBlock cancel submission should not mark target as cancelled")
+	}
+	if _, ok := rt.routes.Load(cancelTok); !ok {
+		t.Fatal("existing cancel route should be skipped and preserved")
+	}
+	if _, ok := cancelled[alreadyTok]; !ok {
+		t.Fatal("pre-cancelled route marker should be preserved")
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("errors = %v, want none for ErrWouldBlock drain cancel", handler.errors)
+	}
+}
+
+func TestHandleExtCQEAcceptKeepsRouteWhileMore(t *testing.T) {
+	t.Parallel()
+
+	const (
+		listener = Listener(7)
+		conn     = Conn(41)
+		tok      = takt.Token(2)
+	)
+	rearms := 0
+	rt := withTestSendStorage(&Runtime{
+		handler:  NoopHandler{},
+		routes:   testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{tok: {kind: runtimeRouteAccept, fd: int32(listener)}}),
+		connBufs: make(map[Conn][]byte),
+		closing:  make(map[Conn]struct{}),
+		reading:  make(map[Conn]struct{}),
+		acceptStarter: func(Listener) error {
+			rearms++
+			return nil
+		},
+		recvStarter: func(Conn) error { return nil },
+	})
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(tok, int32(conn), uring.IORING_CQE_F_MORE))
+
+	if _, ok := rt.routes.Load(tok); !ok {
+		t.Fatal("multishot accept route should remain live while MORE is set")
+	}
+	if _, ok := rt.connBufs[conn]; !ok {
+		t.Fatal("accept completion should register the new connection")
+	}
+	if rearms != 0 {
+		t.Fatalf("rearms = %d, want 0 while multishot subscription remains live", rearms)
+	}
+}
+
+type runtimeShutdownDisconnectHandler struct {
+	NoopHandler
+	disconnects int
+}
+
+func (h *runtimeShutdownDisconnectHandler) HandleDisconnect(context.Context, Conn) {
+	h.disconnects++
+}
+
+func TestCloseOpenConnectionsDeliversDisconnectCleanup(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(123456)
+
+	ctxMap := NewConnContextMap()
+	base := &runtimeShutdownDisconnectHandler{}
+	handler := Apply(base, WithConnContext(ctxMap))
+	handler.HandleAccept(context.Background(), conn, 7)
+
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: map[Conn][]byte{conn: nil},
+		closing:  make(map[Conn]struct{}),
+	})
+
+	rt.closeOpenConnections(context.Background())
+
+	if got := base.disconnects; got != 1 {
+		t.Fatalf("disconnect count = %d, want 1", got)
+	}
+	if got := ctxMap.Len(); got != 0 {
+		t.Fatalf("ConnContextMap.Len() = %d, want 0 after shutdown cleanup", got)
+	}
+	if got := len(rt.connBufs); got != 0 {
+		t.Fatalf("len(connBufs) = %d, want 0", got)
+	}
+	if got := len(rt.closing); got != 0 {
+		t.Fatalf("len(closing) = %d, want 0", got)
+	}
+}
+
+func TestCloseOpenConnectionsReleasesReadPoolSlotWhileReadPending(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(123457)
+	readPool := NewReadPool(1, TierSmall)
+	if idx := readPool.Acquire(conn); idx < 0 {
+		t.Fatal("Acquire(conn) = -1, want pooled slot")
+	}
+
+	rt := withTestSendStorage(&Runtime{
+		handler:  NoopHandler{},
+		connBufs: map[Conn][]byte{conn: readPool.Buffer(conn)},
+		closing:  make(map[Conn]struct{}),
+		reading:  map[Conn]struct{}{conn: struct{}{}},
+		readPool: readPool,
+	})
+
+	rt.closeOpenConnections(context.Background())
+
+	if _, ok := readPool.inFlight[conn]; ok {
+		t.Fatal("readPool.inFlight still owns conn after forced shutdown cleanup")
+	}
+	const next = Conn(123458)
+	if idx := readPool.Acquire(next); idx < 0 {
+		t.Fatal("Acquire(next) = -1, want released pooled slot")
+	}
+}
+
+type timerRemovingHandler struct {
+	NoopHandler
+	rt *Runtime
+}
+
+func (h *timerRemovingHandler) HandleTicked(ctx context.Context, id int, at time.Time) bool {
+	h.rt.RemoveTimer(id)
+	return true
+}
+
+func TestOnTimerReadSkipsResubmitAfterRemove(t *testing.T) {
+	timerState := newTimerState()
+	id, entry, err := timerState.register(time.Second)
+	if err != nil {
+		t.Fatalf("register timer: %v", err)
+	}
+	defer timerState.remove(id)
+
+	handler := &timerRemovingHandler{}
+	rt := &Runtime{
+		handler: handler,
+		timers:  timerState,
+	}
+	handler.rt = rt
+
+	rt.onTimerRead(context.Background(), nil, entry.fd.Raw())
+
+	if _, ok := timerState.timers[id]; ok {
+		t.Fatal("timer should remain removed after HandleTicked removes it")
+	}
+}
+
+func TestRemoveTimerRetainsTimerUntilTargetCompletion(t *testing.T) {
+	timers := newTimerState()
+	t.Cleanup(timers.closeAll)
+	id, entry, err := timers.register(time.Second)
+	if err != nil {
+		t.Skipf("timerfd unavailable: %v", err)
+	}
+	otherID, otherEntry, err := timers.register(2 * time.Second)
+	if err != nil {
+		t.Skipf("second timerfd unavailable: %v", err)
+	}
+
+	const (
+		tok       = takt.Token(11)
+		otherTok  = takt.Token(12)
+		cancelTok = takt.Token(13)
+	)
+	rt := &Runtime{
+		handler: NoopHandler{},
+		timers:  timers,
+		routes: testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
+			tok:      {kind: runtimeRouteTimerRead, fd: entry.fd.Raw()},
+			otherTok: {kind: runtimeRouteTimerRead, fd: otherEntry.fd.Raw()},
+		}),
+		retiringTimers:  make(map[int]struct{}),
+		cancelRequested: make(map[takt.Token]struct{}),
+		cancelStarter: func(target takt.Token) (takt.Token, error) {
+			if target != tok {
+				t.Fatalf("cancel target = %d, want %d", target, tok)
+			}
+			return cancelTok, nil
+		},
+	}
+
+	rt.RemoveTimer(id)
+
+	if _, ok := timers.timers[id]; !ok {
+		t.Fatal("timer must remain owned while its read target is live")
+	}
+	if _, ok := rt.routes.Load(tok); !ok {
+		t.Fatal("timer read route must remain until its target completion")
+	}
+	if _, ok := rt.routes.Load(cancelTok); !ok {
+		t.Fatal("RemoveTimer should route the cancellation completion")
+	}
+	if !rt.isTimerRetiring(id) {
+		t.Fatal("timer should be marked retiring until target completion")
+	}
+	if _, ok := timers.timers[otherID]; !ok {
+		t.Fatal("unrelated timer should remain registered")
+	}
+	if _, ok := rt.routes.Load(otherTok); !ok {
+		t.Fatal("unrelated timer route should remain registered")
+	}
+
+	rt.handleExtCQE(context.Background(), tokenExtCQE(tok, -int32(zcall.ECANCELED), 0))
+
+	if _, ok := timers.timers[id]; ok {
+		t.Fatal("timer should close after its target completion is observed")
+	}
+	if _, ok := rt.routes.Load(tok); ok {
+		t.Fatal("terminal timer target route should be consumed")
+	}
+	if rt.isTimerRetiring(id) {
+		t.Fatal("terminal timer target should clear retirement state")
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("snapshot after timer retirement should remain valid: %#v", world)
+	}
+}
+
+type timerErrorHandler struct {
+	NoopHandler
+	errors []error
+	ticks  int
+}
+
+func (h *timerErrorHandler) HandleTicked(context.Context, int, time.Time) bool {
+	h.ticks++
+	return true
+}
+
+func (h *timerErrorHandler) HandleError(ctx context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+type routeArmWouldBlockHandler struct {
+	NoopHandler
+	accepted     []Conn
+	connected    []Conn
+	data         []string
+	disconnected []Conn
+	errors       []error
+	ticks        int
+}
+
+func (h *routeArmWouldBlockHandler) HandleAccept(_ context.Context, conn Conn, _ Listener) {
+	h.accepted = append(h.accepted, conn)
+}
+
+func (h *routeArmWouldBlockHandler) HandleConnect(_ context.Context, conn Conn) {
+	h.connected = append(h.connected, conn)
+}
+
+func (h *routeArmWouldBlockHandler) HandleData(_ context.Context, conn Conn, data []byte) {
+	h.data = append(h.data, string(data))
+}
+
+func (h *routeArmWouldBlockHandler) HandleDisconnect(_ context.Context, conn Conn) {
+	h.disconnected = append(h.disconnected, conn)
+}
+
+func (h *routeArmWouldBlockHandler) HandleError(_ context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+func (h *routeArmWouldBlockHandler) HandleTicked(context.Context, int, time.Time) bool {
+	h.ticks++
+	return true
+}
+
+func TestOnTimerReadReportsErrorInsteadOfTick(t *testing.T) {
+	t.Parallel()
+
+	timerState := newTimerState()
+	id, entry, err := timerState.register(time.Second)
+	if err != nil {
+		t.Fatalf("register timer: %v", err)
+	}
+	defer timerState.remove(id)
+
+	handler := &timerErrorHandler{}
+	rt := &Runtime{
+		handler: handler,
+		timers:  timerState,
+	}
+
+	rt.onTimerRead(context.Background(), &uring.CQEView{Res: -int32(1)}, entry.fd.Raw())
+
+	if handler.ticks != 0 {
+		t.Fatalf("tick count = %d, want 0", handler.ticks)
+	}
+	if got := len(handler.errors); got != 1 {
+		t.Fatalf("error count = %d, want 1", got)
+	}
+	if _, ok := timerState.timers[id]; ok {
+		t.Fatal("timer should be removed after timer read error")
+	}
+}
+
+func TestOnAcceptCQEWouldBlockRetainsListener(t *testing.T) {
+	t.Parallel()
+
+	const listener = Listener(7)
+	handler := &routeArmWouldBlockHandler{}
+	rt := &Runtime{
+		handler:       handler,
+		listeners:     map[Listener]struct{}{listener: {}},
+		pendingAccept: make(map[Listener]struct{}),
+	}
+
+	rt.onAccept(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(listener))
+
+	if _, ok := rt.pendingAccept[listener]; !ok {
+		t.Fatal("accept CQE would block should be retained as pending accept")
+	}
+	if got := len(handler.accepted); got != 0 {
+		t.Fatalf("accepted count = %d, want 0", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after accept CQE would block: %#v", world)
+	}
+}
+
+func TestOnRecvCQEWouldBlockRetainsConnection(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(43)
+	handler := &routeArmWouldBlockHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:     handler,
+		connBufs:    map[Conn][]byte{conn: []byte("abcd")},
+		closing:     make(map[Conn]struct{}),
+		reading:     map[Conn]struct{}{conn: {}},
+		pendingRecv: make(map[Conn]struct{}),
+	})
+
+	rt.onRecv(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
+
+	if _, ok := rt.connBufs[conn]; !ok {
+		t.Fatal("conn should stay open after recv CQE would block")
+	}
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("recv CQE would block should be retained as pending recv")
+	}
+	if _, ok := rt.reading[conn]; ok {
+		t.Fatal("recv CQE should clear in-flight read bit before pending retry")
+	}
+	if got := len(handler.data); got != 0 {
+		t.Fatalf("data count = %d, want 0", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after recv CQE would block: %#v", world)
+	}
+}
+
+func TestOnSendCQEWouldBlockRetainsCurrentSend(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(44)
+	handler := &routeArmWouldBlockHandler{}
+	sendState := testSendState("hello")
+	current := sendState.current
+	rt := withTestSendStorage(&Runtime{
+		handler:       handler,
+		connBufs:      map[Conn][]byte{conn: nil},
+		closing:       make(map[Conn]struct{}),
+		sends:         map[Conn]*connSendState{conn: sendState},
+		pendingSubmit: make(map[Conn]struct{}),
+	})
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
+
+	state := rt.sends[conn]
+	if state == nil || state.current != current {
+		t.Fatal("send CQE would block should retain current pending send")
+	}
+	if _, ok := rt.pendingSubmit[conn]; !ok {
+		t.Fatal("send CQE would block should be retained as pending submit")
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after send CQE would block: %#v", world)
+	}
+}
+
+func TestOnSendCQEWouldBlockAfterBeginCloseDoesNotCreatePendingSubmit(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(55)
+	handler := &routeArmWouldBlockHandler{}
+	sendState := testSendState("hello")
+	current := sendState.current
+	rt := withTestSendStorage(&Runtime{
+		handler:       handler,
+		connBufs:      map[Conn][]byte{conn: nil},
+		closing:       make(map[Conn]struct{}),
+		sends:         map[Conn]*connSendState{conn: sendState},
+		pendingSubmit: make(map[Conn]struct{}),
+	})
+
+	if !rt.beginClose(conn) {
+		t.Fatal("beginClose should succeed")
+	}
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
+
+	if state := rt.sends[conn]; state == nil || state.current != current {
+		t.Fatal("late send CQE would block during close should retain current pending send")
+	}
+	if _, ok := rt.pendingSubmit[conn]; ok {
+		t.Fatal("late send CQE would block during close should not recreate pending submit")
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after late send CQE would block during close: %#v", world)
+	}
+}
+
+func TestOnConnectCQEWouldBlockRetainsPendingConnection(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(45)
+	handler := &routeArmWouldBlockHandler{}
+	attempts := 0
+	rt := withTestSendStorage(&Runtime{
+		handler:             handler,
+		connBufs:            map[Conn][]byte{conn: nil},
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: make(map[Conn]struct{}),
+		connectStarter: func(Conn) error {
+			attempts++
+			return ErrWouldBlock
+		},
+	})
+
+	rt.onConnect(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
+
+	if attempts != 1 {
+		t.Fatalf("connect retry attempts = %d, want 1", attempts)
+	}
+	if _, ok := rt.pendingConns[conn]; !ok {
+		t.Fatal("connect CQE would block should retain pending connect marker")
+	}
+	if _, ok := rt.pendingConnectAddrs[conn]; !ok {
+		t.Fatal("connect CQE would block should retain remote address witness")
+	}
+	if _, ok := rt.pendingConnectRetry[conn]; !ok {
+		t.Fatal("connect CQE would block should be retained as pending connect retry")
+	}
+	if got := len(handler.connected); got != 0 {
+		t.Fatalf("connected count = %d, want 0", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after connect CQE would block: %#v", world)
+	}
+}
+
+func TestOnTimerReadCQEWouldBlockRetainsTimer(t *testing.T) {
+	t.Parallel()
+
+	timers := newTimerState()
+	id, entry, err := timers.register(time.Second)
+	if err != nil {
+		t.Skipf("timerfd unavailable: %v", err)
+	}
+	t.Cleanup(timers.closeAll)
+
+	handler := &routeArmWouldBlockHandler{}
+	rt := &Runtime{
+		handler:      handler,
+		timers:       timers,
+		pendingTimer: make(map[int]struct{}),
+	}
+
+	rt.onTimerRead(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, entry.fd.Raw())
+
+	if _, ok := timers.timers[id]; !ok {
+		t.Fatal("timer should stay registered after timer read CQE would block")
+	}
+	if _, ok := rt.pendingTimer[id]; !ok {
+		t.Fatal("timer read CQE would block should be retained as pending timer")
+	}
+	if got := handler.ticks; got != 0 {
+		t.Fatalf("ticks = %d, want 0", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after timer read CQE would block: %#v", world)
+	}
+}
+
+func TestOnAcceptRecvWouldBlockRetainsConnection(t *testing.T) {
+	t.Parallel()
+
+	const (
+		listener = Listener(7)
+		conn     = Conn(42)
+	)
+	handler := &routeArmWouldBlockHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: make(map[Conn][]byte),
+		closing:  make(map[Conn]struct{}),
+		reading:  make(map[Conn]struct{}),
+		recvStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.onAccept(context.Background(), &uring.CQEView{Res: int32(conn), Flags: uring.IORING_CQE_F_MORE}, int32(listener))
+
+	if _, ok := rt.connBufs[conn]; !ok {
+		t.Fatal("accepted conn should stay open after recv arm would block")
+	}
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("recv arm would block should be retained as pending recv")
+	}
+	if got := len(handler.accepted); got != 1 || handler.accepted[0] != conn {
+		t.Fatalf("accepted = %v, want [%d]", handler.accepted, conn)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after recv arm would block: %#v", world)
+	}
+}
+
+func TestOnRecvRearmWouldBlockRetainsConnection(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(43)
+	handler := &routeArmWouldBlockHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: map[Conn][]byte{conn: []byte("abcd")},
+		closing:  make(map[Conn]struct{}),
+		reading:  map[Conn]struct{}{conn: {}},
+		recvStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.onRecv(context.Background(), &uring.CQEView{Res: 3}, int32(conn))
+
+	if _, ok := rt.connBufs[conn]; !ok {
+		t.Fatal("conn should stay open after recv rearm would block")
+	}
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("recv rearm would block should be retained as pending recv")
+	}
+	if got := handler.data; len(got) != 1 || got[0] != "abc" {
+		t.Fatalf("data = %v, want [abc]", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after recv rearm would block: %#v", world)
+	}
+}
+
+func TestOnConnectRecvWouldBlockRetainsConnection(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(44)
+	handler := &routeArmWouldBlockHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:      handler,
+		connBufs:     map[Conn][]byte{conn: nil},
+		closing:      make(map[Conn]struct{}),
+		pendingConns: map[Conn]struct{}{conn: {}},
+		recvStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.onConnect(context.Background(), &uring.CQEView{Res: 0}, int32(conn))
+
+	if _, ok := rt.pendingConns[conn]; ok {
+		t.Fatal("successful connect should clear pending connect marker")
+	}
+	if _, ok := rt.connBufs[conn]; !ok {
+		t.Fatal("connected conn should stay open after recv arm would block")
+	}
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("connect recv arm would block should be retained as pending recv")
+	}
+	if got := len(handler.connected); got != 1 || handler.connected[0] != conn {
+		t.Fatalf("connected = %v, want [%d]", handler.connected, conn)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if got := len(handler.disconnected); got != 0 {
+		t.Fatalf("disconnect count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after connect recv arm would block: %#v", world)
+	}
+}
+
+func TestOnTimerReadWouldBlockRetainsTimer(t *testing.T) {
+	t.Parallel()
+
+	timers := newTimerState()
+	id, entry, err := timers.register(time.Second)
+	if err != nil {
+		t.Skipf("timerfd unavailable: %v", err)
+	}
+	t.Cleanup(timers.closeAll)
+
+	handler := &routeArmWouldBlockHandler{}
+	rt := &Runtime{
+		handler: handler,
+		timers:  timers,
+		timerReadStarter: func(*timerEntry) error {
+			return ErrWouldBlock
+		},
+	}
+
+	rt.onTimerRead(context.Background(), nil, entry.fd.Raw())
+
+	if _, ok := timers.timers[id]; !ok {
+		t.Fatal("timer should stay registered after timer read rearm would block")
+	}
+	if _, ok := rt.pendingTimer[id]; !ok {
+		t.Fatal("timer read would block should be retained as pending timer")
+	}
+	if got := handler.ticks; got != 1 {
+		t.Fatalf("ticks = %d, want 1", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after timer read would block: %#v", world)
+	}
+}
+
+func TestOnAcceptRearmsBeforeRecvWhenMultishotEnds(t *testing.T) {
+	t.Parallel()
+
+	calls := make([]string, 0, 2)
+	rt := withTestSendStorage(&Runtime{
+		handler:  NoopHandler{},
+		connBufs: make(map[Conn][]byte),
+		closing:  make(map[Conn]struct{}),
+		reading:  make(map[Conn]struct{}),
+		acceptStarter: func(Listener) error {
+			calls = append(calls, "accept")
+			return nil
+		},
+		recvStarter: func(Conn) error {
+			calls = append(calls, "recv")
+			return nil
+		},
+	})
+
+	rt.onAccept(context.Background(), &uring.CQEView{Res: int32(41)}, 7)
+
+	if len(calls) != 2 || calls[0] != "accept" || calls[1] != "recv" {
+		t.Fatalf("call order = %v, want [accept recv]", calls)
+	}
+}
+
+type acceptClosingHandler struct {
+	NoopHandler
+	rt     *Runtime
+	errors []error
+}
+
+func (h *acceptClosingHandler) HandleAccept(_ context.Context, conn Conn, _ Listener) {
+	delete(h.rt.connBufs, conn)
+}
+
+func (h *acceptClosingHandler) HandleError(ctx context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+func TestOnAcceptRearmsAndReportsFailureAfterHandlerClose(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(42)
+
+	handler := &acceptClosingHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: make(map[Conn][]byte),
+		closing:  make(map[Conn]struct{}),
+		acceptStarter: func(Listener) error {
+			return uring.ErrInvalidParam
+		},
+	})
+	handler.rt = rt
+
+	rt.onAccept(context.Background(), &uring.CQEView{Res: int32(conn)}, -1)
+
+	if got := len(handler.errors); got != 1 {
+		t.Fatalf("error count = %d, want 1", got)
+	}
+	if handler.errors[0] != uring.ErrInvalidParam {
+		t.Fatalf("error = %v, want %v", handler.errors[0], uring.ErrInvalidParam)
+	}
+}
+
+func TestPendingSendCopiesCallerBuffer(t *testing.T) {
+	t.Parallel()
+
+	src := []byte("hello")
+	state := newConnSendState(1, len(src))
+	state.enqueue(src, nil, 0)
+	ps := state.current
+	src[0] = 'j'
+
+	if got := string(ps.remaining()); got != "hello" {
+		t.Fatalf("pending send = %q, want %q", got, "hello")
+	}
+}
+
+func TestPendingSendAdvance(t *testing.T) {
+	t.Parallel()
+
+	ps := testSendState("hello").current
+	if done := ps.advance(2); done {
+		t.Fatal("advance(2) should not complete the send")
+	}
+	if got := string(ps.remaining()); got != "llo" {
+		t.Fatalf("remaining = %q, want %q", got, "llo")
+	}
+	if done := ps.advance(3); !done {
+		t.Fatal("advance(3) should complete the send")
+	}
+	if got := len(ps.remaining()); got != 0 {
+		t.Fatalf("remaining length = %d, want 0", got)
+	}
+}
+
+func TestBeginCloseDropsQueuedSends(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(41)
+
+	rt := withTestSendStorage(&Runtime{
+		connBufs: map[Conn][]byte{conn: nil},
+		closing:  make(map[Conn]struct{}),
+		sends: map[Conn]*connSendState{
+			conn: testSendState("a", "b"),
+		},
+	})
+
+	if !rt.beginClose(conn) {
+		t.Fatal("beginClose should mark an open connection as closing")
+	}
+
+	state := rt.sends[conn]
+	if state == nil || state.current == nil {
+		t.Fatal("in-flight send should remain tracked while close completes")
+	}
+	if got := max(0, state.items-1); got != 0 {
+		t.Fatalf("queued sends = %d, want 0", got)
+	}
+}
+
+func TestBeginCloseKeepsReadPoolSlotWhileReadPending(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(52)
+
+	rp := NewReadPool(1, TierSmall)
+	if idx := rp.Acquire(conn); idx < 0 {
+		t.Fatal("Acquire should return a pool slot")
+	}
+
+	rt := withTestSendStorage(&Runtime{
+		connBufs: map[Conn][]byte{conn: rp.Buffer(conn)},
+		closing:  make(map[Conn]struct{}),
+		reading:  map[Conn]struct{}{conn: {}},
+		readPool: rp,
+	})
+
+	if !rt.beginClose(conn) {
+		t.Fatal("beginClose should mark an open connection as closing")
+	}
+	if _, ok := rp.inFlight[conn]; !ok {
+		t.Fatal("read pool slot should remain held while a read CQE is still pending")
+	}
+}
+
+type sendZeroDisconnectHandler struct {
+	NoopHandler
+	disconnects int
+	closes      int
+	errors      []error
+}
+
+func (h *sendZeroDisconnectHandler) HandleDisconnect(context.Context, Conn) {
+	h.disconnects++
+}
+
+func (h *sendZeroDisconnectHandler) HandleError(_ context.Context, err error) {
+	h.errors = append(h.errors, err)
+}
+
+func (h *sendZeroDisconnectHandler) HandleClose(context.Context, int32) {
+	h.closes++
+}
+
+func TestOnSendZeroResultDisconnectsAndCloses(t *testing.T) {
+	handler := &sendZeroDisconnectHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	const conn = Conn(-54)
+	rt.connBufs[conn] = nil
+	rt.sends[conn] = testSendState("hello")
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: 0}, int32(conn))
+
+	if got := handler.disconnects; got != 1 {
+		t.Fatalf("disconnect count = %d, want 1", got)
+	}
+	if got := handler.closes; got != 1 {
+		t.Fatalf("close count = %d, want 1", got)
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if _, ok := rt.sends[conn]; ok {
+		t.Fatal("send state should be cleared after zero-result send completion")
+	}
+	if _, ok := rt.connBufs[conn]; ok {
+		t.Fatal("connection should be removed from connBufs after zero-result send completion")
+	}
+	if _, ok := rt.closing[conn]; ok {
+		t.Fatal("synchronously closed connection remained in closing state")
+	}
+}
+
+func TestOnSendResubmitFailureDisconnectsAndCloses(t *testing.T) {
+	handler := &sendZeroDisconnectHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	const conn = Conn(-55)
+	rt.connBufs[conn] = nil
+	rt.sends[conn] = testSendState("hello")
+
+	rt.sendStarter = func(Conn) error { return uring.ErrClosed }
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: 2}, int32(conn))
+
+	if got := handler.disconnects; got != 1 {
+		t.Fatalf("disconnect count = %d, want 1", got)
+	}
+	if got := handler.closes; got != 1 {
+		t.Fatalf("close count = %d, want 1", got)
+	}
+	if len(handler.errors) == 0 {
+		t.Fatal("error count = 0, want at least 1")
+	}
+	foundClosed := false
+	for _, err := range handler.errors {
+		if errors.Is(err, uring.ErrClosed) {
+			foundClosed = true
+			break
+		}
+	}
+	if !foundClosed {
+		t.Fatalf("errors = %v, want at least one ErrClosed", handler.errors)
+	}
+	if _, ok := rt.sends[conn]; ok {
+		t.Fatal("send state should be cleared after send resubmit failure")
+	}
+	if _, ok := rt.connBufs[conn]; ok {
+		t.Fatal("connection should be removed from connBufs after send resubmit failure")
+	}
+	if _, ok := rt.closing[conn]; ok {
+		t.Fatal("synchronously closed connection remained in closing state")
+	}
+}
+
+func TestOnSendNegativeResultDisconnectsAndCloses(t *testing.T) {
+	handler := &sendZeroDisconnectHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	const conn = Conn(-56)
+	rt.connBufs[conn] = nil
+	rt.sends[conn] = testSendState("hello")
+
+	rt.onSend(context.Background(), &uring.CQEView{Res: -1}, int32(conn))
+
+	if got := handler.disconnects; got != 1 {
+		t.Fatalf("disconnect count = %d, want 1", got)
+	}
+	if got := handler.closes; got != 1 {
+		t.Fatalf("close count = %d, want 1", got)
+	}
+	if len(handler.errors) == 0 {
+		t.Fatal("error count = 0, want at least 1")
+	}
+	if _, ok := rt.sends[conn]; ok {
+		t.Fatal("send state should be cleared after negative send completion")
+	}
+	if _, ok := rt.connBufs[conn]; ok {
+		t.Fatal("connection should be removed from connBufs after negative send completion")
+	}
+	if _, ok := rt.closing[conn]; ok {
+		t.Fatal("synchronously closed connection remained in closing state")
+	}
+}
+
+func TestOnRecvClosedConnReleasesReadPoolSlot(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(53)
+
+	rp := NewReadPool(1, TierSmall)
+	if idx := rp.Acquire(conn); idx < 0 {
+		t.Fatal("Acquire should return a pool slot")
+	}
+
+	rt := &Runtime{
+		handler:  NoopHandler{},
+		reading:  map[Conn]struct{}{conn: {}},
+		readPool: rp,
+	}
+
+	rt.onRecv(context.Background(), &uring.CQEView{}, int32(conn))
+
+	if _, ok := rp.inFlight[conn]; ok {
+		t.Fatal("read pool slot should be released once the stale read CQE arrives")
+	}
+	if _, ok := rt.reading[conn]; ok {
+		t.Fatal("read should no longer be marked in-flight after CQE handling")
+	}
+}
+
+type closeDuringReadHandler struct {
+	NoopHandler
+	rt        *Runtime
+	beginning bool
+}
+
+func (h *closeDuringReadHandler) HandleData(_ context.Context, conn Conn, _ []byte) {
+	h.beginning = h.rt.beginClose(conn)
+}
+
+func TestOnRecvHandlerCloseReleasesReadPoolSlot(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(57)
+
+	rp := NewReadPool(1, TierSmall)
+	if idx := rp.Acquire(conn); idx < 0 {
+		t.Fatal("Acquire should return a pool slot")
+	}
+
+	handler := &closeDuringReadHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:  handler,
+		connBufs: map[Conn][]byte{conn: rp.Buffer(conn)},
+		closing:  make(map[Conn]struct{}),
+		reading:  map[Conn]struct{}{conn: {}},
+		readPool: rp,
+	})
+	handler.rt = rt
+
+	rt.onRecv(context.Background(), &uring.CQEView{Res: 1}, int32(conn))
+
+	if !handler.beginning {
+		t.Fatal("HandleData should be able to begin closing the connection")
+	}
+	if _, ok := rp.inFlight[conn]; ok {
+		t.Fatal("read pool slot should be released when HandleData closes the connection")
+	}
+	if _, ok := rt.connBufs[conn]; ok {
+		t.Fatal("beginClose should remove the connection buffer")
+	}
+	if _, ok := rt.closing[conn]; !ok {
+		t.Fatal("beginClose should leave the connection in closing state")
+	}
+	if _, ok := rt.reading[conn]; ok {
+		t.Fatal("read should no longer be marked in-flight after CQE handling")
+	}
+}
+
+func TestRunUsesIdleBackoffHook(t *testing.T) {
+	rt, err := NewRuntime(NoopHandler{}, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waits := 0
+	rt.idleWait = func(*runtimeWait) {
+		waits++
+		cancel()
+	}
+
+	if err := rt.Run(ctx); err != context.Canceled {
+		t.Fatalf("Run() error = %v, want %v", err, context.Canceled)
+	}
+	if waits == 0 {
+		t.Fatal("Run should invoke idle backoff on ErrWouldBlock")
+	}
+}
+
+type runBackoffAcceptHandler struct {
+	NoopHandler
+	accepts int
+}
+
+func (h *runBackoffAcceptHandler) HandleAccept(context.Context, Conn, Listener) {
+	h.accepts++
+}
+
+func TestRunResetsIdleBackoffAfterProgress(t *testing.T) {
+	handler := &runBackoffAcceptHandler{}
+	rt, err := NewRuntime(handler, DefaultRuntimeOptions())
+	if err != nil {
+		t.Skipf("NewRuntime unavailable: %v", err)
+	}
+	defer rt.Stop()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	rawConn, err := ln.(*net.TCPListener).SyscallConn()
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var fd int32
+	if err := rawConn.Control(func(raw uintptr) {
+		fd = int32(raw)
+	}); err != nil {
+		_ = ln.Close()
+		t.Fatalf("Control: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := rt.ListenFD(fd); err != nil {
+		_ = ln.Close()
+		t.Fatalf("ListenFD: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	postProgressBlock := 0
+	postProgressYield := true
+	dialed := false
+	dialErr := make(chan error, 1)
+	rt.idleWait = func(wait *runtimeWait) {
+		wait.backoff.SetBase(time.Microsecond)
+		wait.backoff.SetMax(time.Microsecond)
+		if !dialed {
+			for !wait.spin.WillYield() {
+				wait.wait()
+			}
+			dialed = true
+			go func() {
+				conn, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+				if err == nil {
+					_ = conn.Close()
+				} else {
+					cancel()
+				}
+				dialErr <- err
+			}()
+			wait.wait()
+			return
+		}
+		if handler.accepts == 0 {
+			wait.wait()
+			return
+		}
+		postProgressBlock = wait.backoff.Block()
+		postProgressYield = wait.spin.WillYield()
+		cancel()
+	}
+
+	if err := rt.Run(ctx); err != context.Canceled {
+		t.Fatalf("Run() error = %v, want %v", err, context.Canceled)
+	}
+	select {
+	case err := <-dialErr:
+		if err != nil {
+			t.Fatalf("DialTimeout: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for dial completion")
+	}
+	if handler.accepts == 0 {
+		t.Fatal("expected accept progress before cancellation")
+	}
+	if postProgressBlock != 1 {
+		t.Fatalf("idle backoff block after progress = %d, want 1", postProgressBlock)
+	}
+	if postProgressYield {
+		t.Fatal("idle wait did not restore its pause phase after progress")
+	}
+}
+
+func TestRearmAcceptDropsListenerOnFailure(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{
+		handler:   NoopHandler{},
+		listeners: map[Listener]struct{}{Listener(-1): {}},
+		acceptStarter: func(Listener) error {
+			return uring.ErrInvalidParam
+		},
+	}
+
+	rt.rearmAccept(context.Background(), Listener(-1))
+
+	if _, ok := rt.listeners[Listener(-1)]; ok {
+		t.Fatal("listener should be removed after rearm failure")
+	}
+}
+
+func TestRearmAcceptWouldBlockRetainsListener(t *testing.T) {
+	t.Parallel()
+
+	const listener = Listener(7)
+	handler := &routeArmWouldBlockHandler{}
+	rt := &Runtime{
+		handler:   handler,
+		listeners: map[Listener]struct{}{listener: {}},
+		acceptStarter: func(Listener) error {
+			return ErrWouldBlock
+		},
+	}
+
+	rt.rearmAccept(context.Background(), listener)
+
+	if _, ok := rt.listeners[listener]; !ok {
+		t.Fatal("listener should stay active after accept rearm would block")
+	}
+	if _, ok := rt.pendingAccept[listener]; !ok {
+		t.Fatal("accept rearm would block should be retained as pending accept")
+	}
+	if got := len(handler.errors); got != 0 {
+		t.Fatalf("error count = %d, want 0", got)
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after accept rearm would block: %#v", world)
+	}
+}
+
+func TestLifecycleRejectsAfterStop(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{stopped: true, timers: newTimerState()}
+
+	if _, err := rt.Connect("tcp", "127.0.0.1:0"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Connect after stop: err = %v, want ErrClosed", err)
+	}
+	if err := rt.Listen("tcp", "127.0.0.1:0"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Listen after stop: err = %v, want ErrClosed", err)
+	}
+	if err := rt.ListenFD(3); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ListenFD after stop: err = %v, want ErrClosed", err)
+	}
+	if _, err := rt.RegisterTimer(time.Second); !errors.Is(err, ErrClosed) {
+		t.Fatalf("RegisterTimer after stop: err = %v, want ErrClosed", err)
+	}
+	if err := rt.Send(Conn(7), []byte("x")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Send after stop: err = %v, want ErrClosed", err)
+	}
+}
+
+// TestStartRejectsAfterStop pins K-LIFE-01: Runtime.Stop documents the
+// runtime as permanently unusable, and Start must not erase that terminal
+// bit. A Stopped runtime that observes Start (or Run, which delegates to
+// Start) must surface ErrClosed and leave the stopped guard intact so the
+// downstream Listen/ListenFD/Connect/Send/RegisterTimer rejections from
+// TestLifecycleRejectsAfterStop continue to hold.
+func TestStartRejectsAfterStop(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{stopped: true, timers: newTimerState()}
+
+	if err := rt.Start(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Start after stop: err = %v, want ErrClosed", err)
+	}
+	if !rt.stopped {
+		t.Fatal("Start after stop must preserve the terminal stopped bit")
+	}
+	if rt.ctx != nil {
+		t.Fatal("Start after stop must not bind a new context")
+	}
+
+	if err := rt.Run(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Run after stop: err = %v, want ErrClosed", err)
+	}
+	if !rt.stopped {
+		t.Fatal("Run after stop must preserve the terminal stopped bit")
+	}
+
+	// Downstream operations must still reject because the terminal bit
+	// survived both Start and Run.
+	if err := rt.Listen("tcp", "127.0.0.1:0"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Listen after Stop;Start;Run: err = %v, want ErrClosed", err)
+	}
+	if _, err := rt.Connect("tcp", "127.0.0.1:0"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Connect after Stop;Start;Run: err = %v, want ErrClosed", err)
+	}
+	if _, err := rt.RegisterTimer(time.Second); !errors.Is(err, ErrClosed) {
+		t.Fatalf("RegisterTimer after Stop;Start;Run: err = %v, want ErrClosed", err)
+	}
+	if err := rt.Send(Conn(11), []byte("x")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Send after Stop;Start;Run: err = %v, want ErrClosed", err)
+	}
+}
+
+func TestSnapshotWorldCopiesRuntimeState(t *testing.T) {
+	t.Parallel()
+
+	const (
+		openConn    = Conn(10)
+		readConn    = Conn(20)
+		closingConn = Conn(30)
+		pendingConn = Conn(40)
+		listener    = Listener(50)
+	)
+
+	rt := withTestSendStorage(&Runtime{
+		connBufs: map[Conn][]byte{
+			openConn:    nil,
+			readConn:    []byte("buffer"),
+			pendingConn: nil,
+		},
+		closing:       map[Conn]struct{}{closingConn: {}},
+		reading:       map[Conn]struct{}{readConn: {}},
+		pendingConns:  map[Conn]struct{}{pendingConn: {}},
+		pendingSubmit: map[Conn]struct{}{readConn: {}},
+		pendingRecv:   map[Conn]struct{}{openConn: {}},
+		sends:         map[Conn]*connSendState{readConn: testSendState("x")},
+		listeners:     map[Listener]struct{}{listener: {}, Listener(51): {}},
+		pendingAccept: map[Listener]struct{}{Listener(51): {}},
+		routes: testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
+			1: {kind: runtimeRouteAccept, fd: int32(listener)},
+			2: {kind: runtimeRouteRecv, fd: int32(readConn)},
+			3: {kind: runtimeRouteSend, fd: int32(readConn)},
+			5: {kind: runtimeRouteConnect, fd: int32(pendingConn)},
+			6: {kind: runtimeRouteCancel},
+		}),
+		timers: &timerState{timers: map[int]*timerEntry{1: nil}},
+		pendingTimer: map[int]struct{}{
+			1: {},
+		},
+		ctx: context.Background(),
+	})
+
+	rt.rememberRoute(2, runtimeRouteRecv, int32(readConn))
+	world := rt.snapshotWorld()
+	if !RuntimeWorldValid(world) {
+		t.Fatalf("snapshot world should be valid: %#v", world)
+	}
+	if !ExtendsRuntimeWorld(world, world) {
+		t.Fatal("snapshot world should extend itself")
+	}
+	if _, ok := world.OpenConns[openConn]; !ok {
+		t.Fatal("open connection missing from snapshot")
+	}
+	if _, ok := world.ConnHasReadBuffer[readConn]; !ok {
+		t.Fatal("read buffer presence missing from snapshot")
+	}
+	if got := world.Routes[5]; got.Kind != RuntimeRouteConnect || got.Conn != pendingConn {
+		t.Fatalf("connect route = %#v, want pending conn route", got)
+	}
+	if _, ok := world.Routes[6]; ok {
+		t.Fatal("cancel route should remain internal to drain and stay out of RuntimeWorld")
+	}
+	if _, ok := world.PendingRecv[openConn]; !ok {
+		t.Fatal("pending recv missing from snapshot")
+	}
+	if _, ok := world.PendingAccept[Listener(51)]; !ok {
+		t.Fatal("pending accept missing from snapshot")
+	}
+	if _, ok := world.PendingTimerReads[1]; !ok {
+		t.Fatal("pending timer read missing from snapshot")
+	}
+
+	delete(rt.connBufs, openConn)
+	if _, ok := world.OpenConns[openConn]; !ok {
+		t.Fatal("snapshot should not alias Runtime maps")
+	}
+}
+
+func TestRuntimeWorldValidRejectsInvalidCombinations(t *testing.T) {
+	t.Parallel()
+
+	pendingSend := RuntimeWorld{
+		OpenConns:    map[Conn]struct{}{1: {}},
+		PendingConns: map[Conn]struct{}{1: {}},
+		SendConns:    map[Conn]struct{}{1: {}},
+		Started:      true,
+	}
+	if RuntimeWorldValid(pendingSend) {
+		t.Fatal("pending connect cannot also have send state")
+	}
+
+	stoppedWithLiveConn := RuntimeWorld{
+		OpenConns: map[Conn]struct{}{1: {}},
+		Stopped:   true,
+	}
+	if RuntimeWorldValid(stoppedWithLiveConn) {
+		t.Fatal("stopped world must not retain live runtime resources")
+	}
+
+	timerRouteWithoutTimer := RuntimeWorld{
+		Routes: map[takt.Token]RuntimeRoute{1: {Kind: RuntimeRouteTimerRead, TimerID: 1}},
+	}
+	if RuntimeWorldValid(timerRouteWithoutTimer) {
+		t.Fatal("timer route must correspond to a live timer")
+	}
+
+	pendingRecvWithoutConn := RuntimeWorld{
+		PendingRecv: map[Conn]struct{}{1: {}},
+	}
+	if RuntimeWorldValid(pendingRecvWithoutConn) {
+		t.Fatal("pending recv must correspond to an open conn")
+	}
+
+	pendingAcceptWithoutListener := RuntimeWorld{
+		PendingAccept: map[Listener]struct{}{1: {}},
+	}
+	if RuntimeWorldValid(pendingAcceptWithoutListener) {
+		t.Fatal("pending accept must correspond to a live listener")
+	}
+
+	pendingTimerWithoutTimer := RuntimeWorld{
+		PendingTimerReads: map[int]struct{}{1: {}},
+	}
+	if RuntimeWorldValid(pendingTimerWithoutTimer) {
+		t.Fatal("pending timer read must correspond to a live timer")
+	}
+}
+
+func TestRuntimeWorldForcingTransition(t *testing.T) {
+	t.Parallel()
+
+	before := RuntimeWorld{
+		Step:      1,
+		OpenConns: map[Conn]struct{}{1: {}},
+		Started:   true,
+	}
+	after := RuntimeWorld{
+		Step:      2,
+		OpenConns: map[Conn]struct{}{1: {}},
+		Started:   true,
+	}
+	transition := cove.Transition[RuntimeWorld]{Before: before, After: after}
+	if !cove.CheckInvariantTransition(RuntimeWorldPreorder(), RuntimeWorldValid, transition) {
+		t.Fatal("valid runtime transition should satisfy cove invariant check")
+	}
+
+	backward := cove.Transition[RuntimeWorld]{Before: after, After: before}
+	if cove.CheckInvariantTransition(RuntimeWorldPreorder(), RuntimeWorldValid, backward) {
+		t.Fatal("backward runtime step should fail cove transition check")
+	}
+}
+
+func TestSendRejectsPendingConnectConn(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(99)
+	rt := withTestSendStorage(&Runtime{
+		connBufs:     map[Conn][]byte{conn: nil},
+		closing:      make(map[Conn]struct{}),
+		pendingConns: map[Conn]struct{}{conn: {}},
+		sends:        make(map[Conn]*connSendState),
+	})
+
+	if err := rt.Send(conn, []byte("hello")); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("Send pending connect: err = %v, want ErrNotConnected", err)
+	}
+	if rt.sends[conn].items != 0 {
+		t.Fatal("pending connect send should not enqueue data")
+	}
+}
+
+type pendingConnectHandler struct {
+	NoopHandler
+	rt                   *Runtime
+	pendingDuringConnect bool
+}
+
+func (h *pendingConnectHandler) HandleConnect(_ context.Context, conn Conn) {
+	_, h.pendingDuringConnect = h.rt.pendingConns[conn]
+}
+
+func TestOnConnectClearsPendingBeforeHandleConnect(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(101)
+	h := &pendingConnectHandler{}
+	rt := withTestSendStorage(&Runtime{
+		handler:      h,
+		connBufs:     map[Conn][]byte{conn: nil},
+		closing:      make(map[Conn]struct{}),
+		reading:      make(map[Conn]struct{}),
+		pendingConns: map[Conn]struct{}{conn: {}},
+		recvStarter:  func(Conn) error { return nil },
+	})
+	h.rt = rt
+
+	rt.onConnect(context.Background(), &uring.CQEView{Res: 0}, int32(conn))
+
+	if h.pendingDuringConnect {
+		t.Fatal("HandleConnect should observe conn as established, not pending")
+	}
+	if _, ok := rt.pendingConns[conn]; ok {
+		t.Fatal("successful connect should clear pending marker")
+	}
+}
+
+func TestFlushPendingSubmitsClearsClosedAndIdleEntries(t *testing.T) {
+	t.Parallel()
+
+	rt := &Runtime{
+		handler:       NoopHandler{},
+		closing:       map[Conn]struct{}{Conn(10): {}},
+		sends:         map[Conn]*connSendState{Conn(20): {}},
+		pendingSubmit: map[Conn]struct{}{Conn(10): {}, Conn(20): {}, Conn(30): {}},
+	}
+
+	rt.flushPendingSubmits(context.Background())
+
+	if _, ok := rt.pendingSubmit[Conn(10)]; ok {
+		t.Fatal("closing conn should be removed from pendingSubmit")
+	}
+	if _, ok := rt.pendingSubmit[Conn(20)]; ok {
+		t.Fatal("conn with no current send should be removed from pendingSubmit")
+	}
+	if _, ok := rt.pendingSubmit[Conn(30)]; ok {
+		t.Fatal("conn with no send state should be removed from pendingSubmit")
+	}
+}
+
+func TestFlushPendingRouteArmsRetriesAndClearsResolvedEntries(t *testing.T) {
+	t.Parallel()
+
+	const (
+		conn     = Conn(10)
+		listener = Listener(20)
+		timerID  = 30
+	)
+	var recvCount, acceptCount, timerCount int
+	rt := withTestSendStorage(&Runtime{
+		handler:       NoopHandler{},
+		connBufs:      map[Conn][]byte{conn: nil},
+		closing:       make(map[Conn]struct{}),
+		reading:       make(map[Conn]struct{}),
+		pendingRecv:   map[Conn]struct{}{conn: {}},
+		listeners:     map[Listener]struct{}{listener: {}},
+		pendingAccept: map[Listener]struct{}{listener: {}},
+		timers:        &timerState{timers: map[int]*timerEntry{timerID: &timerEntry{id: timerID}}},
+		pendingTimer:  map[int]struct{}{timerID: {}},
+		recvStarter: func(Conn) error {
+			recvCount++
+			return nil
+		},
+		acceptStarter: func(Listener) error {
+			acceptCount++
+			return nil
+		},
+		timerReadStarter: func(*timerEntry) error {
+			timerCount++
+			return nil
+		},
+	})
+
+	rt.flushPendingRouteArms(context.Background())
+
+	if recvCount != 1 || acceptCount != 1 || timerCount != 1 {
+		t.Fatalf("retry counts = recv:%d accept:%d timer:%d, want all 1", recvCount, acceptCount, timerCount)
+	}
+	if len(rt.pendingRecv) != 0 {
+		t.Fatalf("pendingRecv = %v, want empty", rt.pendingRecv)
+	}
+	if len(rt.pendingAccept) != 0 {
+		t.Fatalf("pendingAccept = %v, want empty", rt.pendingAccept)
+	}
+	if len(rt.pendingTimer) != 0 {
+		t.Fatalf("pendingTimer = %v, want empty", rt.pendingTimer)
+	}
+}
+
+func TestFlushPendingRouteArmsKeepsWouldBlockEntries(t *testing.T) {
+	t.Parallel()
+
+	const (
+		conn     = Conn(11)
+		listener = Listener(21)
+		timerID  = 31
+	)
+	rt := withTestSendStorage(&Runtime{
+		handler:       NoopHandler{},
+		connBufs:      map[Conn][]byte{conn: nil},
+		closing:       make(map[Conn]struct{}),
+		reading:       make(map[Conn]struct{}),
+		pendingRecv:   map[Conn]struct{}{conn: {}},
+		listeners:     map[Listener]struct{}{listener: {}},
+		pendingAccept: map[Listener]struct{}{listener: {}},
+		timers:        &timerState{timers: map[int]*timerEntry{timerID: &timerEntry{id: timerID}}},
+		pendingTimer:  map[int]struct{}{timerID: {}},
+		recvStarter: func(Conn) error {
+			return ErrWouldBlock
+		},
+		acceptStarter: func(Listener) error {
+			return ErrWouldBlock
+		},
+		timerReadStarter: func(*timerEntry) error {
+			return ErrWouldBlock
+		},
+	})
+
+	rt.flushPendingRouteArms(context.Background())
+
+	if _, ok := rt.pendingRecv[conn]; !ok {
+		t.Fatal("pending recv should remain after retry would block")
+	}
+	if _, ok := rt.pendingAccept[listener]; !ok {
+		t.Fatal("pending accept should remain after retry would block")
+	}
+	if _, ok := rt.pendingTimer[timerID]; !ok {
+		t.Fatal("pending timer should remain after retry would block")
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after pending route retries would block: %#v", world)
+	}
+}
+
+func TestFlushPendingConnectRetryClearsResolvedEntry(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(12)
+	attempts := 0
+	rt := withTestSendStorage(&Runtime{
+		handler:             NoopHandler{},
+		connBufs:            map[Conn][]byte{conn: nil},
+		closing:             make(map[Conn]struct{}),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: map[Conn]struct{}{conn: {}},
+		connectStarter: func(Conn) error {
+			attempts++
+			return nil
+		},
+	})
+
+	rt.flushPendingRouteArms(context.Background())
+
+	if attempts != 1 {
+		t.Fatalf("connect retry attempts = %d, want 1", attempts)
+	}
+	if _, ok := rt.pendingConnectRetry[conn]; ok {
+		t.Fatal("resolved connect retry should be cleared")
+	}
+	if _, ok := rt.pendingConns[conn]; !ok {
+		t.Fatal("successful connect resubmit should keep pending connect marker until CQE")
+	}
+	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
+		t.Fatalf("world should remain valid after connect retry resubmit: %#v", world)
+	}
+}
+
+func TestBeginCloseClearsPendingSubmitAndRecv(t *testing.T) {
+	t.Parallel()
+
+	const conn = Conn(7)
+	rt := withTestSendStorage(&Runtime{
+		connBufs:            map[Conn][]byte{conn: nil},
+		closing:             make(map[Conn]struct{}),
+		reading:             make(map[Conn]struct{}),
+		sends:               make(map[Conn]*connSendState),
+		pendingConns:        map[Conn]struct{}{conn: {}},
+		pendingConnectAddrs: map[Conn]*net.TCPAddr{conn: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}},
+		pendingConnectRetry: map[Conn]struct{}{conn: {}},
+		pendingSubmit:       map[Conn]struct{}{conn: {}},
+		pendingRecv:         map[Conn]struct{}{conn: {}},
+	})
+
+	if !rt.beginClose(conn) {
+		t.Fatal("beginClose should succeed")
+	}
+	if _, ok := rt.pendingSubmit[conn]; ok {
+		t.Fatal("beginClose should clear pendingSubmit entry")
+	}
+	if _, ok := rt.pendingRecv[conn]; ok {
+		t.Fatal("beginClose should clear pendingRecv entry")
+	}
+	if _, ok := rt.pendingConns[conn]; ok {
+		t.Fatal("beginClose should clear pendingConns entry")
+	}
+	if _, ok := rt.pendingConnectAddrs[conn]; ok {
+		t.Fatal("beginClose should clear pendingConnectAddrs entry")
+	}
+	if _, ok := rt.pendingConnectRetry[conn]; ok {
+		t.Fatal("beginClose should clear pendingConnectRetry entry")
+	}
+}
