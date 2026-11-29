@@ -78,11 +78,15 @@ func (f *Framed) complete(c *framedConn, err error) {
 	f.notify(c, i)
 }
 
-func (f *Framed) stop(c *framedConn) {
-	// EOF is graceful only after all queued messages have been delivered.
+func (c *framedConn) failInput(reason error) {
+	// A drained EOF and an earlier failure are terminal inbox results.
 	if c.inputErr == nil && (!c.inputEnd || c.inboxLength > 0) {
-		c.inputErr = ErrClosed
+		c.inputErr = reason
 	}
+}
+
+func (f *Framed) stop(c *framedConn) {
+	c.failInput(ErrClosed)
 	c.inputEnd, c.outputEnd = true, true
 	c.cursor, c.length = 0, 0
 	f.discardInput(c)
@@ -244,17 +248,14 @@ func (f *Framed) written(c *framedConn, cqe *uring.CQEView) {
 		f.complete(c, r.result.Err)
 		return
 	}
-	if err := runtimeCQEError(cqe); err != nil {
+	if err := runtimeCQEError(cqe); err != nil || cqe.Res == 0 {
 		if err == ErrWouldBlock {
 			return
 		}
-		f.complete(c, err)
-		c.endpoint.owner.abort(c.endpoint, err)
-		return
-	}
-	if cqe.Res == 0 {
-		f.complete(c, ErrClosed)
-		c.endpoint.owner.abort(c.endpoint, ErrClosed)
+		if err == nil {
+			err = ErrClosed
+		}
+		c.endpoint.owner.fail(c.endpoint, err, c)
 		return
 	}
 	r.offset += int(cqe.Res)

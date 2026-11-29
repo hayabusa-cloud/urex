@@ -353,6 +353,7 @@ type Receipt Draft
 // SendResult keeps logical outcome and physical release independent. Done fixes
 // Err. When Done is true, Written counts observed payload bytes, excluding the
 // header; it may increase until Released if a target completes after stop.
+// A failed framed send with Written == 0 can still have sent header bytes.
 type SendResult struct {
 	Done, Released bool
 	Written        int

@@ -214,6 +214,12 @@ func (p *policyState) finish() {
 }
 
 func (p *policyState) abort(e Endpoint, reason error) {
+	p.fail(e, reason, nil)
+}
+
+// A failed send target has released its head. Stop admission and publish the
+// input cause before that receipt can run application code on the owner.
+func (p *policyState) fail(e Endpoint, reason error, failedSend *framedConn) {
 	s := p.lookup(e)
 	if s == nil || s.life.stopped() {
 		return
@@ -226,13 +232,16 @@ func (p *policyState) abort(e Endpoint, reason error) {
 	}
 	p.depth++
 	if r.opts.Framed != nil {
-		r.opts.Framed.conns[e.slot].inputErr = reason
+		r.opts.Framed.conns[e.slot].failInput(reason)
 	}
 	if reason == ErrDeadline {
 		p.increment(&p.counts.Expired)
 		p.observe(e, ExpiredObservation, 1)
 	}
 	p.stop(e)
+	if failedSend != nil {
+		r.opts.Framed.complete(failedSend, reason)
+	}
 	r.handler.HandleError(r.runtimeContext(), reason)
 	if current := r.sends[conn]; current != nil && current.endpoint == e {
 		_ = r.Close(conn)

@@ -161,7 +161,7 @@ func TestBackendPollClosedRingReturnsWaitError(t *testing.T) {
 
 func TestBackendIntegratesWithTaktLoop(t *testing.T) {
 	b := newTestBackend(t)
-	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), takt.WithMaxCompletions(16))
+	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), 1024, takt.WithMaxCompletions(16))
 
 	result, done, err := l.SubmitExpr(backendNopExpr())
 	if err != nil {
@@ -191,12 +191,18 @@ func TestBackendIntegratesWithTaktLoop(t *testing.T) {
 
 func TestBackendTaktLoopReturnsPollError(t *testing.T) {
 	b := newTestBackend(t)
-	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), takt.WithMaxCompletions(16))
+	l := takt.NewLoop[*urex.LoopBackend, int32](urex.NewLoopBackend(b), 1024, takt.WithMaxCompletions(16))
+	defer l.Drain()
 
 	if _, done, err := l.SubmitExpr(backendNopExpr()); err != nil {
 		t.Fatalf("SubmitExpr: %v", err)
 	} else if done {
 		t.Fatal("SubmitExpr should leave the nop pending")
+	}
+	// Local admission no longer submits immediately. Settle the native NOP
+	// before closing its ring; the following idle poll exercises service failure.
+	if _, err := l.Run(); err != nil {
+		t.Fatalf("Run: %v", err)
 	}
 
 	if err := b.Ring().Stop(); err != nil {

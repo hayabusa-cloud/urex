@@ -34,8 +34,10 @@ func (f *Framed) Inbox(e Endpoint) (Inbox, error) {
 
 // Take transfers one immutable message, including empty messages. ErrWouldBlock
 // means an open empty queue and transfers nothing. Graceful EOF drains queued
-// items before io.EOF. Stop drops queue-owned items and reports ErrClosed unless
-// an earlier failure exists; an already-drained clean EOF remains io.EOF.
+// items before io.EOF. Stop drops queue-owned items. An earlier failure or a
+// drained EOF remains observable. Otherwise Take reports the failure that
+// stopped the endpoint, or ErrClosed for an explicit stop. This result is
+// already observable inside HandleError, before queue storage is reclaimed.
 // Previously taken messages stay valid until returned. Expiry is checked before
 // delivery. Taking does not copy payloads or wait for input. Taking the last
 // queued message after EOF invokes OnEnd under Runtime dispatch; explicitly
@@ -47,6 +49,9 @@ func (q Inbox) Take() (Message, error) {
 	c := &q.owner.conns[q.endpoint.slot]
 	if c.endpoint != q.endpoint {
 		return Message{}, ErrClosed
+	}
+	if c.inputErr != nil {
+		return Message{}, c.inputErr
 	}
 	if c.inboxLength > 0 {
 		if err := q.owner.runtime.opts.Policy.check(q.endpoint, DeliveryFrontier, time.Now()); err != nil {
@@ -62,9 +67,6 @@ func (q Inbox) Take() (Message, error) {
 			q.owner.endNotice(c, Input)
 		}
 		return message, nil
-	}
-	if c.inputErr != nil {
-		return Message{}, c.inputErr
 	}
 	if c.inputEnd {
 		return Message{}, io.EOF
