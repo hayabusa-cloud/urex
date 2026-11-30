@@ -1,0 +1,24 @@
+
+namespace Urex.WirePrefix.Source
+open Receipt.Framed
+
+def draftID (_ids : Nat → Nat) (_i : Nat) : Nat := %s
+def sendID (_ids : Nat → Nat) (_i : Nat) : Nat := %s
+def sendStart (_pos b : Nat) : Nat := %s %% b
+
+theorem draft_block : draftID = fun ids i => ids i := by rfl
+theorem send_block : sendID = fun ids i => ids i := by rfl
+theorem send_start : sendStart = (· %% ·) := by rfl
+
+theorem selected_wire {w f route n closed} (s : Backing) (v : List Event → Backing)
+    (legal : n ≤ 16384)
+    (run : Routed Receipt.Source.blockSize (OutputIssue.header n).length n closed w f route) :
+    OutputIssue.Source.compact n = some (OutputIssue.header n) ∧
+    (credited sendID sendStart v Receipt.Source.blockSize (OutputIssue.header n) w =
+        (OutputIssue.wire (({s with blockID := draftID s.blockID} : Backing).payload Receipt.Source.blockSize n)).take f.offset ↔
+      ReadsAgree sendID sendStart v (fun _ => s) Receipt.Source.blockSize (OutputIssue.header n) w) := by
+  rw [draft_block,send_block,send_start]
+  exact ⟨OutputIssue.Source.committed_header n legal,framed_prefix_iff s v (by decide) run⟩
+
+#print axioms selected_wire
+end Urex.WirePrefix.Source

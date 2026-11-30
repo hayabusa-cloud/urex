@@ -1,0 +1,62 @@
+
+namespace Urex.RouteTable.Source
+open Admission
+
+def routeCapacity : Nat → Nat → Nat := fun _residents _packets => %s
+def incrementRoute : Bool → Bool := %s
+def publishRoute : Bool := %s
+
+theorem resident_route_capacity (residents packets : Nat) :
+    routeCapacity residents packets = 4*residents+2 := by rfl
+theorem count_at_vacancy (previouslyLive : Bool) : incrementRoute previouslyLive = !previouslyLive := by rfl
+theorem publishes_live_route : publishRoute = true := by decide
+
+theorem reserved_vacancy {r p k : Nat} (sizing : Sizing (routeCapacity r p) 8 (2^k)) :
+    4*r+2 < 2^k := by
+  rw [resident_route_capacity] at sizing
+  exact (framed_capacity sizing).2.1
+
+theorem publication {s : Table k α} {home} (good : Good s home) (t : Nat) (v : α)
+    (room : s.count < 2^k ∨ Present s.cells t) :
+    ∃ post, store skip incrementRoute publishRoute s home t v = some post ∧ Good post home ∧
+      ∀ q, lookup post.cells home q = if q = t then some v else lookup s.cells home q := by
+  rw [show skip = (· != ·) from funext fun u => funext (stops_at_token u),
+      funext count_at_vacancy,publishes_live_route]
+  exact store_refines good t v room
+
+theorem constructed_publications {r p k : Nat} (sizing : Sizing (routeCapacity r p) 8 (2^k))
+    (home : Nat → Slot k) {xs : List (Nat × α)} (admitted : Funded (4*r+2) (fun _ => none) 0 xs) :
+    ∃ post, replay home empty xs = some post ∧ Good post home ∧
+      lookup post.cells home = latest (fun _ => none) xs :=
+  from_constructor home (Nat.le_of_lt (reserved_vacancy sizing)) admitted
+
+def advanceSlot (i j : Slot k) : Slot k :=
+  ⟨nextHole i.val j.val,by rw [hole_after_copy]; exact j.isLt⟩
+
+private theorem advance_slot (i j : Slot k) : advanceSlot i j = j :=
+  Fin.ext (hole_after_copy i.val j.val)
+
+theorem deletion (width : Nat) (fits : k ≤ width) (s : Table k α) (home : Nat → Slot k) (t : Nat)
+    (good : Good s home) (room : s.count < 2^k) :
+    ∃ post, Deletion.erase width skip distanceOrder advanceSlot debitRoute s home t = some post ∧
+      Good post home ∧ (∀ q, lookup post.cells home q = if q=t then none else lookup s.cells home q) ∧
+      post.count = if (lookup s.cells home t).isSome then s.count-1 else s.count := by
+  rw [show skip = (· != ·) from funext fun u => funext (stops_at_token u),funext count_after_delete]
+  exact Deletion.erase_refines width distanceOrder advanceSlot distance_order advance_slot fits s home t good room
+
+theorem deletion_terminates (width : Nat) (fits : k ≤ width) (s : Table k α) (home : Nat → Slot k) (t : Nat)
+    (good : Good s home) :
+    (Deletion.erase width skip distanceOrder advanceSlot debitRoute s home t).isSome = true ↔ s.count < 2^k := by
+  rw [show skip = (· != ·) from funext fun u => funext (stops_at_token u),funext count_after_delete]
+  exact Deletion.termination_iff width distanceOrder advanceSlot distance_order advance_slot fits s home t good
+
+theorem mixed_history (width : Nat) (fits : k ≤ width) (home : Nat → Slot k) (word : List (Deletion.Edit α)) :
+    Deletion.Represents home
+      (Deletion.evaluate (Deletion.tableStep width skip incrementRoute publishRoute distanceOrder advanceSlot debitRoute home)
+        (some empty) word)
+      (Deletion.evaluate (Deletion.dictionaryStep (2^k)) (some ⟨fun _ => none,0⟩) word) := by
+  rw [show skip = (· != ·) from funext fun u => funext (stops_at_token u),
+      funext count_at_vacancy,publishes_live_route,funext count_after_delete]
+  exact Deletion.from_empty width distanceOrder advanceSlot distance_order advance_slot fits home word
+
+end Urex.RouteTable.Source

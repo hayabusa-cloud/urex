@@ -1,0 +1,61 @@
+
+namespace Urex.PolledControl.Source
+
+def privateWhenIdle (idle : Bool) := if %s then idle else !idle
+def privateReturn (r n : Nat) := if %s then n == r else n != r
+def emptyRoutes (n : Nat) := if %s then n == 0 else true
+def emptyControls (n : Nat) := if %s then n == 0 else true
+def reject (registered zero same : Bool) := !registered || zero || (if %s then !same else same)
+def sweep (settled : Bool) (pending : Nat) := (if %s then !settled else true) && (pending == 0)
+def missingBlocked (ready nativeDue : Bool) := ready || (nativeDue && %s)
+def qualified (valid sameOwner : Bool) := valid && (if %s then sameOwner else true)
+def resourceClass : CancelCapacity.Request → CancelCapacity.Request
+  | .ordinary => .ordinary
+  | .cancel => %s
+def ignoreResult (negative anonymous : Bool) := negative && (if %s then !anonymous else anonymous)
+def remembers (negative anonymous terminalError : Bool) :=
+  !ignoreResult negative anonymous && (!negative || terminalError) && %s
+def done (routes controls : Nat) := emptyRoutes routes && emptyControls controls
+
+theorem direct_offer : privateWhenIdle = id := by funext idle; cases idle <;> rfl
+theorem direct_origin (r n : Nat) : privateReturn r n = (n == r) := by rfl
+theorem live_route_waits : done 1 0 = false := by decide
+theorem hidden_control_waits : done 0 1 = false := by decide
+theorem stale_route_refused : reject true false false = true := by decide
+theorem current_route_eligible : reject true false true = false := by decide
+theorem no_repeated_sweep : sweep true 0 = false := by decide
+theorem native_poll_due : missingBlocked false true = true := by decide
+theorem foreign_refused : qualified true false = false := by decide
+theorem control_class : resourceClass .cancel = .cancel := by rfl
+theorem failed_named_retryable : remembers true false true = false := by decide
+theorem successful_named_settled : remembers false false false = true := by decide
+
+/-- A named attempt can leave a live route eligible for another sweep only
+    when it failed, the generation was still unsettled, and no claims remain. -/
+theorem named_sweep (settled negative terminalError : Bool) (pending : Nat) :
+    sweep (settled || remembers negative false terminalError) pending =
+      (!settled && negative && (pending == 0)) := by
+  cases settled <;> cases negative <;> cases terminalError <;> rfl
+
+theorem complete_cut (routes : Nat) (refs : List Nat) (pos : ∀ n ∈ refs, 0 < n) :
+    done routes refs.length = true ↔ routes = 0 ∧ refs.sum = 0 := by
+  change ((routes == 0) && (refs.length == 0)) = true ↔ _
+  simp only [Bool.and_eq_true, beq_iff_eq]
+  rw [CancelCapacity.empty_ledger refs pos]
+
+theorem direct_admission (xs : List CancelCapacity.Request) (pool : Nat) (idle : Bool) :
+    CancelCapacity.admit privateWhenIdle xs pool idle = true ↔ CancelCapacity.Allocates xs pool idle := by
+  rw [direct_offer]
+  exact CancelCapacity.optimal xs pool idle
+
+theorem selected_admission (xs : List CancelCapacity.Request) (pool : Nat) (idle : Bool) :
+    CancelCapacity.admit privateWhenIdle (xs.map resourceClass) pool idle = true ↔
+      CancelCapacity.Allocates xs pool idle := by
+  have h : resourceClass = id := by funext r; cases r <;> rfl
+  simpa [h] using direct_admission xs pool idle
+
+#print axioms complete_cut
+#print axioms direct_admission
+#print axioms selected_admission
+#print axioms named_sweep
+end Urex.PolledControl.Source

@@ -1,0 +1,43 @@
+
+namespace Urex.Retirement.Source
+
+def cursor : Cursor := ⟨%s,%s⟩
+
+theorem saved_successor (saved current : Int) : cursor.advance saved current = saved := by rfl
+theorem notified_slot (i : Nat) : cursor.notifySlot i = i := by rfl
+
+theorem selected_debit (ok : Accounted o s) (accepted : reclaimable Receipt.Source.program o h s = true) :
+    let next := returnReceipt Receipt.Source.program o s h
+    Receipt.Ledger.returnTicket .subtract s.custody.ledger (s.record h.slot).charge = some next.custody.ledger ∧
+      Receipt.Ledger.returnTicket .subtract next.custody.ledger (s.record h.slot).charge = none :=
+  receipt_debit ok Receipt.Source.certified accepted
+
+theorem selected_loan (ok : Accounted o s) (held : s.loans = before ++ l :: after) :
+    let pins := ChunkLoans.Source.unpinStep s.pins l.block
+    let mid := ChunkLoans.Source.afterBacking s.custody s.settled pins.total
+    let next := returnLoan s l (before ++ after)
+    ChunkLoans.Source.rejectClaim (s.custody.ledger.cells (waiter l)).live
+      ((s.custody.ledger.cells (waiter l)).generation == l.charge.generation) = false ∧
+    ChunkLoans.Source.rejectBlock (s.blockGeneration l.block == l.chunk.generation) = false ∧
+    Receipt.Ledger.returnTicket .subtract mid.ledger l.charge = some next.custody.ledger ∧
+      Receipt.Ledger.returnTicket .subtract next.custody.ledger l.charge = none := by
+  obtain ⟨field,_,_,block,_⟩ := ok.inputs l (by simp [held])
+  have authentic : Receipt.Ledger.validTicket s.custody.ledger l.charge :=
+    (Receipt.Ledger.held_facts (ok.allocator.owned _ _ field).held).2
+  obtain ⟨_,_,debit,once⟩ := ChunkLoans.return_cut ok.allocator field s.settled (ChunkLoans.unpin s.pins l.block).total
+  simp only [ChunkLoans.Source.unpin_correct,ChunkLoans.Source.release_cut]
+  exact ⟨by simp [ChunkLoans.Source.rejectClaim,waiter,authentic.2.2.2.1,authentic.2.2.2.2],
+    by simp [ChunkLoans.Source.rejectBlock,block],debit,once⟩
+
+theorem all_notified {observe : Receipt.Handle → α → State → α × State}
+    (q : Queue o.records s xs) (ok : Accounted o s)
+    (legal : ∀ h client w, Accounted o w → Calls Receipt.Source.program o w (observe h client w).2)
+    (closed : Nat) (written : Nat → Int) (client : α) :
+    let result := drain cursor o observe closed written xs.length (first xs) client s
+    let keep := marked o s
+    result.cursor = -1 ∧ result.notices = xs.map (fun x => handle o x.slot x.generation) ∧
+      Accounted o result.state ∧ result.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs :=
+  drain_all q ok Receipt.Source.certified (marked_hidden ok) saved_successor notified_slot legal closed written client
+
+#print axioms all_notified
+end Urex.Retirement.Source

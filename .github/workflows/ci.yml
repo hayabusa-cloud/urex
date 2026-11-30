@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+
+jobs:
+  contracts:
+    name: Build targets, tools and proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up qualified intrinsics Go
+        run: bash .github/setup-go.sh
+      - name: Formatting, modules and vet
+        run: |
+          go version
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
+          for module in . tools/workflow tools/verify; do
+            go -C "$module" mod tidy -diff
+            go -C "$module" vet ./...
+          done
+      - name: Cross-build packages and tests for supported Linux targets
+        run: |
+          for arch in amd64 arm64 riscv64 loong64; do
+            export GOOS=linux GOARCH="$arch" CGO_ENABLED=0
+            go build -mod=readonly ./...
+            go test -mod=readonly -c -o /dev/null ./...
+          done
+      - name: Check offline tools and generated example
+        run: |
+          go -C tools/workflow test -timeout 120s ./...
+          go -C tools/workflow run . -in ../../examples/workflow/echo.json -check ../../examples/workflow/echo.go
+          cd tools/verify
+          go test -timeout 120s -skip '^TestCodecBinding' ./...
+          families=$(go test -list '^TestCodecBinding' ./... | sed -n '/^TestCodecBinding/p' | sort -u)
+          test -n "$families"
+          for family in $families; do
+            go test -timeout 120s -run "^${family}$" ./...
+          done
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: hayabusa-cloud/tempo
+          ref: b1e78e06a938f091b826d05204385ef2c1d06e43
+          path: .verification-tempo
+          persist-credentials: false
+      - name: Set up pinned proof tools
+        run: |
+          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/elan.tar.gz"
+          echo "42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/elan-installer"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan-installer"
+          "$RUNNER_TEMP/elan-installer/elan-init" -y --no-modify-path --default-toolchain "$(cat proofs/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check finite contracts, controls and axioms
+        run: |
+          sh proofs/run.sh
+          sh .verification-tempo/proofs/run.sh
+          go -C tools/verify run . -tempo "$GITHUB_WORKSPACE/.verification-tempo" -out "$RUNNER_TEMP/urex-proof-evidence"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: urex-proof-evidence
+          path: ${{ runner.temp }}/urex-proof-evidence/
+          if-no-files-found: warn
+
+  build-native:
+    name: Compile ${{ matrix.target.arch }} (${{ matrix.go-version }})
+    strategy: &native-matrix
+      fail-fast: false
+      matrix:
+        go-version: ['1.27.x', stable]
+        target:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-26.04-arm}
+    uses: ./.github/workflows/build-tests.yml
+    with:
+      runner: ${{ matrix.target.runner }}
+      go-version: ${{ matrix.go-version }}
+      artifact: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+      coverage: ${{ matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x' }}
+
+  native:
+    name: Test ${{ matrix.target.arch }} (${{ matrix.go-version }})
+    needs: build-native
+    runs-on: ${{ matrix.target.runner }}
+    strategy: *native-matrix
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          path: ${{ runner.temp }}/urex-tests
+      - name: Run normal, race and selected coverage binaries
+        shell: bash
+        env:
+          EXPECT_COVERAGE: ${{ matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x' }}
+        run: |
+          set -euo pipefail
+          uname -srmo
+          IFS=. read -r major minor _ <<< "$(uname -r)"
+          if (( major < 6 || (major == 6 && minor < 18) )); then
+            echo 'Linux 6.18 or later is required.' >&2
+            exit 1
+          fi
+          if [[ $(uname -m) == aarch64 ]]; then
+            grep -qw uscat /proc/cpuinfo || { echo 'FEAT_LSE2 is required.' >&2; exit 1; }
+          fi
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          cd "$RUNNER_TEMP/urex-tests"
+          sha256sum --check --quiet SHA256SUMS
+          cat compiler.txt
+          logs="$RUNNER_TEMP/urex-results"
+          mkdir "$logs"
+          run_suite() {
+            local binary=$1 output=$2
+            shift 2
+            chmod u+x "$binary"
+            "$binary" -test.v -test.timeout=120s "$@" 2>&1 | tee "$logs/$output.log"
+            if grep -q -- '--- SKIP:' "$logs/$output.log"; then
+              echo "A required test was skipped in $output." >&2
+              return 1
+            fi
+          }
+          for mode in normal race; do
+            for binary in "$mode"/*.test; do
+              run_suite "$binary" "$mode-$(basename "$binary" .test)"
+            done
+          done
+          if [[ "$EXPECT_COVERAGE" == true ]]; then
+            run_suite ./coverage.test coverage "-test.coverprofile=$logs/coverage.out"
+            grep -q '^code\.hybscloud\.com/urex/' "$logs/coverage.out"
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: urex-results-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          path: ${{ runner.temp }}/urex-results/
+          if-no-files-found: warn
+          retention-days: 7
+
+  coverage:
+    name: Publish root package coverage
+    needs: native
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: urex-results-amd64-1.27.x
+          path: ${{ runner.temp }}/urex-results
+      - uses: codecov/codecov-action@v7.1.1
+        with:
+          use_oidc: true
+          files: ${{ runner.temp }}/urex-results/coverage.out
+          disable_search: true
+          flags: linux-amd64-root
+          fail_ci_if_error: true

@@ -1,0 +1,290 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style license in LICENSE.
+
+// Reviewed syntax for the receipt source verifier. The operand placeholders in
+// Observe and Return are supplied by the parsed source. Return's optional
+// returnRecord call is checked separately and recorded in the Lean program.
+package urex
+
+type Draft struct {
+	owner      *Framed
+	endpoint   Endpoint
+	slot       int
+	generation uint64
+}
+
+type Receipt Draft
+
+type Endpoint struct {
+	owner      *policyState
+	slot       int
+	generation uint64
+}
+
+type SendResult struct {
+	Done, Released bool
+	Written        int
+	Err            error
+}
+
+type policyLife uint8
+type policyObservation struct{ Live, Stopped, Settled bool }
+type policyEvent uint8
+
+const (
+	policyReserve policyEvent = iota
+	policyPublish
+	policyStop
+	policySettle
+)
+
+const (
+	frameDraft uint8 = iota + 1
+	frameSealed
+	frameQueued
+	frameReceipt
+)
+
+const (
+	policyVacant policyLife = iota
+	policyReserved
+	policyLive
+	policyStopped
+	policySettled
+)
+
+// Only the named fields of these backing structures are read by the methods.
+type Framed struct {
+	runtime *Runtime
+	conns   []framedConn
+}
+type Runtime struct{ opts RuntimeOptions }
+type RuntimeOptions struct{ Policy RuntimePolicy }
+type Policy[S any] struct{ state policyState }
+type framedConn struct {
+	endpoint Endpoint
+	inboxLength int
+	inputEnd bool
+	inputErr error
+	blocks   []iobuf.MediumBuffer
+	free     []int
+	freeN    int
+	records  []frameRecord
+	record   int
+}
+type frameRecord struct {
+	generation uint64
+	phase      uint8
+	count      int
+	size       int
+	result     SendResult
+	charge     Reservation
+	next       int
+}
+type policyState struct {
+	slots []policySlot
+	free int
+	retiredHead, retiredTail int
+	claims []policyClaim
+	used, controlUsed, budget, controlReserve Resources
+	ordinaryFree, controlFree int
+}
+type policySlot struct {
+	generation uint64
+	life       policyLife
+	claims int
+	next int
+	queued bool
+}
+
+func (p *Policy[S]) policyState() *policyState {
+	if p == nil {
+		return nil
+	}
+	return &p.state
+}
+
+func (r policyLife) reserved() bool { return r != policyVacant }
+func (r policyLife) live() bool     { return r == policyLive }
+
+func (p *policyState) lookup(e Endpoint) *policySlot {
+	if e.owner != p || e.generation == 0 {
+		return nil
+	}
+	s := &p.slots[e.slot]
+	if s.generation != e.generation || !s.life.reserved() {
+		return nil
+	}
+	return s
+}
+
+func (f *Framed) lookup(e Endpoint) *framedConn {
+	if f.runtime == nil || e.owner != f.runtime.opts.Policy.policyState() || e.generation == 0 {
+		return nil
+	}
+	c := &f.conns[e.slot]
+	if c.endpoint != e || e.owner.lookup(e) == nil {
+		return nil
+	}
+	return c
+}
+
+func (d Draft) lookup(phase uint8) (*framedConn, *frameRecord) {
+	if d.owner == nil {
+		return nil, nil
+	}
+	c := d.owner.lookup(d.endpoint)
+	if c == nil {
+		return nil, nil
+	}
+	r := &c.records[d.slot]
+	if r.generation != d.generation || r.phase != phase {
+		return nil, nil
+	}
+	return c, r
+}
+
+func (d Draft) Abort() error {
+	c, r := d.lookup(frameDraft)
+	if r == nil {
+		return ErrClosed
+	}
+	d.owner.returnRecord(c, d.slot)
+	return nil
+}
+
+func (r Record) Return() error {
+	d := Draft(r)
+	c, record := d.lookup(frameSealed)
+	if record == nil {
+		return ErrClosed
+	}
+	d.owner.returnRecord(c, d.slot)
+	return nil
+}
+
+func (r Receipt) Observe() (SendResult, bool) {
+	d := Draft(r)
+	if d.owner == nil {
+		return SendResult{}, false
+	}
+	c := d.owner.lookup(d.endpoint)
+	if c == nil {
+		return SendResult{}, false
+	}
+	x := &c.records[d.slot]
+	if x.generation != d.generation || x.phase < observeFrom {
+		return SendResult{}, false
+	}
+	return x.result, true
+}
+
+func (r Receipt) Return() error {
+	d := Draft(r)
+	c, x := d.lookup(returnPhase)
+	if x == nil {
+		if _, ok := r.Observe(); ok {
+			return ErrWouldBlock
+		}
+		return ErrClosed
+	}
+	if refuseReturn {
+		return ErrWouldBlock
+	}
+	return nil
+}
+
+type Reservation struct {
+	owner      *policyState
+	slot       int
+	generation uint64
+}
+
+func (f *Framed) returnRecord(c *framedConn, i int) {
+	r := &c.records[i]
+	if !r.result.Released {
+		f.releaseBlocks(c, r)
+	}
+	charge := r.charge
+	generation := r.generation
+	*r = frameRecord{generation: generation, next: c.record}
+	c.record = i
+	_ = charge.Return()
+}
+
+
+// Source shapes for the reservation class, seven resource coordinates and debit.
+type Resources struct {
+	Bytes, Blocks, Records, Spans, Requests, Receipts, Waiters int
+}
+
+type policyClaim struct {
+	generation    uint64
+	endpoint      Endpoint
+	amount        Resources
+	next          int
+	live, control bool
+}
+
+func (r Resources) add(s Resources) Resources {
+	return Resources{r.Bytes + s.Bytes, r.Blocks + s.Blocks, r.Records + s.Records,
+		r.Spans + s.Spans, r.Requests + s.Requests, r.Receipts + s.Receipts, r.Waiters + s.Waiters}
+}
+
+func (r Resources) sub(s Resources) Resources {
+	return Resources{r.Bytes - s.Bytes, r.Blocks - s.Blocks, r.Records - s.Records,
+		r.Spans - s.Spans, r.Requests - s.Requests, r.Receipts - s.Receipts, r.Waiters - s.Waiters}
+}
+
+func (p *policyState) reserve(e Endpoint, amount Resources, control bool) (Reservation, error) {
+	s := p.lookup(e)
+	if s == nil || !control && !s.life.live() {
+		return Reservation{}, ErrClosed
+	}
+	if !control && p.expired(e, time.Now()) {
+		p.abort(e, ErrDeadline)
+		return Reservation{}, ErrDeadline
+	}
+	free, used, cap := &p.ordinaryFree, &p.used, p.budget.sub(p.controlReserve)
+	if control {
+		free, used, cap = &p.controlFree, &p.controlUsed, p.controlReserve
+	}
+	if *free < 0 || !amount.fits(cap.sub(*used)) {
+		p.observe(e, PressureObservation, 1)
+		return Reservation{}, ErrWouldBlock
+	}
+	i := *free
+	c := &p.claims[i]
+	*free = c.next
+	c.generation++
+	if c.generation == 0 {
+		return Reservation{}, ErrWouldBlock
+	}
+	c.endpoint, c.amount, c.live = e, amount, true
+	*used = used.add(amount)
+	s.claims++
+	return Reservation{owner: p, slot: i, generation: c.generation}, nil
+}
+
+func (r Reservation) Return() error {
+	p := r.owner
+	if p == nil {
+		return ErrClosed
+	}
+	c := &p.claims[r.slot]
+	if !c.live || c.generation != r.generation {
+		return ErrClosed
+	}
+	e := c.endpoint
+	free, used := &p.ordinaryFree, &p.used
+	if c.control {
+		free, used = &p.controlFree, &p.controlUsed
+	}
+	*used = debitAmount
+	c.live = false
+	c.endpoint, c.amount = Endpoint{}, Resources{}
+	c.next, *free = *free, r.slot
+	p.slots[e.slot].claims--
+	p.tryRetire(e.slot)
+	return nil
+}

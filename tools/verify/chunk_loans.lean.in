@@ -1,0 +1,101 @@
+
+namespace Urex.ChunkLoans.Source
+
+def pinStep := adjust %s %s
+def unpinStep := adjust %s %s
+def charge : Receipt.Ledger.Vector := fun axis => if axis.val = 6 then %d else 0
+
+def rejectClaim (live ticketMatches : Bool) : Bool := %s
+def rejectBlock (blockMatches : Bool) : Bool := %s
+def skipActive (free generationOK : Bool) : Bool := %s
+def acceptOther (free generationOK : Bool) : Bool := %s
+def releaseBacking (settled clear present : Bool) : Bool := %s
+
+theorem pin_correct : pinStep = pin := by rfl
+theorem unpin_correct : unpinStep = unpin := by rfl
+theorem charge_correct : charge = waiterAmount := by rfl
+theorem return_guards (live ticketMatches blockMatches : Bool) :
+    (!rejectClaim live ticketMatches && !rejectBlock blockMatches) =
+      (live && ticketMatches && blockMatches) := by
+  cases live <;> cases ticketMatches <;> cases blockMatches <;> decide
+
+theorem rotation_guards (free generationOK : Bool) :
+    skipActive free generationOK = !(free && generationOK) ∧
+    acceptOther free generationOK = (free && generationOK) := by
+  cases free <;> cases generationOK <;> decide
+
+theorem backing_guard (settled clear present : Bool) :
+    releaseBacking settled clear present = (settled && clear && present) := by
+  cases settled <;> cases clear <;> cases present <;> decide
+
+theorem source_history (h : History place pinStep unpinStep held s) : s = inventory place held := by
+  rw [pin_correct,unpin_correct] at h
+  exact h.exact
+
+/-- At the full-block rotation point the owner keeps an eligible, unpinned
+    active block, then tries the positive offsets in order. -/
+def choose (s : Counts) (eligible : Nat → Bool) (n active : Nat) : Option Nat :=
+  if skipActive (s.onBlock active == 0) (eligible active) then
+    (otherBlocks n active).find? (fun b => acceptOther (s.onBlock b == 0) (eligible b))
+  else some active
+
+theorem first_block (s : Counts) (eligible : Nat → Bool) (n active : Nat) :
+    choose s eligible n active = (active :: otherBlocks n active).find?
+      (fun b => (s.onBlock b == 0) && eligible b) := by
+  simp only [choose,(rotation_guards ..).1,(rotation_guards ..).2,List.find?_cons]
+  cases (s.onBlock active == 0) && eligible active <;> rfl
+
+theorem source_readiness (place : ι → Nat) (held : List ι) (r : ι → Bool)
+    (eligible : Nat → Bool) (activeIn : active < n) :
+    (choose (inventory place (returned r held)) eligible n active).isSome = true ↔
+    Ready (((List.range n).filter eligible).map (fiber place held)) (fun i => r i) := by
+  rw [first_block,List.find?_isSome,← rotation_iff]
+  simp only [cyclic_members activeIn,List.mem_filter,List.mem_range,Bool.and_eq_true,beq_iff_eq]
+  grind
+
+theorem source_partition_iff (p q : ι → Nat) (xs ys : List ι) (e f : Nat → Bool)
+    (ax : a < n) (by' : b < m)
+    (hp : ∀ i ∈ (List.range n).filter e, ∃ k, fiber p xs i k)
+    (hq : ∀ j ∈ (List.range m).filter f, ∃ k, fiber q ys j k) :
+    (∀ r : ι → Bool, (choose (inventory p (returned r xs)) e n a).isSome = true ↔
+                     (choose (inventory q (returned r ys)) f m b).isSome = true) ↔
+    (∀ group : Tickets ι, (∃ i ∈ (List.range n).filter e, ∀ k, group k ↔ fiber p xs i k) ↔
+                          (∃ j ∈ (List.range m).filter f, ∀ k, group k ↔ fiber q ys j k)) := by
+  simp only [source_readiness p xs _ e ax,source_readiness q ys _ f by']
+  exact partition_iff p q xs ys _ _ hp hq
+
+open Receipt.Custody
+
+def afterBacking (w : Heap) (settled : Bool) (left : Int) :=
+  if releaseBacking settled (left == 0) (w.fields .input).isSome then refund w .input else w
+
+theorem release_cut (w : Heap) (settled : Bool) (left : Int) :
+    afterBacking w settled left = backingCut w settled left := by
+  simp only [afterBacking,backingCut,backing_guard]
+  cases h : w.fields .input <;> cases settled && (left == 0) <;> simp [refund,h]
+
+/-- A successful matching return decrements the stored block and endpoint
+    before releasing backing and then the independently issued waiter. -/
+theorem source_return {w : Heap} {id : Nat} (ok : Consistent w)
+    (loanField : w.fields (.chunkLoan id) = some loan) (place : Nat → Nat)
+    (before after : List Nat) (settled : Bool) :
+    let post := unpinStep (inventory place (before ++ id :: after)) (place id)
+    let mid := afterBacking w settled post.total
+    let final := refund mid (.chunkLoan id)
+    post = inventory place (before ++ after) ∧ Consistent mid ∧ mid.fields (.chunkLoan id) = some loan ∧
+    Receipt.Ledger.returnTicket .subtract mid.ledger loan.ticket = some final.ledger ∧
+    Receipt.Ledger.returnTicket .subtract final.ledger loan.ticket = none ∧ Consistent final := by
+  simp only [unpin_correct,return_counts,release_cut,true_and]
+  obtain ⟨valid,saved,debit,once⟩ := return_cut ok loanField settled (inventory place (before ++ after)).total
+  exact ⟨valid,saved,debit,once,refund_consistent valid⟩
+
+theorem source_booking {w : Heap} {id slot : Nat} (ok : Consistent w)
+    (empty : w.fields (.chunkLoan id) = none) (head : w.ledger.head false = Int.ofNat slot)
+    (fresh : (w.ledger.cells slot).generation+1 ≠ 0) (ep : Receipt.Endpoint) :
+    let booked := acquire w (.chunkLoan id) ep charge false
+    Consistent booked ∧ booked.fields (.chunkLoan id) =
+      some ⟨Receipt.Ledger.issuedTicket w.ledger slot,ep,waiterAmount,false⟩ := by
+  rw [charge_correct]
+  exact retain_cut ok empty head fresh ep
+
+end Urex.ChunkLoans.Source

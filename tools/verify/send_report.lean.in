@@ -1,0 +1,91 @@
+namespace Urex.SendReport.Source
+
+def policyExit (entered : Bool) : Bool := if !entered then %s else %s
+def frontierReturn : Bool → Bool := %s
+def submitReturn : Bool → Bool := %s
+def effectDiscards : Bool → Bool := %s
+def helperSkips : Bool → Bool := %s
+def guardReports := %t
+def submitReports := %t
+
+theorem silent_exit : policyExit false = false := by decide
+theorem notifying_exit : policyExit true = true := by decide
+theorem frontier_relay (b : Bool) : frontierReturn b = b := by cases b <;> decide
+theorem submit_relay (b : Bool) : submitReturn b = b := by cases b <;> decide
+theorem effect_owns (b : Bool) : (!effectDiscards b) = !b := by cases b <;> decide
+theorem helper_owns (b : Bool) : (!helperSkips b) = !b := by cases b <;> decide
+
+theorem frontier_check_quiet : guardReports = false := by decide
+theorem submit_check_quiet : submitReports = false := by decide
+
+inductive Failure where
+  | localError
+  | frontier (entered : Bool)
+  | submit (deadline live : Bool)
+
+/-- An earlier stop consumes the live admission. Exactly one of the two
+    stopping sites can publish the cause while that admission is live. -/
+def publishedAtEither (live first : Bool) := (live && first) || (live && !first)
+
+theorem sequential_publication (live first : Bool) : publishedAtEither live first = live := by
+  cases live <;> cases first <;> decide
+
+def early : Failure → Bool
+  | .localError => false
+  | .frontier entered => publishedAtEither entered guardReports
+  | .submit deadline live => publishedAtEither (deadline && live) submitReports
+
+def returned : Failure → Bool
+  | .localError => false
+  | .frontier entered => frontierReturn (policyExit (entered && !guardReports))
+  | .submit deadline live => submitReturn (deadline && live && policyExit (!submitReports))
+
+theorem returned_publication (x : Failure) : returned x = early x := by
+  cases x with
+  | localError => rfl
+  | frontier b => cases b <;> simp [returned, early, sequential_publication, frontier_relay, frontier_check_quiet, silent_exit, notifying_exit]
+  | submit d live => simp [returned, early, sequential_publication, submit_relay, submit_check_quiet, notifying_exit]
+
+/-- Observer and intervening owner work may themselves execute sends. -/
+theorem callback_at_owner (effect : Bool) (x : Failure) (notify between : σ → σ) (s : σ) :
+    deliver (early x) (if effect then !effectDiscards (returned x) else !helperSkips (returned x))
+      notify between s = once (early x) notify between s := by
+  cases effect with
+  | false =>
+    change deliver (early x) (!helperSkips (returned x)) notify between s = _
+    rw [helper_owns, returned_publication, complement]
+  | true =>
+    change deliver (early x) (!effectDiscards (returned x)) notify between s = _
+    rw [effect_owns, returned_publication, complement]
+
+def wrapperReports : Wrapper → Bool → Bool
+  | .effect, b => !effectDiscards b
+  | .helper, b => !helperSkips b
+
+theorem nested_sends (cause : Failure → ε) (calls : Calls Failure) :
+    observe early cause wrapperReports calls = events early cause calls := by
+  apply preorder
+  intro surface b
+  cases surface
+  · exact effect_owns b
+  · exact helper_owns b
+
+theorem nested_returned_sends (cause : Failure → ε) (calls : Calls Failure) :
+    observeReturns early cause returned wrapperReports calls = events early cause calls := by
+  rw [funext returned_publication]
+  exact nested_sends cause calls
+
+theorem count_from_both_channels (cause : Failure → ε) :
+    (∃ read : List (Event ε) → Nat, ∀ cs, read (observe early cause wrapperReports cs) = count early cs) ↔
+      ∀ x y, cause x = cause y → early x = early y := by
+  simp only [nested_sends]
+  exact count_observable_iff early cause
+
+#print axioms returned_publication
+#print axioms frontier_check_quiet
+#print axioms submit_check_quiet
+#print axioms callback_at_owner
+#print axioms nested_sends
+#print axioms nested_returned_sends
+#print axioms count_from_both_channels
+end Urex.SendReport.Source

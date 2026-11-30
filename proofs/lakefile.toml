@@ -1,0 +1,11 @@
+name = "urex"
+defaultTargets = ["Urex", "Audit"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Urex"
+
+[[lean_lib]]
+name = "Audit"

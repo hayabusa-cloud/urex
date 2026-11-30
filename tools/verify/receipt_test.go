@@ -1,0 +1,84 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestReceiptSource(t *testing.T) {
+	const guard = "if !x.result.Done || !x.result.Released {\n\t\treturn ErrWouldBlock\n\t}"
+	const reclaim = guard + "\n\td.owner.returnRecord(c, d.slot)"
+	valid := receiptProgram{".queued", ".receipt", "(.either (.neg .done) (.neg .released))", true, ".subtract", claimProgram{}}
+	tests := []struct {
+		name, file, before, after string
+		want                      receiptProgram // A zero value expects rejection by the recognizer.
+	}{
+		{name: "current", want: valid},
+		{name: "dropped debit", file: "policy_budget.go", before: "*used = used.sub(c.amount)", after: "*used = used.add(Resources{})",
+			want: receiptProgram{valid.observeFrom, valid.returnPhase, valid.refusal, true, ".keep", claimProgram{}}},
+		{name: "wrong class", file: "policy_budget.go", before: "free, used = &p.controlFree, &p.controlUsed", after: "free, used = &p.ordinaryFree, &p.used"},
+		{name: "wrong coordinate", file: "policy_budget.go", before: "r.Spans - s.Spans", after: "r.Spans - s.Requests"},
+		{name: "wrong resident debit", file: "policy_budget.go", before: "p.slots[e.slot].claims--", after: "p.slots[0].claims--"},
+		{name: "early guard", file: "native.go", before: "!x.result.Done || !x.result.Released", after: "!x.result.Done",
+			want: receiptProgram{".queued", ".receipt", "(.neg .done)", true, ".subtract", claimProgram{}}},
+		{name: "missing return", file: "native.go", before: reclaim, after: guard,
+			want: receiptProgram{".queued", ".receipt", valid.refusal, false, ".subtract", claimProgram{}}},
+		{name: "early observation", file: "native.go", before: "x.phase < frameQueued", after: "x.phase < frameSealed",
+			want: receiptProgram{".sealed", ".receipt", valid.refusal, true, ".subtract", claimProgram{}}},
+		{name: "return phase", file: "native.go", before: "c, x := d.lookup(frameReceipt)", after: "c, x := d.lookup(frameQueued)",
+			want: receiptProgram{".queued", ".queued", valid.refusal, true, ".subtract", claimProgram{}}},
+		{name: "wrong slot", file: "native.go", before: reclaim, after: guard + "\n\td.owner.returnRecord(c, 0)"},
+		{name: "stale generation", file: "policy_state.go", before: "s.generation != e.generation || !s.life.reserved()", after: "!s.life.reserved()"},
+		{name: "returned ticket", file: "native.go", before: "_ = charge.Return()\n}", after: "_ = r.charge.Return()\n}"},
+		{name: "different payload", file: "native.go", before: "return x.result, true", after: "return SendResult{}, true"},
+		{name: "phase order", file: "native.go", before: "frameSealed\n\tframeQueued", after: "frameQueued\n\tframeSealed"},
+		{name: "effectful guard", file: "native.go", before: "!x.result.Done || !x.result.Released", after: "canReturn(x)"},
+		{name: "endpoint representation", file: "policy.go", before: "type Endpoint struct {", after: "type Endpoint struct {\n\tother int"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hashes := make(map[string]string)
+			for _, name := range receiptFiles {
+				b, err := os.ReadFile(filepath.Join("..", "..", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == tc.file {
+					if strings.Count(string(b), tc.before) != 1 {
+						t.Fatalf("expected one mutation site in %s", name)
+					}
+					b = []byte(strings.Replace(string(b), tc.before, tc.after, 1))
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+					t.Fatal(err)
+				}
+				hashes["urex/"+name] = fmt.Sprintf("%x", sha256.Sum256(b))
+			}
+			p, err := receiptSource(dir, hashes)
+			if tc.want == (receiptProgram{}) {
+				if err == nil {
+					t.Fatal("recognized changed receipt syntax")
+				}
+				return
+			}
+			if err != nil || p != tc.want {
+				t.Fatalf("got %+v, %v; want %+v", p, err, tc.want)
+			}
+			if tc.name == "current" {
+				delete(hashes, "urex/native.go")
+				if _, err := receiptSource(dir, hashes); err == nil {
+					t.Fatal("accepted source missing from the input manifest")
+				}
+			}
+		})
+	}
+}

@@ -1,0 +1,29 @@
+
+namespace Urex.Receipt.Ledger.Lifetime.Source
+
+def advance (g : UInt64) := %s
+def restoreFreeHead : Bool := %t
+def accepts (live _matches : Bool) := %s
+def allocator : Program := ⟨advance,restoreFreeHead,accepts,Receipt.Source.reservationDebit⟩
+
+theorem claim_generation (g : UInt64) : advance g = g+1 := by rfl
+theorem overflow_removes_head : restoreFreeHead = false := by decide
+theorem claim_return_guard (live same : Bool) : accepts live same = (live && same) := by
+  cases live <;> cases same <;> decide
+
+theorem allocator_correct : allocator = checked := by
+  unfold allocator checked
+  rw [funext claim_generation,overflow_removes_head,
+    funext (fun live => funext (claim_return_guard live)),Receipt.Source.debit_certified]
+
+theorem slot_history (s : State) (start : Allocated s) (ops : List Operation) :
+    let (events,z) := replay allocator s ops
+    (events.filterMap Event.grant).Nodup ∧
+      (∀ (p : Pool s) (q : Pool z) i, rank q i = rank p i + (events.map Event.slot).count i) ∧
+      ∀ t, validTicket s t → (validTicket z t ↔ (events.map Event.slot).count t.slot.toNat = 0) := by
+  rw [allocator_correct]
+  have run := replay_checked s start ops
+  exact ⟨distinct_grants start run,rank_trace run.trace start,fun _ => valid_through run.trace start⟩
+
+#print axioms slot_history
+end Urex.Receipt.Ledger.Lifetime.Source

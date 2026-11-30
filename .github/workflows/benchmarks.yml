@@ -1,0 +1,123 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Compile ${{ matrix.target.arch }} benchmarks
+    strategy: &benchmark-matrix
+      fail-fast: false
+      matrix:
+        target:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-26.04-arm}
+    uses: ./.github/workflows/build-tests.yml
+    with:
+      runner: ${{ matrix.target.runner }}
+      artifact: urex-bench-binary-${{ matrix.target.arch }}
+      benchmarks: true
+
+  measure:
+    name: Linux/${{ matrix.target.arch }}
+    needs: build
+    strategy: *benchmark-matrix
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: '1'
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: urex-bench-binary-${{ matrix.target.arch }}
+          path: ${{ runner.temp }}/urex-bench
+      - name: Measure completions, stream and datagram I/O, workflows and TCP read pools
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srmo
+          IFS=. read -r major minor _ <<< "$(uname -r)"
+          if (( major < 6 || (major == 6 && minor < 18) )); then
+            echo 'Linux 6.18 or later is required.' >&2
+            exit 1
+          fi
+          if [[ $(uname -m) == aarch64 ]]; then
+            grep -qw uscat /proc/cpuinfo || { echo 'FEAT_LSE2 is required.' >&2; exit 1; }
+          fi
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          cd "$RUNNER_TEMP/urex-bench"
+          sha256sum --check --quiet SHA256SUMS
+          binary=./normal/urex.test
+          chmod u+x "$binary"
+          report="$RUNNER_TEMP/urex-benchmark-results"
+          mkdir "$report"
+          cp compiler.txt modules.txt SHA256SUMS "$report/"
+          { uname -srmo; lscpu; taskset -pc "$$"; echo "GOMAXPROCS=$GOMAXPROCS"; } > "$report/environment.txt"
+
+          cases=(
+            BenchmarkBackendCompletion
+            BenchmarkRuntimeEcho32
+            BenchmarkNativeFramedRoundTrip32/Capability
+            BenchmarkNativeFramedRoundTrip32/Direct
+            BenchmarkNativeByteStreamRoundTrip33
+            BenchmarkNativeDatagramRoundTrip32
+            BenchmarkNativePacketAttemptRoundTrip32
+            BenchmarkWorkflowRoundTrip32/Lowered
+            BenchmarkWorkflowRoundTrip32/Direct
+            BenchmarkWorkflowRoundTrip32/Interpreted
+          )
+          families=$(printf '%s\n' "${cases[@]}" | cut -d/ -f1 | sort -u | paste -sd'|' -)
+          "$binary" -test.run '^$' -test.bench "^($families)$" -test.cpu=1 \
+            -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s \
+            2>&1 | tee "$report/samples.txt"
+          for mode in Pooled64 Owned; do
+            "$binary" -test.run '^$' -test.bench "^BenchmarkTCPReadPool$/^${mode}$" -test.cpu=1 \
+              -test.benchtime=10000x -test.count=1 -test.benchmem -test.timeout=120s \
+              2>&1 | tee "$report/$mode.txt"
+          done
+
+          summary="$report/summary.md"
+          printf 'Mean per workload. The artifact contains every sample, TCP latency metrics and the build and runner details.\n\n' > "$summary"
+          printf '| Workload | Samples | ns/op | B/op | allocs/op |\n|---|---:|---:|---:|---:|\n' >> "$summary"
+          row() {
+            awk -v expected="$1" -v samples="$2" -v iterations="$3" '
+              /^Benchmark/ {
+                name=$1; sub(/-[0-9]+$/, "", name)
+                if (name != expected || $2 !~ /^[1-9][0-9]*$/ || (iterations && $2 != iterations)) next
+                delete value
+                for (i=4; i<=NF; i+=2) value[$i]=$(i-1)
+                if (!(number(value["ns/op"]) && number(value["B/op"]) && number(value["allocs/op"]))) next
+                if (iterations && !(value["bursts"] == iterations && number(value["scheduled-p99.9-ns"]) && number(value["actual-p99.9-ns"]))) next
+                count++
+                ns+=value["ns/op"]; bytes+=value["B/op"]; allocs+=value["allocs/op"]
+              }
+              function number(x) { return x ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ }
+              END {
+                if (count != samples) {
+                  printf "%s produced %d of %d required samples\n", expected, count, samples > "/dev/stderr"
+                  exit 1
+                }
+                printf "| `%s` | %d | %.2f | %.2f | %.2f |\n", expected, count, ns/count, bytes/count, allocs/count
+              }' "$4" >> "$summary"
+          }
+          for name in "${cases[@]}"; do row "$name" 10 0 "$report/samples.txt"; done
+          for mode in Pooled64 Owned; do row "BenchmarkTCPReadPool/$mode" 1 10000 "$report/$mode.txt"; done
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: urex-benchmarks-${{ matrix.target.arch }}
+          path: ${{ runner.temp }}/urex-benchmark-results/
+          if-no-files-found: warn
+          retention-days: 30

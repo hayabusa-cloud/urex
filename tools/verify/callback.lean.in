@@ -1,0 +1,153 @@
+namespace Urex.Callback.Source
+
+def frame (provider : Nat) (ep : Receipt.Endpoint) (active : Nat) (generation : Nat → UInt64)
+    (data : Receive.View) : Chunk := ⟨provider,ep,%s,%s,data⟩
+def stream (provider : Nat) (ep : Receipt.Endpoint) (active : Nat) (generation : Nat → UInt64)
+    (data : Receive.View) : Chunk := ⟨provider,ep,%s,%s,data⟩
+def issue (chunk : Chunk) (charge : Receipt.Reservation) : Loan := ⟨chunk,%s⟩
+def prepared (b : Nat) (endOf : Int) : Receive.Binding := ⟨b,%s⟩
+def freshStart (endOf : Int) : Int := %s
+def retryStart (binding : Receive.Binding) : Int := %s
+
+theorem frame_capture (p e a g v) : frame p e a g v = ⟨p,e,a,g a,v⟩ := by rfl
+theorem stream_capture (p e a g v) : stream p e a g v = ⟨p,e,a,g a,v⟩ := by rfl
+theorem issue_correct (c t) : issue c t = ⟨c,t⟩ := by rfl
+theorem writable_suffix (b : Nat) (hi : Int) :
+    (prepared b hi).block = b ∧ freshStart hi = hi ∧ (prepared b hi).offset = hi ∧
+      retryStart (prepared b hi) = hi := by exact ⟨rfl,rfl,rfl,rfl⟩
+
+def stopping (requested retired : Bool) : Bool := %s
+def request : Bool := %s
+
+theorem request_cuts (retired : Bool) : stopping request retired = true := by cases retired <;> decide
+
+/-- For any eligible visiting order, both loop tests observe the current
+    owner. Regrouping the same ordered visits across residents and decoder
+    quanta therefore preserves the exact last state and delivered prefix. -/
+theorem delivery_prefix (stop : σ → Bool) (visit : σ → α → σ) (groups : List (List α)) (s : σ) :
+    residents (fun t => Receipt.Source.scanStops (stop t)) (fun t => Decoder.Source.afterChunk (stop t))
+      visit s groups = scan stop visit s groups.flatten := by
+  simp only [Receipt.Source.scan_stop_correct,Decoder.Source.callback_stop_correct,residents_eq]
+
+theorem no_later_delivery (stop : σ → Bool) (visit : σ → α → σ) (xs ys : List (List α)) (s : σ)
+    (requested : stop (scan stop visit s xs.flatten).1 = true) :
+    residents (fun t => Receipt.Source.scanStops (stop t)) (fun t => Decoder.Source.afterChunk (stop t))
+      visit s (xs ++ ys) = scan stop visit s xs.flatten := by
+  rw [delivery_prefix,List.flatten_append,stopped_suffix _ _ _ requested]
+
+open Receipt Receipt.Ledger Receipt.Custody
+
+/-- The field key and public ticket use the same physical allocator slot.
+    Booking a nonempty chunk has already passed the ordinary budget guard. -/
+theorem booked_loan (w : Custody.Heap) (slot : Nat) (c : Chunk) (ok : Consistent w)
+    (empty : w.fields (.chunkLoan slot) = none) (head : w.ledger.head false = Int.ofNat slot)
+    (fresh : (w.ledger.cells slot).generation + 1 ≠ 0) :
+    let l := issue c (issuedTicket w.ledger slot)
+    let booked := acquire w (.chunkLoan slot) c.endpoint ChunkLoans.Source.charge false
+    Consistent booked ∧ booked.fields (.chunkLoan l.charge.slot.toNat) = some l.binding ∧
+      validTicket booked.ledger l.charge := by
+  obtain ⟨consistent,field⟩ := ChunkLoans.Source.source_booking ok empty head fresh c.endpoint
+  exact ⟨consistent, by simpa [issue_correct,Loan.binding,issuedTicket] using field,
+    (held_facts (consistent.owned _ _ field).held).2⟩
+
+/-- One block and byte interval may have successive issuances in the same
+    waiter slot. The first alias fails before either pin count can change. -/
+theorem reissued_alias (s : Ledger.State) (slot : Nat) (c : Chunk) (supply : Allocated s)
+    (head : s.head false = Int.ofNat slot) (fresh : (s.cells slot).generation + 1 ≠ 0)
+    (room : (s.cells slot).generation + 1 + 1 ≠ 0) :
+    let old := issue c (issuedTicket s slot)
+    let booked := book s slot c.endpoint ChunkLoans.waiterAmount
+    let free := debit .subtract booked slot
+    let next := issue c (issuedTicket free slot)
+    let current := book free slot c.endpoint ChunkLoans.waiterAmount
+    old.chunk = next.chunk ∧ old.charge.slot = next.charge.slot ∧
+      ChunkLoans.Source.rejectClaim (current.cells slot).live
+        ((current.cells slot).generation == old.charge.generation) = true ∧
+      returnTicket .subtract current old.charge = none ∧ validTicket current next.charge := by
+  let booked := book s slot c.endpoint ChunkLoans.waiterAmount
+  let free := debit .subtract booked slot
+  obtain ⟨alloc,_,_⟩ := refunded_booking supply false slot c.endpoint ChunkLoans.waiterAmount head fresh
+  have cls := (book_head supply false slot c.endpoint ChunkLoans.waiterAmount head fresh).2.2
+  have freeHead : free.head false = Int.ofNat slot := by simp [free,booked,debit,book,change,cls]
+  have gen : (free.cells slot).generation = (s.cells slot).generation+1 := by
+    simp [free,booked,debit,book,change]
+  obtain ⟨_,held,_⟩ := book_head alloc false slot c.endpoint ChunkLoans.waiterAmount freeHead (gen ▸ room)
+  have different : (free.cells slot).generation+1 ≠ (issuedTicket s slot).generation := by
+    rw [gen]; change (s.cells slot).generation + 1 + 1 ≠ (s.cells slot).generation+1
+    bv_decide
+  refine ⟨rfl,rfl,?_,Framed.stale_after_rebook free slot _ _ _ (by simp [issuedTicket,issue_correct]) different,
+    (held_facts held).2⟩
+  change ChunkLoans.Source.rejectClaim (book free slot _ _ |>.cells slot).live
+    ((book free slot _ _ |>.cells slot).generation == (issuedTicket s slot).generation) = true
+  simp [ChunkLoans.Source.rejectClaim,book,change,different]
+
+/-- The original bytes and backing generation survive an arbitrary finite
+    sequence of admitted suffix writes and rotations while this issue is held. -/
+theorem held_bytes (c : Chunk) (t : Reservation) (start finish : Arena)
+    (sameGen : c.generation = (start c.block).generation) (bound : c.view.stop ≤ (start c.block).stop)
+    (writes : Writes (issue c t) start finish) :
+    Intact (issue c t) (start c.block).byte finish := by
+  apply writes.intact
+  rw [issue_correct]
+  exact ⟨sameGen.symm,bound,fun _ _ _ => rfl⟩
+
+theorem admitted_append (steps : Writes l start a) (b : Nat) (s : Receive.State)
+    (count : Int) (positive : 0 < count) (bytes : Int → UInt8) :
+    let binding := prepared b (a b).stop
+    let completed := Receive.Source.matched {s with binding} count
+    freshStart (a b).stop = completed.cursor ∧ retryStart binding = completed.cursor ∧
+    completed.length = (a b).stop+count ∧ Writes l start (writeSuffix a b completed.length bytes) := by
+  simp only [Receive.Source.matched_fields,Receive.complete,Int.not_le.mpr positive,ite_false,
+    prepared,freshStart,retryStart,true_and]
+  exact .append steps b _ bytes (by omega)
+
+theorem selected_rotation (steps : Writes l start a) (b : Nat) (replacement : Block)
+    (pins : ChunkLoans.History Loan.block ChunkLoans.Source.pinStep ChunkLoans.Source.unpinStep held counts)
+    (present : l ∈ held) (chosen : ChunkLoans.Source.choose counts eligible n active = some b) :
+    Writes l start (Ledger.change a b replacement) := by
+  rw [ChunkLoans.Source.first_block] at chosen
+  have free := List.find?_some chosen
+  change ((counts.onBlock b == 0) && eligible b) = true at free
+  simp only [Bool.and_eq_true,beq_iff_eq] at free
+  rw [ChunkLoans.Source.pin_correct,ChunkLoans.Source.unpin_correct] at pins
+  exact .rotate steps b replacement pins present free.1
+
+theorem held_return (l : Loan) (w : Custody.Heap) (ok : Consistent w)
+    (field : w.fields (.chunkLoan l.charge.slot.toNat) = some l.binding)
+    (a : Arena) (intact : Intact l snapshot a) (settled : Bool) (before after : List Loan) :
+    let pins := ChunkLoans.Source.unpinStep (ChunkLoans.inventory Loan.block (before ++ l :: after)) l.block
+    let mid := ChunkLoans.Source.afterBacking w settled pins.total
+    let final := refund mid (.chunkLoan l.charge.slot.toNat)
+    ChunkLoans.Source.rejectClaim (w.ledger.cells l.charge.slot.toNat).live
+      ((w.ledger.cells l.charge.slot.toNat).generation == l.charge.generation) = false ∧
+    ChunkLoans.Source.rejectBlock ((a l.block).generation == l.chunk.generation) = false ∧
+    pins = ChunkLoans.inventory Loan.block (before ++ after) ∧
+    returnTicket .subtract mid.ledger l.charge = some final.ledger ∧
+    returnTicket .subtract final.ledger l.charge = none ∧ Consistent final := by
+  have valid : validTicket w.ledger l.charge := (held_facts (ok.owned _ _ field).held).2
+  simp only [ChunkLoans.Source.unpin_correct,ChunkLoans.return_counts,ChunkLoans.Source.release_cut]
+  obtain ⟨consistent,_,debit,once⟩ := ChunkLoans.return_cut ok field settled
+    (ChunkLoans.inventory Loan.block (before ++ after)).total
+  exact ⟨by simp [ChunkLoans.Source.rejectClaim,valid.2.2.2.1,valid.2.2.2.2],
+    by simp [ChunkLoans.Source.rejectBlock,intact.generation],trivial,debit,once,refund_consistent consistent⟩
+
+theorem stream_origin (p : Nat) (ep : Endpoint) (gen : Nat → UInt64)
+    (s : Receive.State) (cap res : Int) (positive : 0 < res) (w : Ledger.State) (slot : Nat) :
+    let next := Receive.Source.matched s res
+    let l := issue (stream p ep next.active gen (Receive.Source.streamView cap next)) (issuedTicket w slot)
+    l = ⟨⟨p,ep,s.binding.block,gen s.binding.block,
+      ⟨⟨s.binding.block,s.binding.offset,s.binding.offset+res⟩,s.binding.offset+res⟩⟩,
+      issuedTicket w slot⟩ := by
+  simp [issue_correct,stream_capture,Receive.Source.streamView,Receive.Source.receive_capacity,
+    Receive.Source.matched_fields,Receive.complete,Int.not_le.mpr positive,Receive.State.setEnd,Receive.Span.view]
+
+#print axioms delivery_prefix
+#print axioms no_later_delivery
+#print axioms booked_loan
+#print axioms reissued_alias
+#print axioms held_bytes
+#print axioms admitted_append
+#print axioms selected_rotation
+#print axioms held_return
+#print axioms stream_origin
+end Urex.Callback.Source

@@ -1,0 +1,130 @@
+
+namespace Urex.DescriptorBinding.Source
+open Receipt RouteTable.Admission
+
+def writesDescriptor : Bool := %t
+def routeFD (_fd : Int32) : Int32 := %s
+def advance (off _count : Nat) := off + %s
+
+theorem outbound_descriptor (h : Heap) (e : Endpoint) (fd : Int) (owned : e.owner.isSome = true) :
+    Attached (install writesDescriptor h fd e) fd e :=
+  (install_iff _ _ _ _ owned).mpr (Or.inl (by decide : writesDescriptor = true))
+
+theorem route_descriptor (fd : Int32) : routeFD fd = fd := by rfl
+theorem acknowledged_offset (off count : Nat) : advance off count = off + count := by rfl
+
+/-- With the outbound placeholder, a missing store fails even on descriptor zero. -/
+theorem pending_iff (h : Heap) (fd : Int32) (e : Endpoint) (owned : e.owner.isSome = true)
+    (pending : h.descriptor e.slot = -1) (socket : 0 ≤ fd.toInt) (writes : Bool) :
+    Attached (install writes h fd.toInt e) fd.toInt e ↔ writes = true := by
+  rw [install_iff _ _ _ _ owned,pending]
+  have different : (-1 : Int) ≠ fd.toInt := by omega
+  simp [different]
+
+def operand (h : Heap) (e : Endpoint) (token : UInt64) (layout : SendOperand.Layout)
+    (wire : WirePrefix.Backing) (n off : Nat) : SendOperand.Operand :=
+  SendOperand.frame layout (WirePrefix.Source.sendID wire.blockID) (Int32.ofInt (h.descriptor e.slot))
+    token 8192 (OutputIssue.header n).length n off
+
+/-- The Go route and the ABI descriptor have separate producer expressions. -/
+def Routed (h : Heap) (e : Endpoint) (sqe : SendOperand.Operand)
+    (s : Table k Payload) (home : Nat → Slot k) (origin : Nat → Option Endpoint) : Prop :=
+  ∃ z, store RouteTable.Source.skip RouteTable.Source.incrementRoute RouteTable.Source.publishRoute
+      s home sqe.token.toNat (send (routeFD (Int32.ofInt (h.descriptor e.slot))).toInt) = some z ∧
+    Good z home ∧ lookup z.cells home sqe.token.toNat = some (send sqe.fd.toInt) ∧
+    (∀ u, (lookup s.cells home u = none ∧ (lookup z.cells home u).isSome = true) ↔ u = sqe.token.toNat) ∧
+    Agrees h (lookup z.cells home) (Ledger.change origin sqe.token.toNat (some e))
+
+theorem issued_byte {h : Heap} {e : Endpoint} {fd : Int32} (attached : Attached h fd.toInt e)
+    (token : UInt64) (n off j : Nat) {mem layout wire}
+    (resident : SendOperand.represents mem layout wire 8192 (OutputIssue.header n)) (legal : n ≤ 16384)
+    (more : off < (OutputIssue.header n).length+n)
+    (fits : let q := operand h e token layout wire n off; q.addr+q.length ≤ 2^64)
+    (inside : j < (operand h e token layout wire n off).length) {s : Table k Payload} {home origin}
+    (good : Good s home) (room : s.count < 2^k) (fresh : lookup s.cells home token.toNat = none)
+    (before : Agrees h (lookup s.cells home) origin) :
+    let sqe := SendOperand.Source.published (operand h e token layout wire n off)
+    sqe.fd = fd ∧ sqe.token = token ∧
+    mem ((UInt64.ofNat sqe.addr + UInt64.ofNat j).toNat) = WirePrefix.byteAt wire 8192 (OutputIssue.header n) (off+j) ∧
+    Routed h e sqe s home origin := by
+  let q := operand h e token layout wire n off
+  have selected : q = SendOperand.frame layout (WirePrefix.Source.sendID wire.blockID) fd token
+      8192 (OutputIssue.header n).length n off := by simp [q,operand,attached.descriptor]
+  have abi : (SendOperand.Source.published q).fd = fd := by
+    simp only [SendOperand.Source.published,SendOperand.Source.send_descriptor,selected,SendOperand.frame]
+  have id : (SendOperand.Source.published q).token = token := by
+    simp only [SendOperand.Source.published,SendOperand.Source.send_token,selected,SendOperand.frame]
+  obtain ⟨z,stored,valid,effect⟩ := RouteTable.Source.publication good token.toNat (send fd.toInt) (Or.inl room)
+  obtain ⟨entry,added,agreement⟩ := publish attached before token.toNat fresh effect
+  refine ⟨abi,id,(SendOperand.Source.published_byte fd token n off j resident legal more q selected fits inside).2,?_⟩
+  change Routed h e (SendOperand.Source.published q) s home origin
+  unfold Routed
+  rw [abi,id,route_descriptor,attached.descriptor,Int32.ofInt_toInt]
+  exact ⟨z,stored,valid,entry,added,agreement⟩
+
+def headWire (s : Retirement.State) (ends : SendQueue.Ends) (bytes : Nat → Nat → UInt8) :=
+  (⟨s.backing,bytes⟩ : WirePrefix.Memory).store ends.head.toNat
+
+/-- A payload SQE must name an allocated block of the selected record. -/
+def HeadAddress (ids : List Nat) (l : SendOperand.Layout) (header off addr : Nat) : Prop :=
+  if off < header then addr = l.header+off else
+    ∃ id, ids[(off-header)/8192]? = some id ∧ addr = l.block id + (off-header)%%8192
+
+theorem head_address (z : Heap) (e : Endpoint) (token : UInt64) (l : SendOperand.Layout)
+    (s : Retirement.State) (ends : SendQueue.Ends) (bytes : Nat → Nat → UInt8) (n off : Nat)
+    (paid : n ≤ (s.backing.held ends.head.toNat).length*8192)
+    (more : off < (OutputIssue.header n).length+n) :
+    HeadAddress (s.backing.held ends.head.toNat) l (OutputIssue.header n).length off
+      (operand z e token l (headWire s ends bytes) n off).addr := by
+  by_cases header : off < (OutputIssue.header n).length
+  · simp [HeadAddress,operand,SendOperand.frame,header]
+  · let ids := s.backing.held ends.head.toNat
+    have funded : (off-(OutputIssue.header n).length)/8192 < ids.length := by dsimp [ids]; omega
+    simp only [HeadAddress,ite_eq_right header]
+    refine ⟨ids[_]'funded,List.getElem?_eq_getElem funded,?_⟩
+    simp [operand,SendOperand.frame,headWire,WirePrefix.Memory.store,WirePrefix.Source.send_block,header,ids,
+      List.getElem?_eq_getElem funded]
+
+/-- On a successful CQE for a live head, reaching the end retires that head. -/
+def retained (head : Handle) (off count total : Nat) : Option (Handle × Nat) :=
+  let next := advance off count
+  if next = total then none else some (head,next)
+
+theorem partial_reissue (h z : Heap) (o : Retirement.Owner) (fd : Int32) (owned : o.endpoint.owner.isSome = true)
+    (between : Siblings fd.toInt o.endpoint.slot (install writesDescriptor h fd.toInt o.endpoint) z)
+    {s : Retirement.State} {ends x xs} (queue : SendQueue.History o.records ends s (x :: xs)) (ok : Retirement.Accounted o s)
+    (off count : Nat) (positive : 0 < count) (token : UInt64) (n j : Nat) {mem layout} (bytes : Nat → Nat → UInt8)
+    (resident : SendOperand.represents mem layout (headWire s ends bytes) 8192 (OutputIssue.header n))
+    (paid : n ≤ (s.backing.held ends.head.toNat).length*8192) (legal : n ≤ 16384)
+    (short : off+count < (OutputIssue.header n).length+n)
+    (fits : let q := operand z o.endpoint token layout (headWire s ends bytes) n (advance off count); q.addr+q.length ≤ 2^64)
+    (inside : j < (operand z o.endpoint token layout (headWire s ends bytes) n (advance off count)).length)
+    {table : Table k Payload} {home origin} (good : Good table home) (room : table.count < 2^k)
+    (fresh : lookup table.cells home token.toNat = none) (before : Agrees z (lookup table.cells home) origin)
+    (attempt : Framed.Span) (closed : Nat) :
+    let total := (OutputIssue.header n).length+n
+    let wire := headWire s ends bytes
+    let q := operand z o.endpoint token layout wire n (advance off count)
+    let sqe := SendOperand.Source.published q
+    let head := Retirement.handle o ends.head.toNat (s.record ends.head.toNat).generation
+    retained head off count total = some (Retirement.handle o x.slot x.generation,off+count) ∧
+    Framed.written total closed ⟨off,.running attempt⟩ (.bytes count) = ⟨off+count,.ready⟩ ∧
+    HeadLifetime Receipt.Source.program o s ends x n ∧
+    HeadAddress (s.backing.held ends.head.toNat) layout (OutputIssue.header n).length (off+count) q.addr ∧
+    sqe.fd = fd ∧ sqe.token = token ∧
+    mem ((UInt64.ofNat sqe.addr + UInt64.ofNat j).toNat) = WirePrefix.byteAt wire 8192 (OutputIssue.header n) (off+count+j) ∧
+    Routed z o.endpoint sqe table home origin := by
+  have attached := (outbound_descriptor h o.endpoint fd.toInt owned).siblings between
+  have lifetime := head_lifetime queue ok Receipt.Source.certified n
+  rw [acknowledged_offset] at fits inside ⊢
+  refine ⟨by simp [retained,acknowledged_offset,Nat.ne_of_lt short,lifetime.selected],?_,lifetime,
+    head_address z o.endpoint token layout s ends bytes n _ paid short,?_⟩
+  · cases count with
+    | zero => omega
+    | succ c => simp [Framed.written,Nat.ne_of_lt short]
+  · exact issued_byte attached token n _ j resident legal short fits inside good room fresh before
+
+#print axioms pending_iff
+#print axioms issued_byte
+#print axioms partial_reissue
+end Urex.DescriptorBinding.Source

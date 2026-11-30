@@ -1,0 +1,100 @@
+namespace Urex.Dispatch.Source
+
+def bracket : Site → Bracket
+  | .endNotice => %s
+  | .failure => %s
+  | .receipt => ⟨fun _ => false, fun _ _ => false, %d, %d⟩
+
+theorem entry_guard (site : Site) (g : Gates) :
+    (bracket site).acquire g = (standard site).acquire g := by
+  rcases g with ⟨a,h⟩; cases site <;> cases a <;> cases h <;> rfl
+
+theorem end_continuation (saved : Bool) (g : Gates) :
+    (bracket .endNotice).finish saved g = saved := by rfl
+theorem failure_continuation (saved : Bool) (g : Gates) :
+    (bracket .failure).finish saved g = saved := by rfl
+theorem depth_updates (site : Site) : (bracket site).push = 1 ∧ (bracket site).pop = -1 := by
+  cases site <;> decide
+
+theorem site_correct (site : Site) : bracket site = standard site := by
+  have entry := funext (entry_guard site)
+  cases site <;> simp [bracket,standard,proper] at entry ⊢ <;> exact entry
+
+/-- This is the request branch of Shutdown for a protected call before
+    stopComplete. The source declaration fixes the priority of shutdownActive
+    over dispatchActive and supplies the value stored in stopRequested. -/
+theorem shutdown_inside (s : State) (protectedCall : s.gates.busy = true) :
+    (if s.gates.shutdown then s else if s.gates.active then
+      {s with requested := Callback.Source.request} else s) = s.mark true := by
+  rcases s with ⟨⟨a,h⟩,d,r⟩
+  cases a <;> cases h <;> simp_all [Gates.busy,State.mark,Callback.Source.request]
+
+theorem notification_history (site : Site) (opener : site ≠ .receipt) (body : Body) (s : State) :
+    notify (bracket site) (body.run bracket) s =
+      let out := {(s.mark body.asks) with gates := s.gates.opened (!s.gates.busy)}
+      if s.gates.busy then .resume out else .finish out :=
+  notification_return bracket site_correct site opener body s
+
+def busy (s : State) (bound : Bool) : Bool := %s
+theorem retirement_guard (s : State) (bound : Bool) : busy s bound = retirementBusy s bound := by rfl
+theorem return_inside (site : Site) (s : State) (nonnegative : 0 ≤ s.depth) (bound : Bool) (late : Int) :
+    Receipt.Framed.tryRetire true false 0 (busy (enter (bracket site) s) bound) = .enqueue ∧
+    (Receipt.Framed.finishQueued Receipt.Source.deferredClaimCheck 0 late = true ↔ late = 0) := by
+  rw [site_correct,retirement_guard,Receipt.Source.recheck_certified]
+  exact last_claim_cut site s nonnegative bound late
+
+def cleared : Bool := %s
+def dispatchWait : Bool := %s
+def pollWait : Bool := %s
+theorem flag_before_finalizer : cleared = false := by rfl
+theorem waiting_mode : dispatchWait = true ∧ pollWait = false := by decide
+theorem outer_events (site : Site) (opener : site ≠ .receipt) (body : Body) (s : State) (policy : Bool) :
+    (notify (bracket site) (body.run bracket) s).events cleared policy dispatchWait =
+      if s.gates.busy then [] else
+        [FinishEvent.setActive false] ++ (if policy then [.checkResidents] else []) ++
+          (if s.requested || body.asks then [.drain true] else []) := by
+  rw [notification_history _ opener,flag_before_finalizer,waiting_mode.1]
+  rcases s with ⟨⟨a,h⟩,n,r⟩
+  cases a <;> cases h <;> simp [Exit.events,Gates.busy,State.mark]
+
+#print axioms site_correct
+#print axioms shutdown_inside
+#print axioms notification_history
+#print axioms return_inside
+#print axioms outer_events
+
+def stopFirst : Bool := %t
+def failedInput (old : Option Nat) (ended : Bool) (queued reason : Nat) : Option Nat :=
+  if %s then some reason else old
+
+theorem failed_head_stopped : stopFirst = true := by decide
+theorem prior_input (old : Option Nat) (ended : Bool) (queued reason : Nat) :
+    failedInput old ended queued reason =
+      old.orElse (fun _ => if ended && queued == 0 then none else some reason) := by
+  cases old <;> cases ended <;> cases queued <;> rfl
+
+/-- An observer at the first failed receipt can inspect liveness, the inbox
+    error, and the original provider heap. Returning this head spends its
+    own ticket once. Publishing it leaves previously taken messages in place. -/
+def observeFailedHead (observe : Bool → Option Nat → Retirement.State → α)
+    (old : Option Nat) (ended : Bool) (queued reason slot : Nat) (written : Int)
+    (s : Retirement.State) : α :=
+  observe (!stopFirst) (failedInput old ended queued reason) (Retirement.publish s slot reason written)
+
+theorem failed_head_cut (observe : Bool → Option Nat → Retirement.State → α)
+    (old : Option Nat) (ended : Bool) (queued reason : Nat) (written : Int)
+    (s : Retirement.State) (o : Retirement.Owner) (x : Retirement.Entry)
+    (ok : Retirement.Accounted o s) (pending : (s.record x.slot).phase = .queued)
+    (generation : (s.record x.slot).generation = x.generation)
+    (paid : (s.record x.slot).charge = x.binding.ticket) :
+    let ready := Retirement.publish s x.slot reason written
+    observeFailedHead observe old ended queued reason x.slot written s =
+      observe false (old.orElse (fun _ => if ended && queued == 0 then none else some reason)) ready ∧
+    Retirement.Accounted o ready ∧ ready.messages = s.messages ∧
+    HostQueue.ReturnCuts Receipt.Source.program o x s ready := by
+  refine ⟨?_, Retirement.publish_accounted ok pending, rfl,
+    HostQueue.return_cuts ok Receipt.Source.certified x pending generation paid reason written⟩
+  simp only [observeFailedHead,failed_head_stopped,prior_input,Bool.not_true]
+
+#print axioms failed_head_cut
+end Urex.Dispatch.Source

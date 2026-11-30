@@ -1,0 +1,41 @@
+
+namespace Urex.Residency.Source
+open Receipt
+
+def lifecycle (old : Life) : Event → Life
+%s
+
+def settled (old : Life) : Bool := %s
+def advance (g : UInt64) : UInt64 := %s
+def reportsExhaustion := %t
+
+theorem publication_table (old : Life) (event : Event) : lifecycle old event = step old event := by
+  cases old <;> cases event <;> decide
+
+theorem settlement_test (old : Life) : settled old = (old == .settled) := by cases old <;> decide
+theorem generation_step (g : UInt64) : advance g = g+1 := by rfl
+theorem exhausted_reported : reportsExhaustion = true := by decide
+
+def acquire (g : UInt64) : Slot :=
+  if advance g = 0 then .exhausted else .active (advance g) (lifecycle .vacant .reserve)
+
+theorem selected_acquire (g : UInt64) : Change (.available g) (acquire g) := by
+  simp only [acquire,generation_step,publication_table]
+  split
+  · exact .wrap _ ‹_›
+  · exact .reserve _ ‹_›
+
+theorem held_at_finalizer (s : Ledger.State) (balanced : Ledger.Balanced s)
+    (held : Ledger.Held t s) (whereAt : (s.cells t.slot.toNat).endpoint.slot = i) :
+    (∀ queued busy, Framed.tryRetire (settled .settled) queued (s.claims i) busy ≠ .release) ∧
+    (∀ depth, Framed.finishQueued Receipt.Source.deferredClaimCheck depth (s.claims i) = false) := by
+  rw [settlement_test,Receipt.Source.recheck_certified]
+  exact held_pins _ balanced held i whereAt
+
+#print axioms publication_table
+#print axioms settlement_test
+#print axioms generation_step
+#print axioms exhausted_reported
+#print axioms selected_acquire
+#print axioms held_at_finalizer
+end Urex.Residency.Source

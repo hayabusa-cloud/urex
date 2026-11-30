@@ -1,0 +1,67 @@
+
+namespace Urex.RouteTable.Source
+open Receipt.Close
+
+def walk : Walk := ⟨%s, %s⟩
+def skip : Nat → Nat → Bool := %s
+def distanceOrder (a b : Nat) : Bool := decide (a %s b)
+def nextHole (_hole current : Nat) := %s
+def debitRoute : Nat → Nat := %s
+
+theorem includes_every_slot (i : Nat) : walk.includeSlot i = true := by rfl
+theorem visitor_returns (ok : Bool) : walk.halt ok = !ok := by rfl
+theorem stops_at_token (a b : Nat) : skip a b = (a != b) := by rfl
+theorem move_at_home (d : Nat) : distanceOrder d d = true := by simp [distanceOrder]
+theorem hole_after_copy (i j : Nat) : nextHole i j = j := by rfl
+theorem count_after_delete (n : Nat) : debitRoute n = n-1 := by rfl
+theorem distance_order (a b : Nat) : distanceOrder a b = decide (b ≤ a) := by rfl
+
+def move (base : Int) (width k h i j : Nat) : Bool :=
+  distanceOrder (masked width k (address base k j) (address base k h))
+    (masked width k (address base k j) (address base k i))
+
+theorem circular_move (base : Int) (width k h i j : Nat) (word : k ≤ width)
+    (home : h ≤ j) (hole : i < j) (room : j < 2^k) :
+    move base width k h i j = decide (h ≤ i) := by
+  simp only [move,distance_order]
+  exact decide_eq_decide.mpr (crossing base width k h i j word home hole room)
+
+theorem route_after_delete (base : Int) (width k : Nat) (word : k ≤ width)
+    (left right : List Entry) (old e : Entry)
+    (valid : Searchable 0 0 (left.map some ++ some old :: right.map some))
+    (room : left.length+1+right.length ≤ 2^k) (survives : e ∈ left++right)
+    (identity : ∀ f ∈ left++right, f.token = e.token → f = e) :
+    probeWith skip e.token ((eraseAt (move base width k) left right).drop e.home) = some e := by
+  rw [probe_agrees skip stops_at_token]
+  exact erase_lookup _ _ (fun h i j => circular_move base width k h i j word) left right old e
+    valid room survives identity
+
+theorem in_place_lookup (base : Int) (width k : Nat) (word : k ≤ width)
+    (a : Array.Memory) (left right : List Entry) (old e : Entry) (tail : List (Option Entry))
+    (layout : Array.image base k a = left.map some ++ some old :: (right.map some ++ none::tail))
+    (valid : Searchable 0 0 (left.map some ++ some old :: right.map some))
+    (survives : e ∈ left++right) (identity : ∀ f ∈ left++right, f.token = e.token → f = e) :
+    let a' := Array.runRing base k (move base width k) nextHole (right.length+1) a left.length (left.length+1)
+    probeWith skip e.token ((Array.image base k a').drop e.home) = some e := by
+  dsimp only
+  rw [Array.physical_erase _ _ _ _ hole_after_copy _ _ _ _ _ layout,probe_agrees skip stops_at_token]
+  apply Array.probe_tail
+  have length := congrArg List.length layout
+  simp [Array.image] at length
+  exact erase_lookup _ _ (fun h i j => circular_move base width k h i j word) left right old e
+    valid (by omega) survives identity
+
+theorem walk_correct : walk = full := by
+  exact congr (congrArg Walk.mk (funext includes_every_slot)) (funext visitor_returns)
+
+theorem physical_close (fd : Int) (changed) (cells : List (Option Entry)) :
+    sweep Receipt.Source.scan walk fd changed cells.length 0 false cells = cells.any (holdsCell fd) := by
+  rw [Receipt.Source.scan_correct,walk_correct,sweep_all]
+
+theorem physical_history {a b : List (Option Entry)} {word : List Nat} (run : Delivery a word b)
+    (fd : Int) (batch : List Nat) (covers : ∀ e, some e ∈ a → e.token ∈ batch) (changed) :
+    (!(sweep Receipt.Source.scan walk fd changed b.length 0 false b)) = cleared (marked fd a) batch word := by
+  rw [Receipt.Source.scan_correct,walk_correct]
+  exact delivery_gate run fd batch covers changed
+
+end Urex.RouteTable.Source

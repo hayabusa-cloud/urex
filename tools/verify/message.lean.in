@@ -1,0 +1,60 @@
+
+namespace Urex.MessagePins.Source
+
+def addSpan := ChunkLoans.adjust %s %s
+def dropSpan := ChunkLoans.adjust %s %s
+def blockID (_block : Nat) : Nat := %s
+def visit (blocks : List Nat) : List Nat := %s
+def reject (_taken _generation : Bool) : Bool := %s
+
+theorem new_span (s : ChunkLoans.Counts) (b : Nat) : addSpan s b = ChunkLoans.pin s b := by rfl
+theorem drop_span (s : ChunkLoans.Counts) (b : Nat) : dropSpan s b = ChunkLoans.unpin s b := by rfl
+theorem span_identity (b : Nat) : blockID b = b := by rfl
+theorem all_spans (bs : List Nat) : visit bs = bs := by rfl
+theorem taken_lookup (taken generation : Bool) : reject taken generation = !(taken && generation) := by
+  cases taken <;> cases generation <;> decide
+
+def runReturn (s : ChunkLoans.Counts) (blocks : List Nat) :=
+  (visit blocks).foldl (fun acc b => dropSpan acc (blockID b)) s
+
+theorem source_history (h : History addSpan runReturn groups s) : s = counts groups.flatten := by
+  have add : addSpan = ChunkLoans.pin := funext (fun s => funext (new_span s))
+  have drop : runReturn = fun c bs => bs.foldl ChunkLoans.unpin c := by
+    funext c bs
+    simp [runReturn,all_spans,span_identity,drop_span]
+  rw [add,drop] at h
+  exact h.exact
+
+theorem selected_message (ok : Retirement.Accounted o s) (held : s.messages = before ++ m :: after) :
+    runReturn s.pins m.blocks = counts (Retirement.pinIDs s.loans (before ++ after)) ∧
+    Retirement.Accounted o (Retirement.returnTaken s m (before ++ after)) := by
+  simpa [runReturn,all_spans,span_identity,drop_span] using
+    And.intro (Retirement.message_counts ok held) (Retirement.returnTaken_accounted ok held)
+
+theorem public_return (ok : Retirement.Accounted o s) (held : s.messages = before ++ m :: after) :
+    let h := Retirement.handle o m.slot m.generation
+    let next := Retirement.returnTaken s m (before ++ after)
+    reject true true = false ∧ Retirement.tryMessage o s h = (true,next) ∧
+      Retirement.tryMessage o next h = (false,next) :=
+  ⟨by rw [taken_lookup]; rfl,Retirement.tryMessage_issued ok held,Retirement.message_alias ok held⟩
+
+open Receipt Receipt.Ledger Receipt.Custody in
+theorem refund_order (ok : Retirement.Accounted o s) (held : s.messages = before ++ m :: after) :
+    let pins := runReturn s.pins m.blocks
+    let saved := save s.custody (Receipt.Source.reads.message m.slot) (.message m.slot) (.savedMessage m.slot)
+    let mid := releaseInput Receipt.Source.reads s.settled pins.total.toNat saved
+    let next := Retirement.returnTaken s m (before ++ after)
+    mid.fields (.savedMessage m.slot) = some (m.binding o.endpoint o.messageSpans) ∧
+      returnTicket .subtract mid.ledger m.charge = some next.custody.ledger ∧
+      returnTicket .subtract next.custody.ledger m.charge = none := by
+  simpa only [Receipt.Source.reads_correct,proper,runReturn,all_spans,span_identity,drop_span] using
+    Retirement.message_debit ok held
+
+theorem return_observations (xs ys : List Taken) :
+    (∀ r, ((counts ((remaining r xs).flatMap Taken.blocks)).total = 0 ↔
+           (counts ((remaining r ys).flatMap Taken.blocks)).total = 0) ∧
+          (remaining r xs = [] ↔ remaining r ys = [])) ↔
+      ∀ i, (Payload xs i ↔ Payload ys i) ∧ (Ticket xs i ↔ Ticket ys i) := same_cuts_iff xs ys
+
+#print axioms selected_message
+end Urex.MessagePins.Source

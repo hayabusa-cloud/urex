@@ -1,0 +1,53 @@
+namespace Urex.Decoder.Source
+
+def resetOnRead := %t
+def resetOnEnd := %t
+
+def atReceive (current fresh : α) := if resetOnRead then fresh else current
+def atEOF (header payload : Bool) :=
+  if resetOnEnd then truncated false false else truncated header payload
+
+/-- A positive CQE leaves the resident intact for the next decode, including
+    saved header bytes whose values are irrelevant to immediate EOF. -/
+theorem read_residue_preserved (current fresh : α) : atReceive current fresh = current := by rfl
+
+theorem eof_residue_preserved (h p : Bool) : atEOF h p = (h || p) := by
+  cases h <;> cases p <;> decide
+
+/-- The projected codec has a clean boundary precisely on a completed visit.
+    A rejected length has no live successor. -/
+theorem visit_boundary (v : Visit) :
+    (nextHeader v = none ∧ after v = some 0) ↔ (emitted v).summary.2.2 = .ok := by
+  rw [committed_debt]
+  simp only [nextHeader, saved_correct, savedHeader, emitted, live_correct, step]
+  by_cases empty : v.debt = 0
+  · simp only [empty, beq_self_eq_true, ↓reduceIte]
+    by_cases full : (headerCut v.available v.read v.width (v.read == 0)).1 = v.width
+    · simp only [full, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Option.map_none]
+      split <;> simp [Step.nextDebt, Step.summary, body]
+    · simp [full, Step.nextDebt, Step.summary]
+  · simp [beq_eq_false_iff_ne.mpr empty, Step.nextDebt, Step.summary, body]
+
+def savedRead (v : Visit) := ((nextHeader v).map Prod.fst).getD 0
+
+theorem header_debt (v : Visit) (valid : v.Valid) : (savedRead v != 0) = (nextHeader v).isSome := by
+  by_cases fresh : v.debt = 0
+  · have h := header_progress valid.1 (valid.2 fresh).1
+    have positive : (headerCut v.available v.read v.width (v.read == 0)).1 ≠ 0 :=
+      Nat.ne_of_gt (Nat.lt_of_lt_of_le h.1 h.2.2.1)
+    simp only [savedRead, nextHeader, fresh, beq_self_eq_true, ↓reduceIte, saved_correct, savedHeader]
+    split
+    · simpa using positive
+    · rfl
+  · simp [savedRead, nextHeader, beq_eq_false_iff_ne.mpr fresh]
+
+theorem finish_after_visit (v : Visit) (valid : v.Valid) (owed : Nat) (live : after v = some owed) :
+    atEOF (atReceive (savedRead v != 0) false) (atReceive (owed != 0) false) = false ↔
+      (emitted v).summary.2.2 = .ok := by
+  rw [read_residue_preserved, read_residue_preserved, eof_residue_preserved, header_debt v valid, ← visit_boundary, live]
+  cases nextHeader v <;> simp
+
+#print axioms read_residue_preserved
+#print axioms eof_residue_preserved
+#print axioms finish_after_visit
+end Urex.Decoder.Source

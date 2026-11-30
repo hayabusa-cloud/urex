@@ -1,0 +1,60 @@
+
+namespace Urex.SendOperand.Source
+
+def opcode : UInt8 := %s
+def descriptor (_fd : Int32) : Int32 := %s
+def address (_addr : UInt64) : UInt64 := %s
+def count (_n : UInt32) : UInt32 := %s
+def userData (_token : UInt64) : UInt64 := %s
+
+theorem send_opcode : opcode = 26 := by rfl
+theorem send_descriptor (fd) : descriptor fd = fd := by rfl
+theorem send_address (a) : address a = a := by rfl
+theorem send_count (n) : count n = n := by rfl
+theorem send_token (t) : userData t = t := by rfl
+
+def published (q : Operand) : Operand :=
+  ⟨descriptor q.fd, userData q.token, (address (UInt64.ofNat q.addr)).toNat,
+    (count (UInt32.ofNat q.length)).toNat⟩
+
+theorem published_operand (q : Operand) (a : q.addr < 2^64) (n : q.length ≤ 2147483647) :
+    published q = q := by
+  obtain ⟨fd, t, addr, len⟩ := q
+  change addr < 2^64 at a
+  change len ≤ 2147483647 at n
+  have h : len < 2^32 := by omega
+  simp [published, send_descriptor, send_token, send_address, send_count,
+    Nat.mod_eq_of_lt a, Nat.mod_eq_of_lt h]
+
+/-- The SQE and the producer select the same physical slice. The caller
+    supplies a live address interpretation for the particular sample time. -/
+theorem published_byte {mem l s} (fd : Int32) (token : UInt64) (n off j : Nat)
+    (resident : represents mem l s 8192 (OutputIssue.header n)) (legal : n ≤ 16384)
+    (more : off < (OutputIssue.header n).length+n) (q : Operand)
+    (selected : q = frame l (WirePrefix.Source.sendID s.blockID) fd token 8192 (OutputIssue.header n).length n off)
+    (rangeFits : q.addr+q.length ≤ 2^64)
+    (inside : j < q.length) :
+    OutputIssue.Source.compact n = some (OutputIssue.header n) ∧
+      mem ((UInt64.ofNat (published q).addr + UInt64.ofNat j).toNat) =
+        WirePrefix.byteAt s 8192 (OutputIssue.header n) (off+j) := by
+  refine ⟨OutputIssue.Source.committed_header n legal, ?_⟩
+  have headerFits : (OutputIssue.header n).length ≤ 3 := by
+    rw [OutputIssue.header_length]
+    unfold OutputIssue.width
+    split <;> decide
+  have lengthFits : q.length ≤ 2147483647 := by
+    have count := (frame_count l (WirePrefix.Source.sendID s.blockID) fd token 8192
+      (OutputIssue.header n).length n off (by decide) more).2
+    rw [← selected] at count
+    omega
+  have a : q.addr < 2^64 := by omega
+  have b : j < 2^64 := by omega
+  have sum : q.addr+j < 2^64 := by omega
+  rw [published_operand q a lengthFits]
+  rw [UInt64.toNat_add,UInt64.toNat_ofNat_of_lt' a,UInt64.toNat_ofNat_of_lt' b,Nat.mod_eq_of_lt sum]
+  rw [selected, WirePrefix.Source.send_block] at inside ⊢
+  exact frame_byte resident fd token n off j (by decide) more inside
+
+#print axioms published_operand
+#print axioms published_byte
+end Urex.SendOperand.Source

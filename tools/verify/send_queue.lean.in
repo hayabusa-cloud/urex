@@ -1,0 +1,112 @@
+
+namespace Urex.SendQueue.Source
+open Receipt Retirement
+
+def preparedEnds : Ends := ⟨%s,%s⟩
+def newHead (_slot _head _tail : Int) : Int := %s
+def appendLink (_slot _head _tail : Int) : Int := %s
+def newTail (_slot _head _tail : Int) : Int := %s
+def nextHead (_head _tail _next : Int) : Int := %s
+def heldBranch (_host : Bool) : Bool := %s
+def announce (_done : Bool) : Bool := %s
+def takeSuffix (_next : Int) : Int := %s
+
+theorem empty_ends : preparedEnds = ⟨-1,-1⟩ := by rfl
+theorem prepared (s : State) (clear : ∀ i < bound, (s.record i).phase ≠ .queued) :
+    History bound preparedEnds s [] := empty_ends ▸ History.prepared s clear
+theorem first_slot (i h t : Int) : newHead i h t = i := by rfl
+theorem linked_slot (i h t : Int) : appendLink i h t = i := by rfl
+theorem last_slot (i h t : Int) : newTail i h t = i := by rfl
+theorem popped_head (h t n : Int) : nextHead h t n = n := by rfl
+theorem host_branch (h : Bool) : heldBranch h = h := by rfl
+theorem first_notice : announce = Bool.not := by funext b; cases b <;> decide
+theorem saved_head_link : takeSuffix = id := by rfl
+
+def pushEnds (e : Ends) (i : Nat) : Ends :=
+  let head := if e.tail < 0 then newHead i e.head e.tail else e.head
+  ⟨head,newTail i head e.tail⟩
+
+theorem accepted (prior : History bound e s xs) (x : Entry) (inside : x.slot < bound)
+    (sealed : (s.record x.slot).phase = .sealed) (generation : (s.record x.slot).generation = x.generation)
+    (field : s.custody.fields (.output x.slot) = some x.binding)
+    (charge : (s.record x.slot).charge = x.binding.ticket) :
+    History bound (pushEnds e x.slot) (enqueue e.tail x.slot s (appendLink x.slot e.head e.tail)) (xs ++ [x]) := by
+  simpa only [pushEnds,first_slot,last_slot,linked_slot,Ends.push] using prior.accept x inside sealed generation field charge
+
+theorem completed (prior : History bound e s (x :: xs)) (result : SendResult) :
+    History bound (e.pop (nextHead e.head e.tail (s.record e.head.toNat).next))
+      (finishHead s e.head.toNat result) xs := by
+  rw [popped_head]; exact prior.complete result
+
+/-- The Go stop chooses the outstanding-head branch before walking the
+    detached suffix. The negative head is checked before indexing records. -/
+def stopQueue (o : Owner) (observe : HostQueue.Observer α) (closed : Nat) (written : Nat → Int)
+    (fuel : Nat) (e : Ends) (host : Bool) (client : α) (s : State) : Result α :=
+  match e.head with
+  | .negSucc k => ⟨client,s,.negSucc k,[]⟩
+  | .ofNat i =>
+    if heldBranch host then HostQueue.stop Retirement.Source.cursor o observe closed written (fuel - 1) i client s announce takeSuffix
+    else drain Retirement.Source.cursor o observe closed written fuel i client s
+
+theorem unsent {observe : HostQueue.Observer α} (history : History o.records ends s xs) (ok : Accounted o s)
+    (hidden : HiddenDiscards keep s)
+    (legal : ∀ h client w, Accounted o w → Calls Receipt.Source.program o w (observe h client w).2)
+    (closed : Nat) (written : Nat → Int) (client : α) :
+    let result := stopQueue o observe closed written xs.length ends false client s
+    result.notices = xs.map (fun y => handle o y.slot y.generation) ∧
+      result.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs := by
+  have r := history.represents
+  obtain ⟨_,trace,_,blocks⟩ := drain_all r.chain ok Receipt.Source.certified hidden
+    Retirement.Source.saved_successor Retirement.Source.notified_slot legal closed written client
+  cases xs with
+  | nil => simp [stopQueue,r.head,first]; exact ⟨rfl,rfl⟩
+  | cons x xs => simpa only [stopQueue,r.head,first,host_branch,Bool.false_eq_true,ite_false] using And.intro trace blocks
+
+/-- One bounded target reply matches the stopped head on this owner. Its
+    physical release and final notification use the same retained queue. -/
+theorem matched_target {observe : HostQueue.Observer α}
+    (history : History o.records ends s (x :: xs)) (ok : Accounted o s)
+    (hidden : HiddenDiscards keep s)
+    (fresh : (s.record x.slot).result.done = false) (held : (s.record x.slot).result.released = false)
+    (legal : ∀ h client w, Accounted o w → Calls Receipt.Source.program o w (observe h client w).2)
+    (routed : Framed.Routed 8192 header size closed events ⟨offset,.stopped target closed⟩ route)
+    (reply : Framed.Reply) (bounded : Framed.countBytes reply ≤ target.stop - target.start)
+    (written : Nat → Int) (progress : written x.slot = Int.ofNat (offset-header)) (client : α) :
+    let stopped := stopQueue o observe closed written (x::xs).length ends true client s
+    let finished := HostQueue.settle o observe closed x.slot header offset reply stopped
+    let unsentRun := stopQueue o observe closed written (x::xs).length ends false client s
+    let hs := (x :: xs).map (fun y => handle o y.slot y.generation)
+    let visible := publish stopped.state x.slot closed (Int.ofNat (offset + Framed.countBytes reply - header))
+    let next := Framed.written (header+size) closed ⟨offset,.stopped target closed⟩ reply
+    let a := s.backing.restrict keep
+    Framed.Routed 8192 header size closed (.target target.token reply :: events) next (Framed.consumeTarget route) ∧
+      (((unsentRun.state.backing.restrict keep).free = (finished.state.backing.restrict keep).free) ↔
+        a.held x.slot = [] ∨ blocks a xs = []) ∧
+      stopped.notices = hs ∧ (stopped.state.record x.slot).result = Framed.result header ⟨offset,.stopped target closed⟩ ∧
+      stopped.state.custody.fields (.output x.slot) = some x.binding ∧
+      stopped.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs ∧
+      (visible.record x.slot).result = Framed.result header next ∧
+      finished.notices = hs ++ [handle o x.slot x.generation] ∧ Accounted o finished.state ∧
+      finished.state.backing.restrict keep = (releaseQueue (s.backing.restrict keep) xs).release x.slot ∧
+      HostQueue.ReturnCuts Receipt.Source.program o x stopped.state visible := by
+  refine ⟨.target routed rfl (Framed.route_lifetime routed).1.symm reply bounded,?_⟩
+  have head : ends.head = (x.slot : Int) := history.represents.head
+  have cuts := HostQueue.history_cuts (total := header+size) history ok Receipt.Source.certified hidden fresh held
+    Retirement.Source.saved_successor Retirement.Source.notified_slot legal closed header offset target reply written progress client
+  have plain := (unsent history ok hidden legal closed written client).2
+  constructor
+  · obtain ⟨_,_,_,_,_,_,_,settled,_⟩ := cuts
+    rw [plain]
+    simp only [stopQueue,head,Int.toNat_natCast,host_branch,first_notice,saved_head_link,ite_true,
+      List.length_cons,Nat.add_sub_cancel] at settled ⊢
+    rw [settled]
+    exact release_order_iff history.represents.chain ok keep
+  · simpa only [stopQueue,head,Int.toNat_natCast,host_branch,first_notice,saved_head_link,ite_true,
+      List.length_cons,Nat.add_sub_cancel] using cuts
+
+#print axioms prepared
+#print axioms accepted
+#print axioms completed
+#print axioms unsent
+#print axioms matched_target
+end Urex.SendQueue.Source

@@ -1,0 +1,94 @@
+
+namespace Urex.SendDispatch.Source
+open Receipt DescriptorBinding Retirement RouteTable.Admission
+
+def dispatchFD (_fd : Int) : Int := %s
+def residentSlot (_slot : Nat) : Nat := %s
+def receiptSlot (_head _tail : Int) : Int := %s
+def issueMark : Bool := %s
+def returnMark : Bool := %s
+
+theorem matching_send_fd (fd : Int) : dispatchFD fd = fd := by rfl
+theorem matching_send_resident (i : Nat) : residentSlot i = i := by rfl
+theorem matching_send_head (h tail : Int) : receiptSlot h tail = h := by rfl
+theorem issued_head_held : issueMark = true := by decide
+theorem completed_head_free : returnMark = false := by decide
+
+def sendRow (row : Option Payload) : Option Int := do
+  let p ← row
+  if p.1.route.kind == .send then some p.1.route.fd else none
+
+def rows (s : Table k Payload) (home : Nat → Slot k) (u : Nat) :=
+  sendRow (lookup s.cells home u)
+
+def selected (h : DescriptorBinding.Heap) (ends : Nat → SendQueue.Ends) (state : Nat → Retirement.State)
+    (provider : Nat) (fd : Int) : Option (Handle × Reservation) := do
+  let e ← resolve h (dispatchFD fd)
+  let i := residentSlot e.slot
+  let q := ends i
+  if q.head < 0 then none else
+    let j := (receiptSlot q.head q.tail).toNat
+    let record := (state i).record j
+    some (⟨some provider,h.endpoint i,j,record.generation⟩,record.charge)
+
+/-- A successful SEND writes the host bit of this physical record and publishes
+    the fd in the fixed route table. Both changes extend one history. -/
+theorem physical_issue {s : Table k Payload} {home} (good : Good s home) (room : s.count < 2^k)
+    {h : DescriptorBinding.Heap} (indices : IndexHistory h) {fd e} (bound : Attached h fd e)
+    (ends : Nat → SendQueue.Ends) (bits : Nat → Nat → Bool) {i : Nat}
+    (head : (ends e.slot).head = (i : Int)) (idle : bits e.slot i = false)
+    (run : History ⟨rows s home,markedHead h ends bits⟩) (t : Nat) (fresh : lookup s.cells home t = none) :
+    ∃ post, store RouteTable.Source.skip RouteTable.Source.incrementRoute RouteTable.Source.publishRoute
+        s home t (send fd) = some post ∧ Good post home ∧
+      History ⟨rows post home,markedHead h ends (writeBit bits e.slot i issueMark)⟩ := by
+  obtain ⟨post,step,valid,effect⟩ := RouteTable.Source.publication good t (send fd) (Or.inl room)
+  refine ⟨post,step,valid,?_⟩
+  have map : rows post home = Ledger.change (rows s home) t (some fd) := by
+    funext u
+    by_cases eq : u = t <;> simp [rows,effect,Ledger.change,eq,sendRow,send]
+  rw [map,marked_write indices.indexed bound ends bits head,issued_head_held]
+  exact run.issue (by simp [rows,fresh,sendRow]) (by simp [markedHead,bound.resolve,head,idle])
+
+/-- Deletion leaves exactly one marked physical head without a SEND row.
+    The saved fd selects that record and its original ticket. Clearing its
+    bit restores the relation for every resident before receipt notification. -/
+theorem physical_delivery (width : Nat) (fits : k ≤ width)
+    {s : Table k Payload} {home} (good : Good s home) (room : s.count < 2^k)
+    {t fd} (hit : rows s home t = some fd)
+    {h z : DescriptorBinding.Heap} {o : Owner} (attached : Attached h fd o.endpoint)
+    (others : Siblings fd o.endpoint.slot h z) (indices : IndexHistory z)
+    (ends : Nat → SendQueue.Ends) (bits : Nat → Nat → Bool) (state : Nat → Retirement.State) {x xs}
+    (run : History ⟨rows s home,markedHead z ends bits⟩)
+    (queue : SendQueue.History o.records (ends o.endpoint.slot) (state o.endpoint.slot) (x :: xs))
+    (funded : Accounted o (state o.endpoint.slot)) (written : Nat) :
+    ∃ post, RouteTable.Deletion.erase width RouteTable.Source.skip RouteTable.Source.distanceOrder
+        RouteTable.Source.advanceSlot RouteTable.Source.debitRoute s home t = some post ∧ Good post home ∧
+      (∀ d, (markedHead z ends bits d = true ∧ ∀ u, rows post home u ≠ some d) ↔ d = dispatchFD fd) ∧
+      bits o.endpoint.slot x.slot = true ∧
+      History ⟨rows post home,markedHead z ends (writeBit bits o.endpoint.slot x.slot returnMark)⟩ ∧
+      selected z ends state o.provider fd = some (handle o x.slot x.generation,x.binding.ticket) ∧
+      HeadLifetime Receipt.Source.program o (state o.endpoint.slot) (ends o.endpoint.slot) x written := by
+  obtain ⟨post,step,valid,effect,_⟩ := RouteTable.Source.deletion width fits s home t good room
+  have map : rows post home = Ledger.change (rows s home) t none := by
+    funext u
+    by_cases eq : u = t <;> simp [rows,effect,Ledger.change,eq,sendRow]
+  have bound := attached.siblings others
+  have head : (ends o.endpoint.slot).head = (x.slot : Int) := queue.represents.head
+  refine ⟨post,step,valid,?_,?_,?_,?_,head_lifetime queue funded Receipt.Source.certified written⟩
+  · intro d
+    rw [map,matching_send_fd]
+    exact run.matches.deleted hit d
+  · have held := (run.matches.covered fd).mpr ⟨t,hit⟩
+    simpa [markedHead,bound.resolve,head] using held
+  · rw [map,marked_write indices.indexed bound ends bits head,completed_head_free]
+    exact run.settle hit
+  · cases queue.represents.chain with
+    | cons _ _ gen _ _ charge _ _ =>
+      simp [selected,matching_send_fd,bound.resolve,matching_send_resident,matching_send_head,
+        head,bound.endpoint,gen,charge,handle]
+
+#print axioms physical_issue
+#print axioms physical_delivery
+#print axioms Matches.missing
+#print axioms two_deletions_lose_pairing
+end Urex.SendDispatch.Source

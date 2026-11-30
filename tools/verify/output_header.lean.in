@@ -1,0 +1,55 @@
+
+namespace Urex.OutputIssue.Source
+open Receipt Retirement
+
+def directLimit : Nat := %d
+def mediumLimit : Nat := %d
+def wireLimit : Nat := %d
+def headerCapacity : Nat := %d
+
+/-- Compact branches of the selected big-endian encoder on the record's
+    inline byte array. Urex admits payloads through 16 KiB. -/
+def compact (k : Nat) : Option (List UInt8) :=
+  let bytes := if k ≤ directLimit then [k.toUInt8] else [254,(k/256).toUInt8,k.toUInt8]
+  if k ≤ wireLimit ∧ k ≤ mediumLimit ∧ bytes.length ≤ headerCapacity then some bytes else none
+
+theorem compact_limits : directLimit = 253 ∧ 16384 ≤ mediumLimit ∧ 16384 ≤ wireLimit := by decide
+theorem commit_header_fits : width 16384 ≤ headerCapacity := by decide
+theorem header_storage_funded : headerCapacity ≤ (Framed.evalColumns Receipt.Source.bookedColumns 0 0).toNat := by decide
+
+theorem committed_header (k : Nat) (legal : k ≤ 16384) : compact k = some (header k) := by
+  have room := (storage_iff headerCapacity 16384).mpr commit_header_fits k legal
+  have lengthFits := Nat.le_trans legal compact_limits.2.1
+  have wireFits := Nat.le_trans legal compact_limits.2.2
+  unfold compact
+  rw [compact_limits.1]
+  change (if k ≤ wireLimit ∧ k ≤ mediumLimit ∧ (header k).length ≤ headerCapacity then some (header k) else none) = _
+  exact ite_eq_left ⟨wireFits, lengthFits, room⟩
+
+theorem selected_prefix (ok : Accounted o s) (fifo : SendQueue.History o.records ends s xs)
+    (pool : RecordPool.Valid (slots o s) s.custody .output)
+    (head : s.freeHead = Int.ofNat i) (claim : s.custody.ledger.head false = Int.ofNat j)
+    (fresh : (s.custody.ledger.cells j).generation+1 ≠ 0) (record : (s.record i).generation+1 ≠ 0)
+    (size k : Nat) (legal : size ≤ 16384) (within : k ≤ size) (room : blocks size ≤ s.backing.free.length) :
+    let d := issue o s i j size
+    let r := sealRecord d i
+    let h := handle o i ((s.record i).generation+1)
+    let paid : Custody.Binding := ⟨Ledger.issuedTicket s.custody.ledger j,o.endpoint,
+      Framed.evalColumns Receipt.Source.bookedColumns (blocks size),false⟩
+    commit o d h size k = some (r,payloadSize size k) ∧ compact (framedSize size k) = some (header k) ∧
+      r.custody.fields (.output i) = some paid ∧
+      OutputBacking.popLoop OutputBacking.Source.popID (blocks size) 0 s.backing.free =
+        (r.backing.held i,r.backing.free) ∧
+      Accounted o (SendQueue.enqueue ends.tail i r (SendQueue.Source.appendLink i ends.head ends.tail)) ∧
+      RecordPool.Valid (slots o (SendQueue.enqueue ends.tail i r (SendQueue.Source.appendLink i ends.head ends.tail))) r.custody .output ∧
+      SendQueue.History o.records (SendQueue.Source.pushEnds ends i)
+        (SendQueue.enqueue ends.tail i r (SendQueue.Source.appendLink i ends.head ends.tail))
+        (xs ++ [⟨i,h.generation,paid⟩]) := by
+  obtain ⟨sealed,_,binding,held,queue,balance,free⟩ := borrow_commit_enqueue ok fifo pool head claim fresh record size k legal within room
+  dsimp only
+  rw [committed_payload,framed_length,Receipt.Source.issued_amount,SendQueue.Source.linked_slot,OutputBacking.Source.borrow_loop]
+  exact ⟨sealed,committed_header k (Nat.le_trans within legal),binding,by rw [held]; rfl,balance,free,queue⟩
+
+#print axioms committed_header
+#print axioms selected_prefix
+end Urex.OutputIssue.Source

@@ -1,0 +1,116 @@
+
+namespace Urex.Receipt.Reclaim.Source
+open Close
+
+def conditions : List Stop := [%s]
+def savedTarget : Bool := %s && %s
+def settleOnEntry : Bool := %t
+def usePrivate (idle : Bool) : Bool := if %s then idle else !idle
+def toPrivate (reserve name : Nat) : Bool := if %s then name == reserve else name != reserve
+
+theorem selects_private_when_idle : usePrivate = id := by funext b; cases b <;> rfl
+theorem keeps_private_name (r : Nat) : toPrivate r r = true := by simp [toPrivate]
+theorem pooled_names (r x : Nat) : (!toPrivate r x) = (x != r) := by rfl
+
+/-- Exact request-context admission before another completion, assuming each
+    SQ publication succeeds and no other admission limit intervenes. -/
+theorem mixed_admission (xs : List Urex.CancelCapacity.Request) (ordinary : Nat) (idle : Bool) :
+    Urex.CancelCapacity.admit usePrivate xs ordinary idle = true ↔
+      Urex.CancelCapacity.Allocates xs ordinary idle := by
+  rw [selects_private_when_idle]
+  exact Urex.CancelCapacity.optimal xs ordinary idle
+
+theorem nil_completion : recycles true none conditions = some [] := by decide
+theorem returns_success : recycles true (some ⟨some 7,false,0⟩) conditions = some [7] := by decide
+theorem returns_failure : recycles true (some ⟨some 7,false,-1⟩) conditions = some [7] := by decide
+theorem selects_held_target : savedTarget = true := by decide
+theorem ordered_guards : conditions = stops := by rfl
+theorem settles_before_callback : settleOnEntry = true := by decide
+
+/-- The physical pool is finite. The initial offer enumerates exactly its
+    unclaimed names, and every live claim belongs to this pool. -/
+theorem callback_names {a : Table} (wf : Coherent a) {t e} (hit : a t = some e)
+    (domain available : List Nat) (offers : ∀ x, x ∈ available ↔ x ∈ domain ∧ Free a x)
+    (managed : ∀ x k, Blocks a x k → x ∈ domain) (x : Nat) :
+    let done := dispatch exactPeer a t t
+    x ∈ (if settleOnEntry then available ++ done.recycle else available) ↔ x ∈ domain ∧ Free done.table x := by
+  simpa only [settles_before_callback,ite_true] using terminal_available wf hit domain available offers managed x
+
+/-- When both owners see the same underlying offer on their common prefix,
+    this is the exact capacity criterion for their callback return codes. -/
+theorem callback_codes (available : List Nat) (program : Callback.Program) (a : Table) (t : Nat) :
+    let names := (dispatch exactPeer a t t).recycle
+    Callback.run available.length program =
+      Callback.run (if settleOnEntry then available ++ names else available).length program ↔
+      names = [] ∨ Callback.peak (Callback.nominal program) ≤ available.length := by
+  dsimp only
+  rw [settles_before_callback]
+  simp only [ite_true,List.length_append]
+  cases h : (dispatch exactPeer a t t).recycle with
+  | nil => simp
+  | cons x xs => simp [Callback.same_codes _ _ _ (Nat.zero_lt_succ _)]
+
+/-- Compute the callback's capacity from the distinct physical identities
+    that remain free after this source-selected terminal delivery. -/
+theorem physical_callback_codes {a : Table} (wf : Coherent a) {t e} (hit : a t = some e)
+    (domain available : List Nat) (distinctDomain : domain.Nodup) (distinctOffer : available.Nodup)
+    (offers : ∀ x, x ∈ available ↔ x ∈ domain ∧ Free a x)
+    (managed : ∀ x k, Blocks a x k → x ∈ domain) (program : Callback.Program) :
+    let done := dispatch exactPeer a t t
+    Callback.run available.length program = Callback.run (freeNames domain done.table).length program ↔
+      done.recycle = [] ∨ Callback.peak (Callback.nominal program) ≤ available.length := by
+  have permutation := terminal_inventory wf hit domain available distinctDomain distinctOffer offers managed
+  dsimp only at permutation ⊢
+  rw [← permutation.length_eq]
+  simpa only [settles_before_callback,ite_true] using callback_codes available program a t
+
+private theorem codes_after_returns (extra : List Nat) (prior : Nat) (program : Callback.Program) :
+    Callback.run prior program = Callback.run (prior + extra.length) program ↔
+      extra = [] ∨ Callback.peak (Callback.nominal program) ≤ prior := by
+  cases extra with
+  | nil => simp
+  | cons x xs => simp [Callback.same_codes _ _ _ (Nat.zero_lt_succ _)]
+
+/-- An ordinary callback can use the returned pooled names. The private
+    cancellation name stays available to its own issuer. -/
+theorem ordinary_callback_codes {a : Table} (wf : Coherent a) {t e} (hit : a t = some e)
+    (domain available : List Nat) (distinctDomain : domain.Nodup) (distinctOffer : available.Nodup)
+    (offers : ∀ x, x ∈ available ↔ x ∈ domain ∧ Free a x)
+    (managed : ∀ x k, Blocks a x k → x ∈ domain) (reserve : Nat) (program : Callback.Program) :
+    let eligible := fun x => !toPrivate reserve x
+    let done := dispatch exactPeer a t t
+    let prior := (available.filter eligible).length
+    Callback.run prior program = Callback.run ((freeNames domain done.table).filter eligible).length program ↔
+      done.recycle.filter eligible = [] ∨ Callback.peak (Callback.nominal program) ≤ prior := by
+  let eligible := fun x => !toPrivate reserve x
+  let done := dispatch exactPeer a t t
+  have inventory : (available.filter eligible ++ done.recycle.filter eligible).Perm
+      ((freeNames domain done.table).filter eligible) := by
+    simpa only [done, List.filter_append] using
+      (terminal_inventory wf hit domain available distinctDomain distinctOffer offers managed).filter eligible
+  change Callback.run (available.filter eligible).length program =
+      Callback.run ((freeNames domain done.table).filter eligible).length program ↔
+      done.recycle.filter eligible = [] ∨ Callback.peak (Callback.nominal program) ≤ (available.filter eligible).length
+  rw [← inventory.length_eq, List.length_append]
+  exact codes_after_returns _ _ _
+
+theorem returned_names {a : Table} (wf : Coherent a) {t e} (hit : a t = some e) (res : Int) :
+    let after := Ledger.change a t none
+    let stored := attach Receipt.Source.peerTest after e t
+    let actual := puts conditions savedTarget e ⟨some t,false,res⟩ stored
+    ∃ names, actual = some names ∧ ∀ x, x ∈ names ↔ Blocks a x t ∧ ∀ k, Blocks a x k → k = t := by
+  dsimp only
+  rw [ordered_guards,selects_held_target,Receipt.Source.peer_test_correct,call_order]
+  exact ⟨_,rfl,fun x => by simpa [dispatch,hit] using last_blocker wf hit x⟩
+
+theorem all_pool_returns {events a ready} (h : ObservedRun conditions savedTarget Receipt.Source.peerTest
+    (fun _ => none) (fun _ => True) events a ready) : Coherent a ∧ ∀ x, ready x ↔ Free a x := by
+  rw [ordered_guards,selects_held_target,Receipt.Source.peer_test_correct] at h
+  exact from_empty (observed_run h)
+
+#print axioms returned_names
+#print axioms all_pool_returns
+#print axioms physical_callback_codes
+#print axioms ordinary_callback_codes
+#print axioms mixed_admission
+end Urex.Receipt.Reclaim.Source

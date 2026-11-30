@@ -1,0 +1,69 @@
+name: Build native binaries
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      artifact:
+        type: string
+        required: true
+      go-version:
+        type: string
+        default: '1.27.x'
+      benchmarks:
+        type: boolean
+        default: false
+      coverage:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    env:
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up intrinsics Go
+        env:
+          GO_LINE: ${{ inputs.go-version }}
+        run: bash .github/setup-go.sh "$GO_LINE"
+      - name: Record build inputs
+        run: |
+          bundle="$RUNNER_TEMP/urex-binaries"
+          echo "BUNDLE=$bundle" >> "$GITHUB_ENV"
+          mkdir -p "$bundle/normal"
+          go version > "$bundle/compiler.txt"
+          printf '%s\n' "$UREX_COMPILER" "$GITHUB_SHA" >> "$bundle/compiler.txt"
+          go list -mod=readonly -m all > "$bundle/modules.txt"
+      - name: Compile normal and race suites
+        if: inputs.benchmarks == false
+        run: |
+          mkdir "$BUNDLE/race"
+          go test -mod=readonly -c -o "$BUNDLE/normal/" ./...
+          go test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
+      - name: Compile root benchmarks
+        if: inputs.benchmarks
+        run: go test -mod=readonly -c -o "$BUNDLE/normal/urex.test" .
+      - name: Compile root coverage suite
+        if: inputs.coverage
+        run: go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
+      - name: Checksum the bundle
+        run: |
+          cd "$BUNDLE"
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/urex-binaries/
+          if-no-files-found: error
+          retention-days: 1

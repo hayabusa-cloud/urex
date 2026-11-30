@@ -1,0 +1,98 @@
+namespace Urex.ConnectFailure.Source
+
+def reportedCause (_host _closed : Nat) : Nat := %s
+def arguments (_bound : Bool) (_why _closed : Nat) : List (Bool × Nat) := %s
+def actions (_bound _framed : Bool) (_why _closed : Nat) : List (Action Nat) := %s
+def sendClosed (_revoked : Bool) : Bool := %s
+def takeCause (_cause _closed : Nat) : Nat := %s
+def refund (_used : Nat) : Nat := %s
+def denies (_used _limit : Nat) (_free : Bool) : Bool := %s
+
+/-- Connect failure, raw receive, raw send and receive-arm failure enter the
+    shared terminal operation with the saved admission and original cause. -/
+theorem terminal_arguments (bound : Bool) (why closed : Nat) :
+    arguments bound why closed = List.replicate 4 (bound, why) := by rfl
+
+/-- The routed non-retry connect CQE entered the ordinary failure branch. -/
+theorem connect_host_cause (host closed : Nat) : reportedCause host closed = host := by rfl
+
+theorem connect_input_step (old : Option Nat) (why : Nat) :
+    Dispatch.Source.failedInput old false 0 why = old.orElse (fun _ => some why) :=
+  Dispatch.Source.prior_input old false 0 why
+
+/-- The caller owns a matching sealed record on an open empty inbox. At
+    this ordinary failure the pending flag has been removed. The remaining
+    send guards permit transfer unless admission has been revoked. -/
+def read (closed : Nat) (s : View Nat) : View Nat :=
+  ⟨s.cause.map (fun cause => takeCause cause closed), sendClosed s.revoked⟩
+
+theorem connect_input (why closed : Nat) :
+    ((run initial (actions true true why closed)).1.map (fun v => (read closed v).cause)) =
+      [some why] := by rfl
+theorem connect_revoked (why closed : Nat) :
+    ((run initial (actions true true why closed)).1.map (fun v => (read closed v).revoked)) =
+      [true] := by rfl
+theorem terminal_raw_revoked (why closed : Nat) :
+    run initial (actions true false why closed) = ([⟨none, true⟩], ⟨none, true⟩) := by rfl
+theorem terminal_unbound_report (why closed : Nat) :
+    run initial (actions false false why closed) = ([initial], initial) := by rfl
+theorem connect_observer (closed : Nat) (s : View Nat) : read closed s = s := by
+  rcases s with ⟨_ | e, revoked⟩ <;> rfl
+
+theorem connect_continuation (why closed : Nat) (tail : List (Action Nat)) :
+    (run initial (actions true true (reportedCause why closed) closed ++ tail)).1 =
+      (run initial ([.publish why, .revoke, .report] ++ tail)).1 :=
+  (one_report_complete _ _ _).2 (by rfl) tail
+
+theorem connect_retained (why closed : Nat) (rest : List (Action Nat)) :
+    ∀ v ∈ (run (run initial (actions true true why closed)).2 rest).1, read closed v = refused why := by
+  intro v member
+  rw [connect_observer]
+  exact (refusal_persists why rest).2 v member
+
+theorem outbound_debit (used : Nat) : refund (used + 1) = used := by simp [refund]
+theorem outbound_gate (used limit : Nat) (free : Bool) :
+    denies used limit free = (decide (limit ≤ used) || !free) := by rfl
+
+/-- Read only the two capacity tests on a policy-bound outbound admission.
+    The caller has passed the filter and the free cell has a usable generation. -/
+def hasCapacity (v : View Nat) (used limit : Nat) (free : Bool) : Bool :=
+  !denies (if v.revoked then refund used else used) limit free
+
+theorem callback_capacity (framed free : Bool) (why closed used limit : Nat)
+    (live : 0 < used) (bounded : used ≤ limit) :
+    (run initial (actions true framed why closed)).1.map
+      (fun v => hasCapacity v used limit free) = [free] := by
+  have room : ¬ limit ≤ used - 1 := by omega
+  cases framed <;> cases free <;> simp [actions, run, initial, hasCapacity, denies, refund, room]
+
+/-- Reordering stop and notification changes the result of an immediate
+    capacity probe exactly when the old permit was the last one and a cell is free. -/
+theorem refund_observable (used limit : Nat) (free : Bool)
+    (live : 0 < used) (bounded : used ≤ limit) :
+    hasCapacity ⟨none, true⟩ used limit free ≠ hasCapacity initial used limit free ↔
+      free = true ∧ used = limit := by
+  have room : ¬ limit ≤ used - 1 := by omega
+  cases free <;> simp [hasCapacity, initial, denies, refund, room] <;> omega
+
+/-- The outer option records whether disconnect was invoked after callback
+    return. The inner option records the subsequent error notification. -/
+def after (_same : Bool) (_primary : Nat) (failure : Option Nat) : Option (Option Nat) :=
+  if %s then none else some (failure.bind fun _secondary => %s)
+
+theorem connect_close_owner (same : Bool) (primary : Nat) (failure : Option Nat) :
+    (after same primary failure).isSome = same := by cases same <;> rfl
+theorem connect_close_error (primary secondary : Nat) :
+    after true primary (some secondary) = some (some secondary) := by rfl
+theorem connect_close_success (primary : Nat) : after true primary none = some none := by rfl
+
+#print axioms connect_continuation
+#print axioms connect_retained
+#print axioms terminal_arguments
+#print axioms terminal_raw_revoked
+#print axioms terminal_unbound_report
+#print axioms callback_capacity
+#print axioms refund_observable
+#print axioms connect_close_owner
+#print axioms connect_close_error
+end Urex.ConnectFailure.Source

@@ -1,0 +1,72 @@
+
+namespace Urex.Preparation.Source
+open Receipt Receipt.Custody
+
+def inputClass : Bool := %s
+def inputRequests : Int := %s
+def controlClass : Bool := %s
+def controlRequests : Int := %s
+def returned : Field := %s
+def inputLocal : Field := %s
+def controlLocal : Field := %s
+
+theorem prepare_classes : (inputClass,controlClass) = (false,true) := by decide
+theorem prepare_requests : (inputRequests,controlRequests) = (2,2) := by decide
+theorem rollback_local : returned = .input := by decide
+theorem published_locals : (inputLocal,controlLocal) = (.input,.control) := by decide
+
+def run (w : Custody.Heap) (e : Endpoint) (n : Nat) (fits : Bool) : Custody.Heap :=
+  if (w.fields .input).isSome || (w.fields .control).isSome then w else
+    let a := acquire w .input e (Ledger.change (Framed.inputAmount n) 4 inputRequests) inputClass
+    if !(a.fields .input).isSome then a else
+      let b := if fits then acquire a .control e (Ledger.change Framed.controlAmount 4 controlRequests) controlClass else a
+      if (b.fields .control).isSome then
+        {b with fields := Ledger.change (Ledger.change b.fields .input (b.fields inputLocal)) .control (b.fields controlLocal)}
+      else refund b returned
+
+theorem selected_prepare (w : Custody.Heap) (e : Endpoint) (n : Nat) (fit : Bool) :
+    run w e n fit = prepare w e n fit := by
+  have identity {α β : Type} [DecidableEq α] (f : α → β) (key : α) : Ledger.change f key (f key) = f := by
+    funext k; by_cases eq : k = key <;> simp [Ledger.change,eq]
+  have input : (Framed.inputAmount n) 4 = inputRequests := by rfl
+  have control : Framed.controlAmount 4 = controlRequests := by rfl
+  simp only [run,← input,← control,identity,inputClass,controlClass,inputLocal,controlLocal,returned,prepare]
+
+theorem initial_resident (o : Retirement.Owner) (owner ordinary controls : Nat) (records : 0 < o.records) :
+    let w := initial owner (controls+1+(ordinary+1)) (controls+1)
+    let s := resident o (run w o.endpoint o.inputBlocks true)
+    Retirement.Accounted o s ∧ SendQueue.History o.records SendQueue.Source.preparedEnds s [] := by
+  dsimp only
+  rw [selected_prepare,SendQueue.Source.empty_ends]
+  have init := first_resident o owner ordinary controls records
+  exact ⟨init.1,init.2.1⟩
+
+theorem initial_charges (owner ordinary controls : Nat) (ep : Endpoint) (blocks : Nat) :
+    let w := initial owner (controls+1+(ordinary+1)) (controls+1)
+    let s := run w ep blocks true
+    s.fields .input = some ⟨⟨some owner,(controls+1+ordinary : Nat),1⟩,ep,Framed.inputAmount blocks,false⟩ ∧
+      s.fields .control = some ⟨⟨some owner,controls,1⟩,ep,Framed.controlAmount,true⟩ ∧
+      s.ledger.used false = Framed.inputAmount blocks ∧ s.ledger.used true = Framed.controlAmount ∧
+      s.ledger.claims = Ledger.change (fun _ => 0) ep.slot 2 := by
+  dsimp only
+  rw [selected_prepare]
+  exact (first_prepare owner ordinary controls ep blocks).2
+
+theorem first_lost_retry (w : Custody.Heap) (ok : Stable w) (ep : Endpoint) (blocks i : Nat)
+    (empty : w.fields .input = none) (control : w.fields .control = none)
+    (head : w.ledger.head false = Int.ofNat i) (fresh : (w.ledger.cells i).generation+1 ≠ 0)
+    (request : Ledger.Vector) :
+    let s := run w ep blocks false
+    let limit := remaining (w.ledger.cells i).generation
+    s.fields = w.fields ∧ s.ledger.head = w.ledger.head ∧ s.ledger.used = w.ledger.used ∧
+      s.ledger.claims = w.ledger.claims ∧
+      (∀ n < limit, Repeat false i ep request w.ledger n ↔ Repeat false i ep request s.ledger n) ∧
+      Repeat false i ep request w.ledger limit ∧ ¬ Repeat false i ep request s.ledger limit := by
+  rw [selected_prepare]
+  exact refusal_observations w ok ep blocks i empty control head fresh request
+
+#print axioms selected_prepare
+#print axioms initial_resident
+#print axioms initial_charges
+#print axioms first_lost_retry
+end Urex.Preparation.Source

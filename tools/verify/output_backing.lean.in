@@ -1,0 +1,45 @@
+
+namespace Urex.OutputBacking.Source
+
+def popID (_index _block : Nat) : Nat := %s
+def pushID (_index _block : Nat) : Nat := %s
+def published : Bool := %s
+def recordWidth : Nat := %d
+
+theorem borrow_block_id (index block : Nat) : popID index block = block := by rfl
+theorem release_block_id (index block : Nat) : pushID index block = block := by rfl
+theorem publishes_release : published = true := by decide
+theorem record_fits (size : Nat) (admitted : size ≤ 16384) : (size + 8191) / 8192 ≤ recordWidth := by
+  unfold recordWidth
+  omega
+
+theorem borrow_loop (free : List Nat) (n : Nat) :
+    popLoop popID n 0 free = (free.take n,free.drop n) := pop_prefix borrow_block_id ..
+
+theorem release_loop (ids free : List Nat) :
+    pushLoop pushID 0 ids free = ids.reverse ++ free := push_prefix release_block_id ..
+
+theorem release_indices (ok : Retirement.Accounted o s) (j : Nat) (active : j < (s.backing.held i).length) :
+    j < recordWidth ∧ s.backing.free.length + j < o.outputBlocks := by
+  have width : 2 ≤ recordWidth := record_fits 16384 (by decide)
+  have count := ok.arena.bounded i
+  have room := release_room ok.arena.partition i
+  omega
+
+/-- The Go stores that make an unsent receipt visible to its callback. -/
+theorem callback_publication (s : Retirement.State) (i closed : Nat) (written : Int) :
+    let next := Retirement.publish s i closed written
+    next.backing.free = pushLoop pushID 0 (s.backing.held i) s.backing.free ∧
+    next.backing.held i = [] ∧ (next.record i).result.released = published ∧
+    next.custody = s.custody := by
+  rw [release_loop,publishes_release]
+  exact ⟨rfl,released_slot ..,by simp [Retirement.publish,Receipt.Ledger.change],rfl⟩
+
+theorem maximal_callback_view (ok : Retirement.Accounted o s) (keep : Nat → Bool) :
+    (∀ t, Retirement.Calls Receipt.Source.program o s t → t.backing.restrict keep = s.backing.restrict keep) ↔
+      ∀ b < o.outputBlocks, keep b = true → Retirement.marked o s b = true :=
+  Retirement.maximal_observation ok Receipt.Source.certified keep
+
+#print axioms callback_publication
+#print axioms maximal_callback_view
+end Urex.OutputBacking.Source
