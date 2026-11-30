@@ -1,0 +1,56 @@
+# Owner service and progress
+
+A receive can stay pending on a silent socket across any number of polls. If closing the endpoint depends on cancelling that receive, the owner needs space to submit the cancel and completions for both requests. Caller-held input must also be returned before retirement. [Lifetime model and assumptions](README.md#bounds-and-progress-assumptions)
+
+## One poll turn
+
+With `Policy` enabled, an uninterrupted `Runtime.Poll` advances closing connections and timers, reaps a batch of completions, refreshes raw-idle observations for positive stream I/O, and expires due policy deadlines. It then dispatches the batch, retries pending work, pumps native streams and datagrams, steps eligible drivers, and finishes deferred policy retirement. Without `Policy`, pending retries precede the reap. Stop or error can cut the round short. A guard can still expire an endpoint at submission or delivery. [Runtime loop](../runtime.go) · [Policy deadlines](../policy_deadline.go)
+
+An accepted cancel, a completed close, or stopping an endpoint after a terminal native submission failure counts as progress even on a turn with no completion. A refused retry stays pending. After accept or connect, the runtime attempts the first receive. While native input is open, the pump retries the same writable suffix and block generation after refusal or a retryable completion with no bytes. An accepted receive keeps that suffix until its target completes. Ending input in the opening callback leaves output usable. [Native stream pump](../native_runtime.go)
+
+### Work per turn
+
+For the fixed native stream profile, let `N` be the resident capacity, `R` the number of physical completion-route slots and `C` the maximum batch of completion queue entries (CQEs). Each resident has a decode quantum `Q`, input block count `I`, message capacity `M` and output record count `O`. The estimates count visits, probes and primitive attempts on the serialized owner.
+
+| Work | Bound and condition |
+| --- | --- |
+| Closing connections | The initial close sweep visits at most `N × R` route slots. The close check at the end of target dispatch can add up to `C × R` slot visits per batch. Each new cancel also requires submission and route-table updates. |
+| CQE observation and dispatch | Each pass visits at most `C` entries. Dispatch recycles eligible terminal contexts before callbacks. A pending cancel retains its target context. The handoff checks the recorded peer token and target identity. |
+| Deadline expiry | At most `MaxExpired` due entries per pass. The heap holds at most `3N` entries. Removing an entry takes logarithmic heap depth, and stopping an endpoint disarms at most three deadlines. |
+| Pending work and native pump | Each retry pass visits the current pending entries. The pump visits all `N` slots. An eligible framed resident gets at most `Q` decoder calls and one attempt each to receive, send the head record and finish output. Receive rotation can search `I` blocks. |
+| Stop and retirement | Discard walks up to `M` message slots and `O` output records per resident. Callers keep their taken messages and accepted receipts. At dispatch exit the policy can visit up to `N` queued residents and finalize those with zero claims. |
+
+A buffered neighbor can use its full decode quantum, and a refused receive can remain pending, while later residents still get a visit. Admission to a contended submission queue (SQ) requires a slot to become available to that request. Count table probes, nested close scans, guard-triggered aborts, timers and application callbacks wherever they run. The visit bounds follow the Go loops. The lifetime model takes owner service as a premise. [Service regression](../service_internal_test.go) · [Route lookup and deletion](../proofs/README.md#completion-routes-at-close)
+
+### Datagram hosts and protocol drivers
+
+An open datagram host attempts at most one receive or read-readiness submission per visit, searching up to its configured number of input slots. In queued mode it can attempt one send or write-readiness submission for the head. In attempt mode it can service one requested cancellation, one write-readiness submission and one producer wait. A closing host services at most one queued output and attempts one cancel per direction. Descriptor close waits for both directions, any accepted cancels and callback exit. Retirement also checks output ownership and the input slots for retained loans. Each sweep visits at most the number of registered hosts. [Host pump and drain](../datagram_runtime.go) · [Attempt mode](../datagram_attempt.go)
+
+A driver gets at most one `Step` per sweep while ready or due. `Wake` during `Step` survives a returned `Ready: false`. A stop request suppresses later steps in that round. `Stop` runs at most once per driver, before its stopping steps. Each service, stop or deadline scan visits at most the number of registered drivers. The caller bounds its own callback work and returns any loans it holds. [Driver contract](../driver.go)
+
+A packet producer blocked on capacity can register `WaitWritable` and clear its driver's ready flag. The host rechecks storage or submission capacity as requested. After `EAGAIN` it also waits for socket writability. `OnWritable` can wake the producer to try again. Another operation may use the capacity before the retry. [Producer waits](../datagram_attempt.go) · [Driver tests](../driver_test.go)
+
+## Stopping and retiring an endpoint
+
+Count every obligation for the exact generation that stopped. An accepted cancel adds a route while discharging the need to submit that cancel. A raw route count can therefore increase during drain. The runtime and datagram hosts share one reserved cancellation context. While busy, further cancels need ordinary contexts. The reserve lets the first cancel obtain a context under ordinary exhaustion. It still needs SQ space. [Cancellation service](../proofs/README.md#servicing-cancellation)
+
+Eventual retirement requires a finite termination plan, continuing owner turns, eventual admission of required control requests, host settlement, terminating callbacks and return of outstanding loans, receipts and workflow handles. Shutdown closes packet hosts and stops drivers, then continues cancellation, CQE dispatch, packet drain and eligible stopping steps. Runtime routes must settle, hosts and drivers must retire, and remaining connection and policy ownership must be released. [Implementation](../runtime.go) · [Progress model](../proofs/README.md#execution-service-and-workflow)
+
+When a callback requests shutdown during `Poll`, that poll and each subsequent poll perform at most one drain round. Idle outstanding work returns `ErrWouldBlock`. The caller can return a handle or wake a driver between rounds. If explicit `Shutdown` returns `ErrDrainTimeout`, outstanding obligations remain live and shutdown can be retried. [Identity and retirement](../agents/core.md#identity-and-retirement)
+
+## Resuming a finite workflow
+
+Poll the runtime and visit each live frame once per bounded round. `ErrMore` schedules another visit, including after an edge back to the same instruction. On `ErrWouldBlock` the frame retains the handle needed by that instruction or by mandatory cleanup. [Recognized instructions](workflow.md) · [Echo owner loop](../examples/workflow/README.md)
+
+| Waiting at | What permits progress |
+| --- | --- |
+| `Inbox.Take` | A complete message, clean EOF or a terminal error. In assembled mode `OnChunk` must be nil and `OnEnd` reports the end of a direction. Schedule visits for ordinary messages as well. |
+| `Framed.Borrow` | A record slot, enough output blocks and policy credit. The frame keeps the message until it can build the record. |
+| `Framed.TrySend` | Acceptance transfers the record and leaves submission retries to the native pump. Refusal leaves the record with the frame. A terminal error enters cleanup. |
+| Receipt or mandatory return | Observe `Done && Released` for normal receipt handling. During cleanup retry `Return` until it succeeds, then report the saved cause. |
+
+One `Wake` bit can represent several frames. Track all frames due for a visit, or keep a cursor and renew a full sweep after each relevant notice. Return `Ready` while visits remain. A stopped send can trigger `OnReceipt` once for its outcome and again when the host releases backing. A driver that parks after the first callback needs another wake or a deadline to visit that frame again. Receive and borrow waits also need a source of visits. [Driver scheduling](../driver.go) · [Receipt notifications](../proofs/README.md#returning-handles-during-notification)
+
+## Physical deadlines
+
+`Runtime.Run` uses bounded spinning and adaptive backoff, resets the wait after progress, and caps requested sleep by the context deadline, shortest registered timer period, policy and driver budgets. Explicit shutdown bounds parking by the remaining drain budget and driver deadlines. With caller-driven `Poll`, the caller controls parking. Elapsed-time bounds also require limits on callback work, kernel response, consumer returns, clock error and scheduler delay. For an owner that must avoid synchronous name lookup in `Listen` or `Connect`, use a numeric IP address and port. [Runtime waiting](../runtime.go) · [Measuring latency and CPU](../docs/performance.md)

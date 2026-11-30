@@ -1,0 +1,42 @@
+# Compose contracts
+
+Select an [execution surface](surfaces/INDEX.md) first. Add a protocol, computation, or guard when the application needs it. These layers can run on the same owner.
+
+| Role | Use | Preserve |
+|------|-----|----------|
+| `kont` | Explicit computation, effects and suspension | Operation identity, affine resumption and outstanding I/O ownership |
+| `cove` | Context and requirements | Ambient context versus focus; recheck changing requirements at their declared frontier |
+| `tempo` | What remains due after observed events | The owner supplies the events and keeps the actual resource handles. `Both` feeds the same event to two residuals. |
+| `sess` | Endpoint workflows | Explicit duality, scoped/guarded recursion and endpoint ownership |
+| `takt` | Abstract execution contracts | Token correlation, polling and independent stream-result/frontier evidence |
+| `urex` | Concrete execution and resource lifetime | Selected surface's admission, completion, waiting and retirement contracts |
+
+Evaluate a changing guard when its protected action runs. After disposing of a suspension, the owner still services any accepted I/O. `sess.Send` and `sess.Recv` exchange values between endpoints. The protocol must map them to socket bytes. `EffHandler` and `EffMiddleware` interpret send, receive, and close on the ambient connection. Dial and accept require acquisition authority.
+
+The [native workflow emitter](../examples/workflow/README.md) accepts a finite set of Inbox and Framed operations. Arbitrary `kont` closures and `sess` protocols require their own interpreters. The generated program counter selects the cleanup call because all paths reaching an instruction agree on which kind of handle the frame owns. `Step` checks eligibility before ordinary work and continues mandatory cleanup after eligibility ends. A receipt return still checks current provider readiness. [Workflow contract](../spec/workflow.md)
+
+In the guarded TCP reply, `tempo` folds input bytes and EOF, two local `sess` endpoints compute the reply, and `kont` holds its wire write. Before each offer, the owner checks the current endpoint grant with `cove`. If it passes, `takt.AdvanceSuspension` dispatches the write. A refused borrow leaves the operation pending. When `ByteStream.TrySend` accepts the sealed record, it returns a receipt. The owner later observes completion on that receipt. [Guarded TCP reply](../examples/guarded-runtime/README.md)
+
+## Ordered Middleware
+
+```text
+Apply(h, a, b) = a(b(h))
+a.Left(b)(h) = a(b(h))
+a.Right(b)(h) = b(a(h))
+```
+
+The first wrapper is outermost: preserve entry order, reverse return order and root-to-leaf HandlerTree accumulation. `ServeMux`/`CombineHandlers` broadcast and AND timer results. Finish registration before dispatch; place `WithConnContext` upstream of dependent guards on accepted connections. It installs context on accept. Outbound data without an entry passes the expression guard. Use a policy at `DeliveryFrontier` when both directions require admission.
+
+Go Middleware allows suppression, repeated delegation and retained closures. [Source shallow-handler correspondence](formal/middleware.md) requires a proved affine, no-escape subset with terminal discharge on every zero-call branch. Framing's multiple deliveries per event have no automatic affine correspondence.
+
+Resolve fixed wrapping and dispatch before serving where justified. Interface calls and dynamic guards remain costs. Specialization must preserve order, context checks, callback reentry and ownership.
+
+## State Across Events
+
+Own data retained beyond HandleData or across suspension; bound framing and effect-input queues. Limit message capacity to length when storage also holds an undispatched suffix. Direct delivery to a waiting effect continuation can still copy.
+
+Expose runtime-aware children through `RuntimeChildrenProvider`. Binders have one lifetime owner; custom containers, binders and finalizers need stable non-nil pointer identity. Rejected admission preserves existing ownership. Graph-reachable `ConnFinalizer` retires copied state despite suppressed events; preserve Disconnect-visible ConnContext until delegation ends. See [binding and finalization](guide/code-rules.md#handlertree-and-codedispatcher).
+
+Serialize ReadPool use; borrow buffers until Release. Participants protects membership, not returned-value mutation; ForEach must not reenter the collection. See [state collections](guide/code-rules.md#state-collections).
+
+For a protocol over these layers, follow the [protocol recipe](recipes/protocol.md). For an existing wrapper, consult the [middleware catalog](../docs/middleware/README.md). Check a specialization against its [formal dependencies](formal/INDEX.md#dependency-directed-reading) and [verification cases](verify.md).

@@ -1,0 +1,44 @@
+# Middleware patterns
+
+## Ordered chain
+
+`urex.Apply(base, first, second)` is `first(second(base))`. The second wrapper runs only if the first delegates. `urex.Chain(first, second)(base)` builds the same chain. Register a data filter after a decoder when its decision depends on a complete message. [Filtering blank lines](../../examples/middleware-chain/README.md#filter-after-finding-the-line)
+
+## Context before guards
+
+Use the same `ConnContextMap` for the context wrapper and its guard. The outer wrapper installs the entry on accept and updates it before delegating data. In an accept handler, `ConnContextFrom(ctx)` also reads the entry. In later handlers, use `contexts.Lookup(conn)`.
+
+```go
+contexts := urex.NewConnContextMap()
+rule := urex.RequireConnExpr("alive", urex.IsAliveExpr())
+handler := urex.Apply(base,
+	urex.WithConnContext(contexts),
+	urex.GuardExprMiddleware(nil, contexts, rule),
+)
+```
+
+`WithConnContext` creates entries on inbound accept. Both data guard constructors forward events when the map has no entry, including ordinary outbound connections. To enforce a rule on both directions independently of wrapper delivery, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [Guard direction tests](../../policy_test.go#L431)
+
+## Boundary before message logic
+
+Place `MessageBoundaryMiddleware` or `FramerMiddleware` before a handler that reads a message field. If `CodeDispatcher` extracts the code from the first byte, framing after dispatch can send a split header or a payload fragment to the wrong handler. Route data through the tree and put logic that needs accept, written, or tick events on the path that receives those events. `CodeDispatcher` sends its non-data events to its fallback. [Wire formats](README.md#matching-the-wire-format)
+
+## Runtime binding
+
+Pass `nil` to built-in middleware that takes a runtime during setup. `NewRuntime` binds it before serving. A custom handler that needs the runtime implements `RuntimeBinder` on a non-nil pointer.
+
+```go
+type runtimeHandler struct {
+	urex.NoopHandler
+	rt *urex.Runtime
+}
+
+func (h *runtimeHandler) BoundRuntime() *urex.Runtime { return h.rt }
+func (h *runtimeHandler) BindRuntime(rt *urex.Runtime) { h.rt = rt }
+```
+
+A custom container implements `RuntimeChildrenProvider` on a non-nil pointer and returns stable, non-nil children. A bound instance belongs to one runtime for its lifetime. `NewRuntime` returns `ErrHandlerBound` for a conflicting owner. Late `ServeMux.HandleAny` registration panics on a conflict. Both validate the graph before changing it. [Binding interfaces](../../runtime_bind.go)
+
+## State retirement
+
+A custom handler that owns per-connection state can implement `FinalizeConn(urex.Conn)`. Expose it through the handler graph so the runtime can call it even if a router suppresses disconnect. The container supplies the child, and the child releases its own state. [Finalizer duties and cleanup order](safety.md#connection-lifetime)

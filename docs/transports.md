@@ -1,0 +1,61 @@
+# Protocol transports
+
+Choose the transport by what the peer sees on the wire. One runtime owner drives the socket, handles completions and runs callbacks. The application decides when a peer has acknowledged a message and whether the protocol permits a retry.
+
+| What the protocol needs | Use |
+|---|---|
+| A TCP byte stream with application-defined encoding | `ByteStream` delivers arbitrary fragments and adds no prefix on output. |
+| Length-delimited TCP messages | `Framed` delivers BinaryStream chunks or complete messages. [Native framed streams](native.md) |
+| One addressed packet per send or receive | `Datagrams` preserves UDP boundaries and reports path and ECN metadata. |
+| Bounded protocol work triggered by input, capacity or a deadline | Mount a `Driver` alongside the transport. |
+
+## Raw streams
+
+Bind `RuntimeOptions.Stream` to a `ByteStream` and supply a policy with the same resident capacity. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes read-only until `Return`. Reads may split or combine application messages.
+
+`OnOpen(endpoint, admission)` receives the actual connection once transport setup succeeds. It runs after the accept or connect handler returns, even if middleware suppressed downstream notification, and before input delivery. If the handler closes the connection, stops the runtime or the admission expires, activation is skipped. Initialize provisioned state or wake a driver here. Perform guarded protocol startup and sends in `Driver.Step`. Keep `OnOpen` free of runtime or policy calls and application callbacks. Receive retries do not repeat it. A finalizer may see a connection that never opened, and a handler that ends input during accept or connect can trigger `OnEnd` before `OnOpen`. [Guarded two-byte reply](../examples/guarded-runtime/README.md)
+
+Use `Borrow`, `Commit` and `TrySend` for output. An empty record completes in FIFO order without writing a byte. A successful send transfers the record and returns a receipt. `End(Output)` drains accepted output before half-close, so the peer can continue sending. [Receipt ownership](native.md#output) · [Stream examples in the tests](../byte_stream_test.go)
+
+## Bounded protocol service
+
+Create a `Driver` with `NewDriver` and mount its `Middleware()` before `NewRuntime`. It starts ready. Each `Step(now, stopping)` does bounded, nonblocking work and returns a `DriverState`.
+
+| State | Next owner action |
+|---|---|
+| `Ready` | Run another step in the next eligible round. Leave it false while waiting for input or capacity. |
+| `Deadline` | Run when this absolute local time comes due. A zero time clears the deadline. |
+| `Retired` | Stop calling this driver. Set this flag only after all obligations the driver owns have settled. |
+
+Call `Wake` on the runtime owner. Repeated wakes coalesce, and a wake issued inside a step survives that step's return. `Run` includes driver deadlines in its wait. Manual pollers must continue polling. Shutdown invokes the optional `Stop` callback once for a live driver, then runs stopping steps until retirement. A blocked stopping driver needs a wake or deadline to finish when the remaining work becomes runnable.
+
+## Addressed datagrams
+
+Create the host with `NewDatagrams`, mount its `Middleware()`, construct the runtime with `NewRuntime`, then call `BindFD` with a bound IPv4 or IPv6 UDP descriptor. Success transfers the descriptor to the host for its lifetime. On failure the caller still owns it, although socket options may have changed. Each host takes one socket. `OnPacket` receives packets directly.
+
+`Borrow(size)` reserves a writable output slot. Fill `PacketDraft.Bytes()` and call `Commit(length, path)` to seal one datagram, including a zero-length one. `DatagramPath.Peer` needs an address and nonzero port. Use `Local` and `Interface` to select the source and interface, and `ECN` for the two ECN bits. Supply an IPv6 scope with the interface index and leave address zones empty.
+
+In queued mode, `TrySend` takes ownership on success. The host preserves FIFO order across `EAGAIN` and waits for writability before retrying. A short send fails the packet as a unit. On rejection the sealed packet stays with the caller. Return the `PacketReceipt` after the outcome and backing release are both observable to free the output slot.
+
+### Explicit attempts
+
+Select `DatagramOptions.Attempts` for protocols that decide whether each send may be retried. `TrySubmit` publishes exactly one send on success. Any error leaves the original sealed packet with the caller. The host permits one transmit target at a time, including its outstanding cancellation. Multiple protocol connections can share that socket under one owner.
+
+| What the caller observes | Who owns the next action |
+|---|---|
+| `TrySubmit` returns `ErrWouldBlock` | The caller still owns the sealed packet. Register `PacketWaitSubmit` before parking the producer. |
+| `TrySubmit` returns an attempt | The attempt owns the packet. Keep the handle and observe it on `OnAttempt`. |
+| `attempt.Observe()` reports `Done` | `Err` is the final logical outcome. `Cancel` or host closure can set it before the target settles. |
+| `Released` becomes true | `Written` and `TargetErr` now describe the actual send. `EAGAIN` sets logical `ErrWouldBlock` and preserves the kernel errno in `TargetErr`. An interrupted or short send also ends this attempt. |
+
+`Cancel` acts on this attempt alone. If it changes the logical outcome it calls `OnAttempt` synchronously. A later successful target can still report bytes sent. Callback-requested shutdown runs after the outermost callback and reports its own errors through `HandleError`. `PublishedAt` estimates submission time and `ObservedAt` records when the owner saw completion. Neither establishes peer delivery.
+
+After release, call `Return` to free capacity or `Recover` to obtain the unchanged sealed packet with a fresh generation. Recovery invalidates old aliases. If generation exhaustion prevents recovery, the released attempt can still be returned. Recheck the actual target result and the protocol's current path, key and retry rules before resubmitting.
+
+Configure `OnWritable` before using `WaitWritable`. Register `PacketWaitStorage` after `Borrow` exhausts output slots. Register `PacketWaitSubmit` when a sealed packet needs submission capacity or socket writability after `EAGAIN`. Each host accepts one pending wait and rechecks readiness after registration. Park only after registration succeeds. The callback consumes that wait and can wake the driver. A nil error invites a retry, which can still encounter pressure. A non-nil error reports closure or readiness failure. `PacketWait.Cancel` suppresses the pending notification. [Attempt and wait examples](../datagram_attempt_test.go)
+
+### Input and host retirement
+
+Check `view.Info()` before parsing. `Truncated` signals discarded payload, `ControlTruncated` signals lost ancillary data, and `LocalKnown` and `ECNKnown` distinguish absent metadata from a zero value. `LocalAddr()` gives the bound socket address. On a wildcard socket, `Info().Local` gives the packet's destination when known. An empty UDP payload is a valid datagram.
+
+Payload and control bytes are borrowed for `OnPacket`. Call `Retain` during that callback to hold both until `PacketLoan.Return`. Each callback can issue one loan. Holding every input slot pauses receiving. `Close` stops admission and requests cancellation. Keep polling or drive `Shutdown`, abort drafts and return sealed packets, receipts, attempts and input loans. `Retired()` requires socket closure, settlement of targets and cancellations, and all caller returns. [Packet lifecycle tests](../datagram_test.go)

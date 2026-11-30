@@ -1,0 +1,88 @@
+# Native framed streams
+
+Use `Framed` for bounded TCP messages in the BinaryStream wire format. Bind it through `RuntimeOptions.Framed` with a `Policy[S]` of the same resident capacity. The runtime owner drives I/O and all callbacks. `OnChunk` or an `Inbox` delivers input, and `OnReceipt` reports output. Lifecycle handlers still apply. `Runtime.Send` returns `ErrFramedOnly`. For an application-defined wire format, use a [raw byte stream](transports.md#raw-streams).
+
+The profile supports one listener, big-endian BinaryStream headers and payloads up to 16 KiB. Its decoder and socket operations share 8 KiB provider blocks. Kernel socket copies still apply. Use policy deadlines for expiry. This profile rejects application timers and a second listener. [Two-direction TCP example](../examples/native-framed/README.md)
+
+## Output
+
+Borrow a draft, write up to two segments, and commit the payload length. Finish using writable views before committing. This helper returns a receipt on acceptance and releases its storage on rejection.
+
+```go
+func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (urex.Receipt, error) {
+	draft, err := frames.Borrow(endpoint, len(payload))
+	if err != nil {
+		return urex.Receipt{}, err
+	}
+	n := copy(draft.Bytes(0), payload)
+	copy(draft.Bytes(1), payload[n:])
+	record, err := draft.Commit(len(payload))
+	if err != nil {
+		_ = draft.Abort()
+		return urex.Receipt{}, err
+	}
+	receipt, err := frames.TrySend(endpoint, record)
+	if err != nil {
+		_ = record.Return()
+	}
+	return receipt, err
+}
+```
+
+`Borrow` returning `ErrWouldBlock` acquires nothing. A failed `TrySend` leaves the sealed record with the caller, who can also keep it for a retry. A pending outbound connect returns `ErrNotConnected`. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`. On acceptance the owner queues the entire record, including an empty message, and handles submission pressure and partial writes.
+
+| `receipt.Observe()` | What the caller can do |
+|---|---|
+| `Done` | Read the final local `Err`. `Written` counts observed payload bytes and excludes the header. Even with zero payload bytes written, part or all of the header may have been sent. |
+| `Released` | The host has finished using the backing. A target completion after stop can increase `Written` up to this point. |
+| `Done && Released` | Call `receipt.Return()` once to free the record slot and its original reservation. |
+
+`OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return a receipt or a previously taken message. `HandleError` receives the initiating error even if the callback calls `Abort`. Peer acknowledgment requires an application protocol.
+
+## Input and termination
+
+`OnChunk` receives read-only `Data` with `Begin` and `End` flags. A partial header produces no callback. A complete header can produce `Begin` with no payload yet. An empty message has both flags. Consume the bytes before returning, or call `Retain` on a nonempty chunk during the callback. The resulting `InputLoan` keeps that range valid through stop until `Return`.
+
+With one input block, a retained loan pauses the next receive. With more blocks, the owner can receive into an unused suffix and rotate to a free block while older ranges remain borrowed. The decoder checks resume and delivery guards as it advances. Oversized messages and EOF in a partial frame stop the connection.
+
+## Whole-message input
+
+Set `FramedOptions.Messages` to the maximum number of assembling, queued and caller-held messages combined. Leave `OnChunk` nil. Get the endpoint's queue with `frames.Inbox(endpoint)`. `Take` transfers one complete message with read-only payload segments, including an empty message with zero segments.
+
+```go
+func consumeNext(inbox urex.Inbox, consume func([]byte)) error {
+	message, err := inbox.Take()
+	if err != nil {
+		return err
+	}
+	for i := range message.Segments() {
+		consume(message.Bytes(i))
+	}
+	return message.Return()
+}
+```
+
+`Take` returns `ErrWouldBlock` for an open, empty queue and `io.EOF` after clean EOF and the last queued message. Taking frees a queue position. Returning the message frees its slots and backing. At the outstanding-message limit even EOF can wait for a return. `AssemblyTimeout` starts at the first consumed header byte and is checked on the owner independently of the fixed and idle deadlines. [Whole-message workflow](../examples/workflow/README.md)
+
+## Capacity
+
+`FramedOptions` defaults to 128 residents, eight output blocks and eight record slots per resident, and 64 decoder calls per endpoint per poll. Admission reserves the resident's input and host request capacity. A draft books output capacity for its original size, including the header. Committing fewer bytes or releasing physical blocks at completion keeps that charge in place until the record or receipt is returned.
+
+Let `N` be residents, `I` input blocks per resident, `B` output blocks per resident and `Q` output record slots per resident. In chunk mode, zero `InputBlocks` selects `I = 1`. One draft can borrow at most `L = min(B, ceil(MaxMessage / 8192))` blocks. Sending and retaining receipts one at a time can charge `K = Q * L` block units per resident even as physical output blocks return to use.
+
+| Policy option | Capacity for all residents and output checkouts |
+|---|---|
+| `Budget.Bytes`, `Budget.Blocks` | `N * (8192 * (I + K) + 8 * Q)` bytes and `N * (I + K)` blocks |
+| `Budget.Records`, `Budget.Spans`, `Budget.Receipts` | `N * Q` records, `N * (K + Q)` spans and `N * Q` receipts |
+| `Budget.Requests` | `4 * N` total, including `ControlReserve.Requests = 2 * N` |
+| `Reservations` | `N * (Q + 2)` total, including `ControlReservations = N` |
+
+Add one waiter and one reservation slot per simultaneous chunk loan, plus any resources the application reserves. Smaller budgets can cause earlier `ErrWouldBlock`. Size products must fit `int`. The one-resident example uses one input block, two output blocks and one output record. Its budget is 24,584 bytes, three blocks, one record, three spans, four requests and one receipt, with three reservation slots. [Example configuration](../examples/native-framed/main.go)
+
+For whole-message input, let `T = Messages` and `P = 1 + ceil((MaxMessage − 1) / 8192)`. Zero `InputBlocks` selects the minimum `I = T * P`. Add `N * T` records, waiters and reservation slots each, and `N * T * P` spans. Input backing is already included in `I`. `InboxSlots` bounds queued messages and defaults to `T`. The decoder reserves a queue position and metadata before consuming the first header byte. A 16 KiB payload starting in the last byte of a block spans three blocks, so two outstanding messages can need six. [Packing bound](../proofs/Urex/Packing.lean)
+
+## Termination
+
+`End(endpoint, urex.Output)` rejects new output and drains accepted frames before closing the write half. `End(endpoint, urex.Input)` abandons decoding and queued input, including messages queued before peer EOF. An already-drained clean EOF and an earlier failure retain their causes. `OnEnd` reports the ended direction. Once both directions have ended, the runtime can close the connection.
+
+Taking the last queued message after EOF can invoke `OnEnd` before `Take` returns. If a callback requests shutdown, the runtime defers it until the outermost callback returns and stops further input delivery. The caller still owns the taken message. `Abort(endpoint)` stops that admission using its generation. Return all caller-held messages, loans, sealed records and receipts, and abort uncommitted drafts. If `Shutdown` returns `ErrDrainTimeout` while ownership is outstanding, retry it on the same owner after those returns. [Policy shutdown](policy.md#reservations-and-shutdown)
