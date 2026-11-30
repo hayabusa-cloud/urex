@@ -11,7 +11,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"runtime"
 	"testing"
 	"time"
 
@@ -135,21 +134,16 @@ func workflowExpiry(t *testing.T, mode string) {
 			peer := lifetimeClient(t, rt)
 			pollLifetimeUntil(t, rt, func() bool { return e != (urex.Endpoint{}) })
 			step := workflowStep(t, mode, f, p, e)
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			if err := step(); err != urex.ErrWouldBlock {
-				t.Fatal(err)
-			}
-			runtime.ReadMemStats(&after)
-			if before.Mallocs != after.Mallocs {
-				t.Fatal("first workflow activation allocated")
-			}
-			if n := testing.AllocsPerRun(100, func() {
-				if step() != urex.ErrWouldBlock {
-					t.Fatal("unexpected advance")
+			wait := func() {
+				if err := step(); err != urex.ErrWouldBlock {
+					t.Fatal(err)
 				}
-			}); n != 0 {
-				t.Fatal("wait allocated")
+			}
+			if n := urex.FirstUseAllocs(wait); n != 0 {
+				t.Fatalf("first workflow activation allocations: %v", n)
+			}
+			if n := testing.AllocsPerRun(100, wait); n != 0 {
+				t.Fatalf("wait allocations: %v", n)
 			}
 			if _, err := peer.Write(assemblyWire([]byte("owned"))); err != nil {
 				t.Fatal(err)

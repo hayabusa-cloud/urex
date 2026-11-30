@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"runtime"
 	"testing"
 	"time"
 
@@ -384,14 +383,11 @@ func TestPolicyFreshAndReuseAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	policyCycle(p)
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh policy transition allocations: %d", after.Mallocs-before.Mallocs)
+	cycle := func() { policyCycle(p) }
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("fresh policy transition allocations: %v", n)
 	}
-	if n := testing.AllocsPerRun(1000, func() { policyCycle(p) }); n != 0 {
+	if n := testing.AllocsPerRun(1000, cycle); n != 0 {
 		t.Fatalf("reuse allocations: %g", n)
 	}
 }

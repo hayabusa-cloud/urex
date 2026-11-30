@@ -7,7 +7,6 @@
 package urex
 
 import (
-	"runtime"
 	"testing"
 )
 
@@ -54,12 +53,8 @@ func TestObservationSaturationAndFirstUse(t *testing.T) {
 			t.Fatal("missing frontier")
 		}
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatal("first observation allocated")
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("first observation allocations: %v", n)
 	}
 	if out[0].Kind != AdmittedObservation || out[1].Kind != StoppedObservation || out[2].Kind != RetiredObservation || out[0].Elapsed <= 0 {
 		t.Fatal("frontier order or clock")

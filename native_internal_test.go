@@ -7,7 +7,6 @@
 package urex
 
 import (
-	"runtime"
 	"testing"
 
 	"code.hybscloud.com/takt"
@@ -212,12 +211,8 @@ func TestNativeFreshAndReusedStorageAllocations(t *testing.T) {
 			panic(err)
 		}
 	}
-	var a, b runtime.MemStats
-	runtime.ReadMemStats(&a)
-	cycle()
-	runtime.ReadMemStats(&b)
-	if b.Mallocs != a.Mallocs {
-		t.Fatalf("first provisioned cycle allocated %d", b.Mallocs-a.Mallocs)
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("first provisioned cycle allocated %v", n)
 	}
 	if n := testing.AllocsPerRun(1000, cycle); n != 0 {
 		t.Fatalf("reused cycle allocated %v", n)

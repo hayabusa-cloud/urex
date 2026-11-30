@@ -8,7 +8,6 @@ package urex
 
 import (
 	"context"
-	"runtime"
 	"testing"
 	"time"
 
@@ -168,12 +167,8 @@ func BenchmarkNativeFramedRoundTrip32(b *testing.B) {
 
 func TestNativeFramedFreshIOAllocations(t *testing.T) {
 	h := newNativeWireHarness(t, false)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	h.cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh native I/O allocations %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(h.cycle); n != 0 {
+		t.Fatalf("fresh native I/O allocations %v", n)
 	}
 	if n := testing.AllocsPerRun(100, h.cycle); n != 0 {
 		t.Fatalf("native I/O allocations %v", n)
@@ -182,12 +177,8 @@ func TestNativeFramedFreshIOAllocations(t *testing.T) {
 
 func TestByteStreamFreshIOAllocations(t *testing.T) {
 	h := newNativeWireHarnessMode(t, false, true, nil)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	h.cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh raw I/O allocations %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(h.cycle); n != 0 {
+		t.Fatalf("fresh raw I/O allocations %v", n)
 	}
 	if n := testing.AllocsPerRun(100, h.cycle); n != 0 {
 		t.Fatalf("raw I/O allocations %v", n)

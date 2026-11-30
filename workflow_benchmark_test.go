@@ -9,7 +9,6 @@ package urex_test
 import (
 	"context"
 	"net"
-	"runtime"
 	"testing"
 	"time"
 
@@ -173,12 +172,8 @@ func TestWorkflowFirstAndReusedIOAllocations(t *testing.T) {
 }
 func workflowAllocations(t *testing.T, mode string) {
 	h := newWorkflowHarness(t, mode)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	h.cycle()
-	runtime.ReadMemStats(&after)
-	if before.Mallocs != after.Mallocs {
-		t.Fatalf("first I/O allocations %d", after.Mallocs-before.Mallocs)
+	if n := urex.FirstUseAllocs(h.cycle); n != 0 {
+		t.Fatalf("first I/O allocations %v", n)
 	}
 	if n := testing.AllocsPerRun(100, h.cycle); n != 0 {
 		t.Fatalf("reused I/O allocations %v", n)

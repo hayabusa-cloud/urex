@@ -8,7 +8,6 @@ package urex
 
 import (
 	"context"
-	"runtime"
 	"testing"
 	"time"
 
@@ -127,12 +126,8 @@ func TestNativeEndDispatchAllocations(t *testing.T) {
 	c := &f.conns[e.slot]
 	c.inputEnd = true
 	cycle := func() { c.inputNoticed = false; f.endNotice(c, Input) }
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh end notification allocations: %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("fresh end notification allocations: %v", n)
 	}
 	if n := testing.AllocsPerRun(100, cycle); n != 0 {
 		t.Fatalf("reused end notification allocations: %v", n)
@@ -159,12 +154,8 @@ func TestPolicyFailureDispatchAllocations(t *testing.T) {
 		p.state.abort(e, ErrPolicyGuard)
 		p.state.settle(e)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh policy rejection allocations: %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("fresh policy rejection allocations: %v", n)
 	}
 	if n := testing.AllocsPerRun(100, cycle); n != 0 {
 		t.Fatalf("reused policy rejection allocations: %v", n)

@@ -9,7 +9,6 @@ package urex
 import (
 	"bytes"
 	"context"
-	"runtime"
 	"testing"
 
 	"code.hybscloud.com/framer"
@@ -262,12 +261,8 @@ func TestAssemblyFirstAndReusedAllocations(t *testing.T) {
 			panic(err)
 		}
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("first assembly allocated %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("first assembly allocated %v", n)
 	}
 	if n := testing.AllocsPerRun(1000, cycle); n != 0 {
 		t.Fatalf("reused assembly allocated %g", n)

@@ -9,7 +9,6 @@ package urex
 import (
 	"context"
 	"net"
-	"runtime"
 	"testing"
 	"unsafe"
 
@@ -154,12 +153,8 @@ func (h *packetWireHarness) cycle() {
 
 func TestDatagramsFreshIOAllocations(t *testing.T) {
 	h := newPacketWireHarness(t, false)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	h.cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh packet I/O allocations: %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(h.cycle); n != 0 {
+		t.Fatalf("fresh packet I/O allocations: %v", n)
 	}
 	if n := testing.AllocsPerRun(100, h.cycle); n != 0 {
 		t.Fatalf("reused packet I/O allocations: %v", n)
@@ -178,12 +173,8 @@ func BenchmarkNativeDatagramRoundTrip32(b *testing.B) {
 
 func TestPacketAttemptsFreshIOAllocations(t *testing.T) {
 	h := newPacketWireHarness(t, true)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	h.cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh attempt I/O allocations: %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(h.cycle); n != 0 {
+		t.Fatalf("fresh attempt I/O allocations: %v", n)
 	}
 	if n := testing.AllocsPerRun(100, h.cycle); n != 0 {
 		t.Fatalf("reused attempt I/O allocations: %v", n)
@@ -234,12 +225,8 @@ func TestPacketCancelFreshIOAllocations(t *testing.T) {
 			}
 		}
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	cycle()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh cancellation I/O allocations: %d", after.Mallocs-before.Mallocs)
+	if n := FirstUseAllocs(cycle); n != 0 {
+		t.Fatalf("fresh cancellation I/O allocations: %v", n)
 	}
 	if n := testing.AllocsPerRun(100, cycle); n != 0 {
 		t.Fatalf("reused cancellation I/O allocations: %v", n)
