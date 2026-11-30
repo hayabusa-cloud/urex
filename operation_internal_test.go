@@ -37,7 +37,7 @@ func TestBackendOpsSubmitThroughLiveRing(t *testing.T) {
 	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
 	tests := []struct {
 		name string
-		op   backendOp
+		op   any
 	}{
 		{name: "nop", op: NopOp{}},
 		{name: "accept", op: AcceptOp{ListenerFD: -1}},
@@ -87,7 +87,7 @@ func TestBackendOpsSubmitDelegatesWithoutLiveRing(t *testing.T) {
 	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
 	tests := []struct {
 		name string
-		op   backendOp
+		op   backendOp[uring.SQEContext]
 	}{
 		{name: "nop", op: NopOp{}},
 		{name: "accept", op: AcceptOp{ListenerFD: -1}},
@@ -102,7 +102,6 @@ func TestBackendOpsSubmitDelegatesWithoutLiveRing(t *testing.T) {
 		{name: "send", op: SendOp{FD: -1, Buf: []byte("x")}},
 		{name: "close", op: CloseOp{FD: -1}},
 		{name: "shutdown", op: ShutdownOp{FD: -1}},
-		{name: "cancel", op: CancelOp{Target: takt.Token(1)}},
 		{name: "timeout", op: TimeoutOp{Duration: time.Nanosecond}},
 		{name: "linkTimeout", op: LinkTimeoutOp{Duration: time.Nanosecond}},
 		{name: "bind", op: BindOp{FD: -1, Addr: addr}},
@@ -112,12 +111,20 @@ func TestBackendOpsSubmitDelegatesWithoutLiveRing(t *testing.T) {
 		{name: "sync", op: SyncOp{FD: -1}},
 		{name: "openAt", op: OpenAtOp{FD: -100, Pathname: "/definitely-not-a-urex-test-file"}},
 		{name: "pollAdd", op: PollAddOp{FD: -1, Events: 1}},
-		{name: "pollRemove", op: PollRemoveOp{Target: takt.Token(1)}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assertOperationDelegateFailsWithoutRing(t, tc.name, func() error {
 				return tc.op.submit(ring, ctx)
+			})
+		})
+	}
+	for name, op := range map[string]backendOp[controlContext]{
+		"cancel": CancelOp{Target: 1}, "pollRemove": PollRemoveOp{Target: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertOperationDelegateFailsWithoutRing(t, name, func() error {
+				return op.submit(ring, controlContext(ctx))
 			})
 		})
 	}

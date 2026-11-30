@@ -110,9 +110,8 @@ func main() {
 	if cancelErr != nil {
 		log.Fatal(cancelErr) // Report admission failure after draining the target.
 	}
-	// Cancellation can lose the race. TimeoutOp can also finish after its
-	// completion count is reached; preserve the actual result in every case.
-	if target.result != 0 && target.result != -int32(zcall.ETIME) && target.result != -int32(zcall.ECANCELED) {
+	// The duration expires with -ETIME or cancellation wins with -ECANCELED.
+	if target.result != -int32(zcall.ETIME) && target.result != -int32(zcall.ECANCELED) {
 		log.Fatalf("unexpected timeout result: %d", target.result)
 	}
 	if cancel.result != 0 && cancel.result != -int32(zcall.ENOENT) && cancel.result != -int32(zcall.EALREADY) {

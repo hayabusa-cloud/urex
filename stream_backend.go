@@ -24,13 +24,20 @@ import (
 // sharded token tables owned by the event-loop goroutine.
 //
 // StreamBackend is not safe for concurrent use. Callers must serialize
-// Subscribe, Poll, Cancel, Ring, and Backend calls on one event-loop goroutine.
+// all calls on one event-loop goroutine.
 // If callers use the one-shot Backend returned by Backend, they must drive both
 // Poll methods so each bounded cross-surface completion queue can drain.
 type StreamBackend struct {
 	backend     *Backend
-	routes      *tokenRouteTable[takt.RouteID]
+	routes      *tokenRouteTable[streamRoute]
 	generations *tokenRouteTable[uint64]
+	drainErr    zcall.Errno
+}
+
+// The table key supplies the token half of the RouteID.
+type streamRoute struct {
+	generation uint64
+	cancelled  bool
 }
 
 var _ takt.SubscriptionBackend[*StreamBackend, CQEResult] = (*StreamBackend)(nil)
@@ -48,12 +55,19 @@ func NewStreamBackend(opts BackendOptions) (*StreamBackend, error) {
 }
 
 func streamBackendFor(b *Backend) *StreamBackend {
-	b.enableMixedPolling()
-	return &StreamBackend{
+	if b.stream != nil {
+		return b.stream
+	}
+	b.oneShotPending = newExtCQEQueue(len(b.cqes))
+	// A poller exhausts its own pending queue before reaping for the other.
+	// The two FIFO headers have independent cursors and share the same slots.
+	b.streamPending = b.oneShotPending
+	b.stream = &StreamBackend{
 		backend:     b,
-		routes:      newTokenRouteTable[takt.RouteID](),
+		routes:      newTokenRouteTable[streamRoute](),
 		generations: newTokenRouteTable[uint64](),
 	}
+	return b.stream
 }
 
 // Backend returns the underlying one-shot backend that owns the ring. Callers
@@ -83,13 +97,13 @@ func (b *StreamBackend) Subscribe(op kont.Operation) (takt.RouteID, error) {
 		return takt.RouteID{}, err
 	}
 	id := b.nextRouteID(tok)
-	b.routes.Store(tok, id)
+	b.routes.Store(tok, streamRoute{generation: id.Generation()})
 	return id, nil
 }
 
 func (b *StreamBackend) nextRouteID(tok takt.Token) takt.RouteID {
 	if b.routes == nil {
-		b.routes = newTokenRouteTable[takt.RouteID]()
+		b.routes = newTokenRouteTable[streamRoute]()
 	}
 	if b.generations == nil {
 		b.generations = newTokenRouteTable[uint64]()
@@ -105,11 +119,13 @@ func (b *StreamBackend) nextRouteID(tok takt.Token) takt.RouteID {
 
 // Poll writes ready route-indexed stream completions into completions.
 // Poll-level errors report wait failures; per-route CQE errors are carried by
-// [takt.StreamCompletion.EventErr]. Successful events carry [CQEResult], which
-// preserves raw result and selected-buffer identity. Unknown stream CQEs are
-// skipped as stale; terminal unknown CQEs still return their ExtSQE to the
-// pool. One-shot CQEs are retained for [Backend.Poll]. ErrWouldBlock can report
-// that Backend.Poll must drain its bounded queue before more CQEs can be reaped.
+// [takt.StreamCompletion.EventErr]. A nonnegative result or a selected buffer
+// sets HasValue. A receive error with a selected buffer carries both the
+// [CQEResult] needed to manage the buffer and EventErr. Unknown stream CQEs are
+// skipped as stale. A terminal context returns to the pool once the owner has
+// also consumed any controls naming it. One-shot CQEs are retained for
+// [Backend.Poll]. ErrWouldBlock can report that Backend.Poll must drain its
+// bounded queue before more CQEs can be reaped.
 // Poll returns queued stream completions before attempting another ring wait.
 func (b *StreamBackend) Poll(completions []takt.StreamCompletion[CQEResult]) (int, error) {
 	if len(completions) == 0 {
@@ -155,17 +171,79 @@ func (b *StreamBackend) Poll(completions []takt.StreamCompletion[CQEResult]) (in
 }
 
 // Cancel requests async cancellation of a live route.
-// The route stays live until a terminal CQE retires it.
+// The route stays live until its terminal CQE. Poll consumes cancellation
+// completions internally, even when the route's final event arrives first.
+// Use [StreamBackend.SubmitCancel] for a separately observable control reply.
 func (b *StreamBackend) Cancel(id takt.RouteID) error {
-	if id.IsZero() {
-		return takt.ErrUnknownSubscription
-	}
-	current, ok := b.routes.Load(id.Token())
-	if !ok || current != id {
-		return takt.ErrUnknownSubscription
-	}
-	_, err := submitBackendOpOwned(b.backend, CancelOp{Target: id.Token()}, completionStreamControl)
+	_, err := b.submitCancel(id, completionStreamControl)
 	return err
+}
+
+// SubmitCancel requests cancellation of the current route generation. On
+// success [Backend.Poll] delivers the control's own result under the returned
+// token. Continue [StreamBackend.Poll] through the target's terminal event.
+// The two completions can arrive in either order.
+func (b *StreamBackend) SubmitCancel(id takt.RouteID) (takt.Token, error) {
+	return b.submitCancel(id, completionOneShot)
+}
+
+type routeCancellation struct {
+	kont.Phantom[int32]
+	stream *StreamBackend
+	id     takt.RouteID
+}
+
+// CancelExpr constructs a named cancellation for a [takt.Loop] driving this
+// stream's [LoopBackend]. The loop checks the generation when it offers the
+// operation. A live route resumes with the native control result. A nonzero
+// ID already absent from this stream resumes with -ENOENT. A zero ID or an
+// expression offered to a different backend fails submission. Drive
+// [StreamBackend.Poll] for the target's separate terminal event.
+func (b *StreamBackend) CancelExpr(id takt.RouteID) kont.Expr[int32] {
+	return kont.ExprPerform(routeCancellation{stream: b, id: id})
+}
+
+func (b *StreamBackend) submitCancel(id takt.RouteID, owner completionOwner) (takt.Token, error) {
+	tok := id.Token()
+	route, ok := b.routes.Load(tok)
+	if !ok || id.IsZero() || route.generation != id.Generation() {
+		return 0, takt.ErrUnknownSubscription
+	}
+	return submitPolledControl(b.backend, CancelOp{Target: tok}, owner)
+}
+
+// Drain requests cancellation of remaining stream routes after the caller
+// seals admission. It returns nil when all stream terminals and all accepted
+// token-addressed controls on this backend have been consumed. While work
+// remains it returns [iox.ErrWouldBlock]. Drive both poll surfaces, handle
+// every result and call Drain again. A cancellation error leaves a live route
+// available for retry. Drain can follow takt.SubscriptionLoop.Drain.
+//
+// Drain never polls. The caller separately settles ordinary one-shot work,
+// raw ring operations and acquired fds or buffers before stopping the ring.
+func (b *StreamBackend) Drain() error {
+	if b.routes.Len() == 0 {
+		b.drainErr = 0
+		if len(b.backend.controlTargets) == 0 {
+			return nil
+		}
+		return iox.ErrWouldBlock
+	}
+	if err := b.drainErr; err != 0 {
+		b.drainErr = 0
+		return err
+	}
+	var err error
+	b.routes.ForEach(func(tok takt.Token, route streamRoute) bool {
+		if !route.cancelled && b.backend.controlTargets[tok].pending == 0 {
+			err = b.Cancel(takt.NewRouteID(tok, route.generation))
+		}
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	return iox.ErrWouldBlock
 }
 
 func (b *StreamBackend) drainStreamPending(completions []takt.StreamCompletion[CQEResult]) int {
@@ -188,24 +266,39 @@ func (b *StreamBackend) drainStreamPending(completions []takt.StreamCompletion[C
 
 func (b *StreamBackend) writeStreamCompletion(dst *takt.StreamCompletion[CQEResult], cqe *uring.ExtCQE) bool {
 	tok := loadToken(cqe.Ext)
-	id, ok := b.routes.Load(tok)
-	if !ok {
-		if !cqe.HasMore() {
-			b.backend.ring.PutExtSQE(cqe.Ext)
-		}
-		return false
+	route, ok := b.routes.Load(tok)
+	if ok {
+		*dst = streamCompletionFromCQE(takt.NewRouteID(tok, route.generation), cqe)
 	}
-	*dst = streamCompletionFromCQE(id, cqe)
 	if !cqe.HasMore() {
 		b.routes.Delete(tok)
-		b.backend.ring.PutExtSQE(cqe.Ext)
+		b.backend.retirePolledContext(cqe)
 	}
-	return true
+	return ok
 }
 
 func (b *StreamBackend) releaseControlCQE(cqe *uring.ExtCQE) {
 	if !cqe.HasMore() {
-		b.backend.ring.PutExtSQE(cqe.Ext)
+		b.backend.retirePolledContext(cqe)
+	}
+}
+
+// A successful control leaves only the target terminal to collect. The
+// outstanding-control ledger holds the target's name across this observation.
+func (b *StreamBackend) observeCancel(target takt.Token, res int32, anonymous bool) {
+	if res < 0 && !anonymous {
+		return
+	}
+	route, live := b.routes.Load(target)
+	if !live || route.cancelled {
+		return
+	}
+	switch {
+	case res >= 0 || res == -int32(zcall.ENOENT) || res == -int32(zcall.EALREADY):
+		route.cancelled = true
+		b.routes.Store(target, route)
+	case res != -int32(zcall.EAGAIN) && b.drainErr == 0:
+		b.drainErr = zcall.Errno(-res)
 	}
 }
 
@@ -214,16 +307,12 @@ func streamCompletionFromCQE(id takt.RouteID, cqe *uring.ExtCQE) takt.StreamComp
 		ID:   id,
 		More: cqe.HasMore(),
 	}
-	if cqe.Res >= 0 {
+	if cqe.Res >= 0 || cqe.HasBuffer() {
 		completion.Value = cqeResult(cqe)
 		completion.HasValue = true
-		return completion
 	}
-	errno := zcall.Errno(-cqe.Res)
-	if errno == zcall.EAGAIN {
-		completion.EventErr = iox.ErrWouldBlock
-	} else {
-		completion.EventErr = errno
+	if cqe.Res < 0 {
+		_, completion.EventErr = decodeResult(cqe)
 	}
 	return completion
 }

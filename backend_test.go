@@ -13,6 +13,7 @@ import (
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
@@ -365,5 +366,69 @@ func TestBackendPollRemoveOpRemovesByReturnedToken(t *testing.T) {
 	}
 	if !seenTarget {
 		t.Fatal("target poll cancellation completion not observed")
+	}
+}
+
+func TestLoopBackendDrainKeepsNativeRead(t *testing.T) {
+	b := newTestBackend(t)
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+	if err = pair[0].FD().SetNonblock(false); err != nil {
+		t.Fatal(err)
+	}
+	adapter := urex.NewLoopBackend(b)
+	l := takt.NewLoop[*urex.LoopBackend, int32](adapter, 1, takt.WithMaxCompletions(1))
+	var buf [1]byte
+	resumed := false
+	read := kont.ExprSuspend[int32](&kont.EffectFrame[kont.Erased]{Operation: urex.ReadOp{FD: int32(pair[0].FD().Raw()), Buf: buf[:]}, Resume: func(v kont.Erased) kont.Erased { resumed = true; return v.(int32) }, Next: kont.ReturnFrame{}})
+	if _, done, err := l.SubmitExpr(read); err != nil || done {
+		t.Fatal(done, err)
+	}
+	retry := backendNopExpr()
+	if _, _, err := l.SubmitExpr(retry); err != urex.ErrWouldBlock {
+		t.Fatalf("full loop: %v", err)
+	}
+	if got, err := l.Poll(); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+	if l.Drain() != 1 || l.Pending() != 0 {
+		t.Fatal("logical continuation remained")
+	}
+	if n, err := pair[1].Write([]byte{0x73}); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	var out [1]urex.Completion
+	until := time.Now().Add(2 * time.Second)
+	for {
+		n, err := b.Poll(out[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("abandoned target did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if out[0].Token == 0 || out[0].Err != nil || out[0].Value.Res != 1 || buf[0] != 0x73 || resumed {
+		t.Fatalf("settlement %+v, byte %x, resumed %v", out[0], buf[0], resumed)
+	}
+	if l.Failed() != takt.ErrDisposed {
+		t.Fatal(l.Failed())
+	}
+	fresh := takt.NewLoop[*urex.LoopBackend, int32](adapter, 1, takt.WithMaxCompletions(1))
+	defer fresh.Drain()
+	if _, done, err := fresh.SubmitExpr(retry); done || err != nil {
+		t.Fatal(done, err)
+	}
+	got, err := fresh.Run()
+	if err != nil || len(got) != 1 || got[0] != 0 {
+		t.Fatal(got, err)
 	}
 }

@@ -124,18 +124,21 @@ type ShutdownOp struct {
 	How int
 }
 
-// CancelOp cancels an in-flight operation by the token returned from
-// [Backend.Submit].
+// CancelOp requests cancellation by the live target's kernel token.
+// [Backend.Poll] reports the cancel request's own result.
 type CancelOp struct {
 	Target takt.Token
 }
 
-// TimeoutOp submits a timeout that completes after the given duration.
+// TimeoutOp expires after Duration with -ETIME. Other completions do not
+// satisfy this timer.
 type TimeoutOp struct {
 	Duration time.Duration
 }
 
-// LinkTimeoutOp attaches a timeout to the preceding linked SQE.
+// LinkTimeoutOp encodes a kernel linked timeout. Backend.Submit submits each
+// operation independently. To attach a deadline, queue the target with
+// IOSQE_IO_LINK and its timeout together on an exclusively driven raw ring.
 type LinkTimeoutOp struct {
 	Duration time.Duration
 }
@@ -186,19 +189,23 @@ type PollAddOp struct {
 }
 
 // PollRemoveOp removes a previously submitted poll request by the token
-// returned from [Backend.Submit] for the matching [PollAddOp].
+// returned from [Backend.Submit] for the matching [PollAddOp]. The removal
+// and the target each produce a completion.
 type PollRemoveOp struct {
 	Target takt.Token
 }
 
-// backendOp is the backend-private submission hook for kernel-boundary
-// dispatch. Each [Backend] op implements submit, driving its own translation
-// into a [uring.Uring] call against the backend ring. The central type-switch
-// in [Backend.Submit] collapses into a single interface assertion plus a
-// direct method call, which the compiler can inline when the concrete op type
-// is known at the submission site.
-type backendOp interface {
-	submit(ring *uring.Uring, ctx uring.SQEContext) error
+// A token-only control can use the private context when the ordinary pool is
+// full. Embedding an operation promotes the same submit method, including its
+// context type, so selecting a different Go representation preserves admission.
+type controlContext uring.SQEContext
+
+type submissionContext interface {
+	uring.SQEContext | controlContext
+}
+
+type backendOp[C submissionContext] interface {
+	submit(ring *uring.Uring, ctx C) error
 }
 
 // streamOp is the route-producing counterpart to [backendOp]. Values
@@ -253,15 +260,15 @@ func (op WriteFixedOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 }
 
 func (op ReceiveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return submitReceive(ring, ctx, op.FD, op.Buf)
+	return ring.ReceiveFD(ctx, iofd.FD(op.FD), op.Buf)
 }
 
 func (op ReceiveMultiShotOp) submitStream(ring *uring.Uring, ctx uring.SQEContext) error {
-	return submitReceiveMultishot(ring, ctx, op.FD, op.Buf)
+	return ring.SubmitReceiveMultishotFD(ctx, iofd.FD(op.FD), op.Buf)
 }
 
 func (op SendOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return submitSend(ring, ctx, op.FD, op.Buf)
+	return ring.SendFD(ctx, iofd.FD(op.FD), op.Buf)
 }
 
 func (op CloseOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
@@ -272,12 +279,12 @@ func (op ShutdownOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 	return ring.Shutdown(ctx.WithFD(iofd.FD(op.FD)), op.How)
 }
 
-func (op CancelOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.AsyncCancel(ctx, uint64(op.Target))
+func (op CancelOp) submit(ring *uring.Uring, ctx controlContext) error {
+	return ring.AsyncCancel(uring.SQEContext(ctx), uint64(op.Target))
 }
 
 func (op TimeoutOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.Timeout(ctx, op.Duration)
+	return ring.Timeout(ctx, op.Duration, uring.WithCount(0))
 }
 
 func (op LinkTimeoutOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
@@ -314,6 +321,6 @@ func (op PollAddOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 	return ring.PollAdd(ctx.WithFD(iofd.FD(op.FD)), op.Events)
 }
 
-func (op PollRemoveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.PollUpdate(ctx, uint64(op.Target), 0, 0, 0)
+func (op PollRemoveOp) submit(ring *uring.Uring, ctx controlContext) error {
+	return ring.PollUpdate(uring.SQEContext(ctx), uint64(op.Target), 0, 0, 0)
 }

@@ -24,10 +24,13 @@ const (
 	completionStreamControl
 )
 
+// UserData[0:8] holds the token and byte 8 the poll owner. Byte 9 marks an
+// admitted control whose retained SQE names a target. PutExtSQE clears it.
+const trackedControlOffset = 9
+
 // tokenFromContext projects an SQE context into the public backend token.
 // Backend tokens are the exact kernel user_data values used for submission, so
-// token-indexed cancellation can target the same live request without a side
-// map.
+// token-indexed controls can pass that value directly to the kernel.
 //
 //go:nosplit
 func tokenFromContext(ctx uring.SQEContext) takt.Token {

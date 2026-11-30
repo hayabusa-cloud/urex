@@ -7,19 +7,34 @@
 package urex
 
 import (
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
+	"code.hybscloud.com/zcall"
+)
+
+type missingRouteReply uint8
+
+const (
+	noMissingReply missingRouteReply = iota
+	missingReplyReady
+	nativePollDue
 )
 
 // LoopBackend adapts a typed [Backend] to the general [takt.Loop] interpreter.
 // It materializes kont.Resumed values: int32 for ordinary results, CQEResult
 // for selected-buffer results. This conversion can allocate one value box per
 // completion. Use Backend.Poll directly when completion decoding must not
-// allocate. Polling through either surface shares one completion stream and
-// must be serialized with all other operations on the underlying Backend.
+// allocate. While the loop owns one-shot replies, let it be their sole reader.
+// A direct Backend.Poll can consume a pending reply and free its token for a
+// different operation. To hand off polling, settle or transfer all earlier
+// requests and stop polling through the former reader. Drive [StreamBackend.Poll]
+// separately for stream events. Use [StreamBackend.CancelExpr] when the loop
+// needs the result of a route cancellation.
 type LoopBackend struct {
 	backend     *Backend
 	completions []Completion
+	missing     missingRouteReply
 }
 
 var _ takt.Backend[*LoopBackend] = (*LoopBackend)(nil)
@@ -31,9 +46,23 @@ func NewLoopBackend(b *Backend) *LoopBackend {
 	return &LoopBackend{backend: b, completions: make([]Completion, len(b.cqes))}
 }
 
-// Submit delegates one-shot submission to the underlying [Backend].
+// Submit offers a one-shot operation to [Backend]. A nonzero route missing
+// from its own stream completes locally with -ENOENT. Token zero identifies
+// that one outstanding local reply. Native tokens use extended SQE contexts.
 func (b *LoopBackend) Submit(op kont.Operation) (takt.Token, error) {
-	return b.backend.Submit(op)
+	tok, err := b.backend.Submit(op)
+	if err != takt.ErrUnknownSubscription {
+		return tok, err
+	}
+	cancel, ok := op.(routeCancellation)
+	if !ok || cancel.stream == nil || cancel.stream != b.backend.stream || cancel.id.IsZero() {
+		return 0, err
+	}
+	if b.missing != noMissingReply {
+		return 0, iox.ErrWouldBlock
+	}
+	b.missing = missingReplyReady
+	return 0, nil
 }
 
 // Poll materializes typed completions for continuation interpretation. Values
@@ -41,6 +70,15 @@ func (b *LoopBackend) Submit(op kont.Operation) (takt.Token, error) {
 // progress classification, and terminal resource retirement are those of
 // [Backend.Poll].
 func (b *LoopBackend) Poll(completions []takt.Completion) (int, error) {
+	if b.missing != noMissingReply && len(completions) != 0 {
+		if b.missing == missingReplyReady {
+			b.missing = nativePollDue
+			completions[0] = takt.Completion{Token: 0, Value: -int32(zcall.ENOENT), Err: zcall.Errno(zcall.ENOENT)}
+			return 1, nil
+		}
+		// Give native replies a turn even with one output slot and repeated misses.
+		b.missing = noMissingReply
+	}
 	n, err := b.backend.Poll(b.completions[:min(len(completions), len(b.completions))])
 	for i := range n {
 		c := b.completions[i]

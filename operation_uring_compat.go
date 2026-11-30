@@ -27,18 +27,3 @@ func extendedPollFD(ctx uring.SQEContext, fd iofd.FD) *extSQEPollFD {
 	pollFD.fd = fd
 	return pollFD
 }
-
-func submitReceive(ring *uring.Uring, ctx uring.SQEContext, fd int32, buf []byte) error {
-	return ring.Receive(ctx, extendedPollFD(ctx, iofd.FD(fd)), buf)
-}
-
-func submitReceiveMultishot(ring *uring.Uring, ctx uring.SQEContext, fd int32, buf []byte) error {
-	if buf != nil {
-		return uring.ErrInvalidParam
-	}
-	return ring.SubmitReceiveMultishot(ctx, extendedPollFD(ctx, iofd.FD(fd)), nil)
-}
-
-func submitSend(ring *uring.Uring, ctx uring.SQEContext, fd int32, buf []byte) error {
-	return ring.Send(ctx, extendedPollFD(ctx, iofd.FD(fd)), buf)
-}

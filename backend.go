@@ -34,11 +34,18 @@ import (
 // or StreamBackend. The ring's MultiIssuers setting supports Go task migration;
 // it does not synchronize this backend's completion slab or pending queues.
 type Backend struct {
-	ring             *uring.Uring
-	cqes             []uring.ExtCQE
-	oneShotPending   extCQEQueue
-	streamPending    extCQEQueue
-	mixedPollingMode bool
+	ring           *uring.Uring
+	cqes           []uring.ExtCQE
+	oneShotPending extCQEQueue
+	streamPending  extCQEQueue
+	stream         *StreamBackend
+	controlTargets map[takt.Token]controlTargetHold
+	controlSQE     *uring.ExtSQE
+}
+
+type controlTargetHold struct {
+	pending  int
+	terminal *uring.ExtSQE
 }
 
 // defaultMaxCompletions keeps the default ExtCQE slab at 32 KiB.
@@ -129,46 +136,85 @@ func (b *Backend) pollExtended(limit int) (int, error) {
 // and submits it. Returns a correlation token for matching completions. Under
 // [takt.Loop] the token remains affine: terminal completion or fatal loop
 // teardown consumes it. The returned token is the exact kernel user_data value
-// for the submitted SQE, so [CancelOp] can target it directly.
+// for the submitted SQE. The backend can reuse that value once it has polled
+// the target's terminal completion and every accepted [CancelOp] or
+// [PollRemoveOp] completion naming it.
+// These controls share one additional request context on this backend. The
+// first can start even when quiet targets occupy every ordinary context.
+// Submission queue pressure still returns [iox.ErrWouldBlock].
 //
 // Multishot operations are rejected with [takt.ErrUnsupportedMultishot] because
 // generic [takt.Loop] has no route/cancel carrier for same-token successor
 // completions. Use [StreamBackend] for route-indexed multishot operations.
 func (b *Backend) Submit(op kont.Operation) (takt.Token, error) {
-	if _, ok := op.(streamOp); ok {
+	switch op := op.(type) {
+	case streamOp:
 		return 0, takt.ErrUnsupportedMultishot
-	}
-	so, ok := op.(backendOp)
-	if !ok {
+	case backendOp[uring.SQEContext]:
+		return submitBackendOpOwned(b, op, completionOneShot)
+	case backendOp[controlContext]:
+		return submitPolledControl(b, op, completionOneShot)
+	case routeCancellation:
+		if b.stream == nil || op.stream != b.stream {
+			return 0, takt.ErrUnknownSubscription
+		}
+		return b.stream.SubmitCancel(op.id)
+	default:
 		return 0, uring.ErrInvalidParam
 	}
-	return b.submitBackendOp(so)
 }
 
-func (b *Backend) submitBackendOp(op backendOp) (takt.Token, error) {
-	return submitBackendOpConcrete(b, op)
+// A private extended context needs no pool sidecar for these two token-only
+// operations. Keep it rooted and reuse it only after its last incoming claim.
+func submitPolledControl[O backendOp[controlContext]](b *Backend, op O, owner completionOwner) (takt.Token, error) {
+	if b.controlSQE == nil {
+		b.controlSQE = new(uring.ExtSQE)
+	}
+	ext := b.controlSQE
+	if loadToken(ext) != 0 {
+		return submitBackendOpOwned(b, op, owner)
+	}
+	ctx := uring.PackExtended(ext)
+	if err := op.submit(b.ring, controlContext(ctx)); err != nil {
+		*ext = uring.ExtSQE{}
+		return 0, err
+	}
+	tok := tokenFromContext(ctx)
+	storeToken(ext, tok)
+	storeCompletionOwner(ext, owner)
+	b.retainControlTarget(ext)
+	return tok, nil
 }
 
-func submitBackendOpConcrete[O backendOp](b *Backend, op O) (takt.Token, error) {
-	return submitBackendOpOwned(b, op, completionOneShot)
+// Runtime consumes raw CQEs and manages target identity in its own route table.
+func submitBackendOpConcrete[C submissionContext, O backendOp[C]](b *Backend, op O) (takt.Token, error) {
+	ctx, err := submitBackendSQE(b, op, completionOneShot)
+	return tokenFromContext(ctx), err
 }
 
-func submitBackendOpOwned[O backendOp](b *Backend, op O, owner completionOwner) (takt.Token, error) {
+func submitBackendOpOwned[C submissionContext, O backendOp[C]](b *Backend, op O, owner completionOwner) (takt.Token, error) {
+	ctx, err := submitBackendSQE(b, op, owner)
+	if err == nil {
+		b.retainControlTarget(ctx.ExtSQE())
+	}
+	return tokenFromContext(ctx), err
+}
+
+func submitBackendSQE[C submissionContext, O backendOp[C]](b *Backend, op O, owner completionOwner) (uring.SQEContext, error) {
 	ext := b.ring.ExtSQE()
 	if ext == nil {
 		return 0, iox.ErrWouldBlock
 	}
 
 	ctx := uring.PackExtended(ext)
-	tok := tokenFromContext(ctx)
-	storeToken(ext, tok)
+	storeToken(ext, tokenFromContext(ctx))
 	storeCompletionOwner(ext, owner)
 
-	if err := op.submit(b.ring, ctx); err != nil {
+	if err := op.submit(b.ring, C(ctx)); err != nil {
 		b.ring.PutExtSQE(ext)
 		return 0, err
 	}
-	return tok, nil
+	return ctx, nil
 }
 
 func (b *Backend) submitStreamOp(op streamOp) (takt.Token, error) {
@@ -200,6 +246,8 @@ func submitStreamOpConcrete[O streamOp](b *Backend, op O) (takt.Token, error) {
 // completions owned by the other in a bounded queue; ErrWouldBlock means that
 // the other surface must drain its queue before this surface can reap safely.
 // Poll returns queued one-shot completions before attempting another ring wait.
+// A later Submit can reuse any token retired in this batch. If handlers can
+// submit work, match the whole batch to its request owners before calling them.
 //
 // CQEs without an ExtSQE have no correlation token and are skipped. The
 // returned count includes only token-bearing completions. Completion.Value
@@ -216,7 +264,7 @@ func (b *Backend) Poll(completions []Completion) (int, error) {
 	}
 
 	limit := min(len(b.cqes), len(completions)-out)
-	if b.mixedPollingMode {
+	if b.stream != nil {
 		limit = min(limit, b.streamPending.free())
 		if limit == 0 {
 			return 0, iox.ErrWouldBlock
@@ -238,7 +286,7 @@ func (b *Backend) Poll(completions []Completion) (int, error) {
 			// a slot in the caller's completion slab.
 			continue
 		}
-		if b.mixedPollingMode && loadCompletionOwner(cqe.Ext) != completionOneShot {
+		if b.stream != nil && loadCompletionOwner(cqe.Ext) != completionOneShot {
 			b.streamPending.push(*cqe)
 			continue
 		}
@@ -246,16 +294,6 @@ func (b *Backend) Poll(completions []Completion) (int, error) {
 		out++
 	}
 	return out, nil
-}
-
-func (b *Backend) enableMixedPolling() {
-	if b.mixedPollingMode {
-		return
-	}
-	capacity := len(b.cqes)
-	b.oneShotPending = newExtCQEQueue(capacity)
-	b.streamPending = newExtCQEQueue(capacity)
-	b.mixedPollingMode = true
 }
 
 func (b *Backend) drainOneShotPending(completions []Completion) int {
@@ -276,7 +314,69 @@ func (b *Backend) completionFromCQE(cqe *uring.ExtCQE) Completion {
 	tok := loadToken(cqe.Ext)
 	completion := Completion{Token: tok, Value: cqeResult(cqe), Err: err}
 	if !cqe.HasMore() {
-		b.ring.PutExtSQE(cqe.Ext)
+		b.retirePolledContext(cqe)
 	}
 	return completion
+}
+
+// The retained SQE contains the numeric user_data named by the accepted
+// control. Only controls admitted through these poll surfaces borrow a token.
+func (b *Backend) retainControlTarget(ext *uring.ExtSQE) {
+	sqe := uring.ViewExtSQE(ext)
+	if op := sqe.Opcode(); op != uring.IORING_OP_ASYNC_CANCEL && op != uring.IORING_OP_POLL_REMOVE {
+		return
+	}
+	target := takt.Token(sqe.Addr())
+	if b.controlTargets == nil {
+		b.controlTargets = make(map[takt.Token]controlTargetHold)
+	}
+	hold := b.controlTargets[target]
+	hold.pending++
+	b.controlTargets[target] = hold
+	ext.UserData[trackedControlOffset] = 1
+}
+
+func (b *Backend) releaseControlTarget(target takt.Token) {
+	hold := b.controlTargets[target]
+	hold.pending--
+	if hold.pending != 0 {
+		b.controlTargets[target] = hold
+		return
+	}
+	delete(b.controlTargets, target)
+	if hold.terminal != nil {
+		b.returnPolledContext(hold.terminal)
+	}
+}
+
+func (b *Backend) returnPolledContext(ext *uring.ExtSQE) {
+	if ext == b.controlSQE {
+		*ext = uring.ExtSQE{}
+		return
+	}
+	b.ring.PutExtSQE(ext)
+}
+
+// Discharge a control's outgoing reference first. Its own context can in turn
+// be the target of another control. No caller-supplied token is dereferenced.
+func (b *Backend) retirePolledContext(cqe *uring.ExtCQE) {
+	ext := cqe.Ext
+	if len(b.controlTargets) != 0 {
+		if ext.UserData[trackedControlOffset] != 0 {
+			target := takt.Token(uring.ViewExtSQE(ext).Addr())
+			if b.stream != nil {
+				b.stream.observeCancel(target, cqe.Res, loadCompletionOwner(ext) == completionStreamControl)
+			}
+			b.releaseControlTarget(target)
+		}
+		tok := loadToken(ext)
+		if hold, ok := b.controlTargets[tok]; ok {
+			hold.terminal = ext
+			b.controlTargets[tok] = hold
+			return
+		}
+		b.returnPolledContext(ext)
+		return
+	}
+	b.ring.PutExtSQE(ext)
 }

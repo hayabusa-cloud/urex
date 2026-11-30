@@ -124,7 +124,7 @@ func TestStreamBackendSubscribeRejectsOneShotOp(t *testing.T) {
 }
 
 func TestStreamBackendCancelRejectsUnknownRoute(t *testing.T) {
-	b := &StreamBackend{routes: newTokenRouteTable[takt.RouteID]()}
+	b := &StreamBackend{routes: newTokenRouteTable[streamRoute]()}
 
 	if err := b.Cancel(takt.RouteID{}); !errors.Is(err, takt.ErrUnknownSubscription) {
 		t.Fatalf("Cancel zero err = %v, want %v", err, takt.ErrUnknownSubscription)
@@ -135,9 +135,9 @@ func TestStreamBackendCancelRejectsUnknownRoute(t *testing.T) {
 }
 
 func TestStreamBackendCancelRejectsStaleRouteGeneration(t *testing.T) {
-	routes := newTokenRouteTable[takt.RouteID]()
+	routes := newTokenRouteTable[streamRoute]()
 	current := takt.NewRouteID(9, 2)
-	routes.Store(current.Token(), current)
+	routes.Store(current.Token(), streamRoute{generation: current.Generation()})
 	b := &StreamBackend{routes: routes}
 
 	stale := takt.NewRouteID(current.Token(), 1)
@@ -273,18 +273,34 @@ func TestStreamCompletionFromCQESelectedBuffer(t *testing.T) {
 	ext := new(uring.ExtSQE)
 	uring.PackExtended(ext).WithBufGroup(31)
 	id := takt.NewRouteID(4, 1)
-	c := streamCompletionFromCQE(id, &uring.ExtCQE{
-		Res: 8,
-		Flags: uring.IORING_CQE_F_MORE |
-			uring.IORING_CQE_F_BUFFER |
-			uint32(12)<<uring.IORING_CQE_BUFFER_SHIFT |
-			uring.IORING_CQE_F_BUF_MORE,
-		Ext: ext,
-	})
-
-	want := CQEResult{Res: 8, HasBuffer: true, BufID: 12, BufGroup: 31, BufferMore: true}
-	if !c.HasValue || c.Value != want {
-		t.Fatalf("value = (%v,%#v), want (true,%#v)", c.HasValue, c.Value, want)
+	for _, tc := range []struct {
+		name       string
+		res        int32
+		bufID      uint16
+		more       bool
+		bufferMore bool
+		err        error
+	}{
+		{"data", 8, 12, true, true, nil},
+		{"empty", 0, 0, false, false, nil},
+		{"terminal error", -int32(zcall.ENOTCONN), 12, false, false, zcall.ENOTCONN},
+		{"live would-block", -int32(zcall.EAGAIN), 0, true, false, iox.ErrWouldBlock},
+		{"retained buffer", -int32(zcall.EIO), 7, false, true, zcall.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := uint32(uring.IORING_CQE_F_BUFFER) | uint32(tc.bufID)<<uring.IORING_CQE_BUFFER_SHIFT
+			if tc.more {
+				flags |= uring.IORING_CQE_F_MORE
+			}
+			if tc.bufferMore {
+				flags |= uring.IORING_CQE_F_BUF_MORE
+			}
+			c := streamCompletionFromCQE(id, &uring.ExtCQE{Res: tc.res, Flags: flags, Ext: ext})
+			want := CQEResult{Res: tc.res, HasBuffer: true, BufID: tc.bufID, BufGroup: 31, BufferMore: tc.bufferMore}
+			if c.ID != id || c.More != tc.more || !c.HasValue || c.Value != want || !errors.Is(c.EventErr, tc.err) {
+				t.Fatalf("completion = %+v, want route %v, More=%t, value %+v and error %v", c, id, tc.more, want, tc.err)
+			}
+		})
 	}
 }
 

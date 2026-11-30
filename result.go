@@ -21,9 +21,9 @@ import (
 // BufID, BufGroup, and BufferMore.
 //
 // Backend emits CQEResult by value for every one-shot completion.
-// StreamBackend uses CQEResult for every successful stream event so accept and
-// receive routes share one evidence carrier without discarding selected-buffer
-// identity.
+// StreamBackend emits it for every nonnegative result and every selected
+// buffer. On a receive error with a selected buffer, Res holds the negative
+// result and the buffer fields identify the slot.
 type CQEResult struct {
 	Res        int32
 	HasBuffer  bool

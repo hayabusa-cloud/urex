@@ -37,8 +37,8 @@ func TestSocketPollFDCompatibilityUsesRequestOwnedWitness(t *testing.T) {
 	}
 }
 
-func TestSocketOperationCompatibilityRejectsInvalidMultishotBuffer(t *testing.T) {
-	err := submitReceiveMultishot(nil, 0, 17, []byte{1})
+func TestReceiveMultishotRejectsBuffer(t *testing.T) {
+	err := (ReceiveMultiShotOp{FD: 17, Buf: []byte{1}}).submitStream(nil, 0)
 	if !errors.Is(err, uring.ErrInvalidParam) {
 		t.Fatalf("multishot receive with buffer err = %v, want %v", err, uring.ErrInvalidParam)
 	}

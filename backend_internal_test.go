@@ -125,7 +125,7 @@ func TestBackendInternalSubmitBackendOpStoresTokenAndReleasesOnError(t *testing.
 	b := newInternalTestBackend(t)
 
 	success := &captureBackendOp{}
-	tok, err := b.submitBackendOp(success)
+	tok, err := b.Submit(success)
 	if err != nil {
 		t.Fatalf("submitBackendOp success path: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestBackendInternalSubmitBackendOpStoresTokenAndReleasesOnError(t *testing.
 
 	errSentinel := errors.New("backend submit failed")
 	failing := &captureBackendOp{err: errSentinel}
-	if _, err := b.submitBackendOp(failing); !errors.Is(err, errSentinel) {
+	if _, err := b.Submit(failing); !errors.Is(err, errSentinel) {
 		t.Fatalf("submitBackendOp failing path err = %v, want %v", err, errSentinel)
 	}
 	borrowReturnedExtSQE(t, b)
