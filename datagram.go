@@ -18,7 +18,9 @@ import (
 // DatagramPath identifies a UDP peer and optional local source/interface.
 // Peer must have an IP address and nonzero port. Local may be unspecified;
 // Interface selects an interface or IPv6 scope by index. Address zones must be
-// empty. ECN contains the two ECN bits (0 through 3), without DSCP bits.
+// empty. An IPv4 peer received on a dual-stack socket has a mapped IPv6
+// address. Its reply uses IPv4 packet metadata and accepts an IPv4 or mapped
+// local address. ECN contains the two ECN bits (0 through 3), without DSCP bits.
 type DatagramPath struct {
 	Peer      netip.AddrPort
 	Local     netip.Addr

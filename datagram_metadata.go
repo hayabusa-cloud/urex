@@ -90,17 +90,33 @@ func (p *Datagrams) BindFD(fd int32) error {
 	if err := f.SetNonblock(true); err != nil {
 		return err
 	}
-	level, info, ecn := zcall.IPPROTO_IP, packetIPInfo, packetIPRecvTOS
+	ipv4 := family == sock.AF_INET
 	if family == sock.AF_INET6 {
-		level, info, ecn = zcall.IPPROTO_IPV6, zcall.IPV6_RECVPKTINFO, packetIPv6RecvTClass
+		if err := enablePacketMetadata(fd, zcall.IPPROTO_IPV6, zcall.IPV6_RECVPKTINFO, packetIPv6RecvTClass); err != nil {
+			return err
+		}
+		v6only, err := sock.GetIPv6Only(&f)
+		if err != nil {
+			return err
+		}
+		ipv4 = !v6only
 	}
+	if ipv4 {
+		if err := enablePacketMetadata(fd, zcall.IPPROTO_IP, packetIPInfo, packetIPRecvTOS); err != nil {
+			return err
+		}
+	}
+	p.fd, p.family, p.local, p.bound = fd, family, local, true
+	return nil
+}
+
+func enablePacketMetadata(fd int32, level, info, ecn int) error {
 	one := int32(1)
 	for _, option := range [...]int{info, ecn} {
 		if errno := zcall.Setsockopt(uintptr(fd), uintptr(level), uintptr(option), unsafe.Pointer(&one), unsafe.Sizeof(one)); errno != 0 {
 			return zcall.Errno(errno)
 		}
 	}
-	p.fd, p.family, p.local, p.bound = fd, family, local, true
 	return nil
 }
 
@@ -132,7 +148,7 @@ func (p *Datagrams) validPath(path DatagramPath) bool {
 	if a.Is4() != (p.family == sock.AF_INET) {
 		return false
 	}
-	return !path.Local.IsValid() || path.Local.Zone() == "" && path.Local.Is4() == a.Is4()
+	return !path.Local.IsValid() || path.Local.Zone() == "" && path.Local.Unmap().Is4() == a.Unmap().Is4()
 }
 
 func (b *packetBuffer) receive() {
@@ -157,7 +173,7 @@ func (b *packetBuffer) send(length int, path DatagramPath) {
 	}
 	clear(b.control[:])
 	n := 0
-	if path.Peer.Addr().Is4() {
+	if path.Peer.Addr().Unmap().Is4() {
 		if path.Local.IsValid() || path.Interface != 0 {
 			data := b.cmsg(n, zcall.IPPROTO_IP, packetIPInfo, 12)
 			binary.NativeEndian.PutUint32(data, path.Interface)
