@@ -30,9 +30,7 @@ func NewEchoHandler(rt *Runtime) *EchoHandler {
 // HandleData copies data back to the connection.
 func (h *EchoHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 	if rt := h.rt.get(); rt != nil {
-		if err := rt.Send(conn, data); err != nil {
-			reportHelperSendError(ctx, rt, err)
-		}
+		sendFromHandler(ctx, rt, conn, data)
 	}
 }
 
@@ -70,17 +68,16 @@ func (h *ForwardHandler) HandleData(ctx context.Context, conn Conn, data []byte)
 		return
 	}
 	if rt := h.rt.get(); rt != nil {
-		if err := rt.Send(dst, data); err != nil {
-			reportHelperSendError(ctx, rt, err)
-		}
+		sendFromHandler(ctx, rt, dst, data)
 	}
 }
 
 func (h *ForwardHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
 func (h *ForwardHandler) boundRuntime() *Runtime  { return h.rt.get() }
 
-func reportHelperSendError(ctx context.Context, rt *Runtime, err error) {
-	if err == nil || errors.Is(err, ErrWouldBlock) || rt == nil || rt.handler == nil {
+func sendFromHandler(ctx context.Context, rt *Runtime, conn Conn, data []byte) {
+	_, err, reported := rt.send(conn, data, nil)
+	if err == nil || reported || errors.Is(err, ErrWouldBlock) || rt.handler == nil {
 		return
 	}
 	rt.handler.HandleError(ctx, err)

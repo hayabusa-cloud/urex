@@ -533,9 +533,13 @@ func (h *EffHandler) dispatchSendData(ctx context.Context, cc *connCont, op Send
 		h.abort(ctx, cc, ErrNotStarted, 0, false)
 		return
 	}
-	receipt, err := rt.sendForEff(h, op.Conn, op.Data)
+	receipt, err, reported := rt.send(op.Conn, op.Data, h)
 	if err != nil && !errors.Is(err, ErrWouldBlock) {
-		h.abort(ctx, cc, err, op.Conn, true)
+		if reported {
+			h.discard(cc)
+		} else {
+			h.abort(ctx, cc, err, op.Conn, true)
+		}
 		return
 	}
 	h.awaitConnReceipt(cc, op.Conn, waitWritten, receipt)

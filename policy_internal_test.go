@@ -9,10 +9,104 @@ package urex
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"testing"
 	"time"
+
+	"code.hybscloud.com/uring"
 )
+
+// Supply the earlier of two monotonic observations to the send guard. The
+// subsequent submission check reads the real clock after the fixed deadline.
+type policyAtSendGuard struct {
+	RuntimePolicy
+	sampled time.Time
+}
+
+func (p policyAtSendGuard) check(e Endpoint, at Frontier, now time.Time) error {
+	if at == SendFrontier {
+		now = p.sampled
+	}
+	return p.RuntimePolicy.check(e, at, now)
+}
+
+func TestPolicyExpiryAtRawSubmission(t *testing.T) {
+	for _, phase := range []string{"first send", "connect retry"} {
+		t.Run(phase, func(t *testing.T) {
+			p, err := NewPolicy(PolicyOptions[int]{Residents: 1, Outbound: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := new(ServeMux)
+			opts := DefaultRuntimeOptions()
+			opts.Policy = p
+			opts.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18 }}
+			rt, err := NewRuntime(h, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := rt.Shutdown(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := rt.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = peer.Close() })
+			conn, err := rt.Connect("tcp4", peer.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint, ok := rt.Endpoint(conn)
+			if !ok {
+				t.Fatal("missing published endpoint")
+			}
+			notifications := 0
+			h.OnError(func(_ context.Context, err error) {
+				if err != ErrDeadline {
+					t.Errorf("unexpected failure: %v", err)
+					return
+				}
+				notifications++
+				if _, live := rt.Endpoint(conn); live || p.Stats().Expired != 1 {
+					t.Errorf("error handler saw live endpoint %t and %d expiries", live, p.Stats().Expired)
+				}
+			})
+			if phase == "first send" {
+				pollNativeUntil(t, rt, func() bool { _, pending := rt.pendingConns[conn]; return !pending })
+			}
+			due := time.Now()
+			if err := p.Deadline(endpoint, due); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "first send" {
+				rt.opts.Policy = policyAtSendGuard{p, due.Add(-time.Millisecond)}
+				err := rt.Send(conn, []byte{'x'})
+				rt.opts.Policy = p
+				if err != ErrDeadline {
+					t.Fatalf("Send returned %v", err)
+				}
+			} else {
+				// Select the retry while the original connect target is pending.
+				// Expiry precedes any second kernel submission.
+				rt.handleConnectWouldBlock(t.Context(), conn)
+			}
+			if notifications != 1 || p.Stats().Expired != 1 {
+				t.Fatalf("on return: notifications %d, expiries %d", notifications, p.Stats().Expired)
+			}
+			pollNativeUntil(t, rt, func() bool { return p.Stats().Residents == 0 })
+			if notifications != 1 || p.Stats().Expired != 1 {
+				t.Fatal("retirement reported the deadline again")
+			}
+		})
+	}
+}
 
 // Internal tests distinguish descriptive transitions, heap indexing and cold
 // activation from the actual Linux owner integration in policy_test.go.
@@ -339,5 +433,39 @@ func TestPolicyExpiryBacklogAndWaitBound(t *testing.T) {
 	due := rt.idleDeadline()
 	if due.Before(before) || due.After(time.Now().Add(time.Millisecond)) {
 		t.Fatal("idle ceiling lost")
+	}
+}
+
+func TestPolicyResidentGenerationExhaustion(t *testing.T) {
+	for _, capacity := range []int{0, 4} {
+		p, err := NewPolicy(PolicyOptions[int]{Residents: 2, Outbound: 2, Observations: capacity})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Establish the word boundary on an otherwise unused free head.
+		p.state.slots[0].generation = ^uint64(0)
+		if e, err := p.admit(Admission{Outbound: true}); err != ErrWouldBlock || e != (Endpoint{}) {
+			t.Fatalf("exhausted head issued %v, %v", e, err)
+		}
+		if s := p.Stats(); s.Rejected != 1 || s.Residents != 0 || s.Outbound != 0 || s.Admitted != 0 || s.Retired != 0 {
+			t.Errorf("observation capacity %d: exhausted admission stats %+v", capacity, s)
+		}
+		var records [4]Observation
+		n := p.DrainObservations(records[:])
+		if capacity == 0 && n != 0 || capacity > 0 && (n != 1 ||
+			records[0] != (Observation{Kind: RejectedObservation, Slot: -1, Count: 1})) {
+			t.Errorf("observation capacity %d: exhausted admission events %+v", capacity, records[:n])
+		}
+		for gen := uint64(1); gen <= 2; gen++ {
+			e, err := p.admit(Admission{Outbound: true})
+			if err != nil || e.slot != 1 || e.generation != gen {
+				t.Fatalf("following head: %+v, %v", e, err)
+			}
+			p.state.stop(e)
+			p.state.settle(e)
+		}
+		if p.state.free != 1 || p.state.slots[1].next != -1 {
+			t.Fatal("exhausted resident reentered the free list")
+		}
 	}
 }

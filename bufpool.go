@@ -8,9 +8,7 @@
 
 package urex
 
-import (
-	"code.hybscloud.com/iobuf"
-)
+import "code.hybscloud.com/iobuf"
 
 // ReadBufferTier determines the iobuf tier used for connection read buffers.
 // The default is [iobuf.TierMedium] (8 KiB), suitable for most workloads.
@@ -35,15 +33,14 @@ const (
 )
 
 // ReadPool manages pre-allocated read buffers for connection I/O.
-// It uses an [iobuf.BoundedPool] of indirect indexes over buffers sized to the
-// requested iobuf tier.
-// Runtime acquires buffers at connection admission and returns them only after
-// any receive target using them has completed, which may follow disconnect.
+// Each [iobuf.BoundedPool] slot holds one buffer of the requested tier.
+// Runtime acquires a raw connection's buffer when arming its first receive.
+// Closing releases the slot once any receive target using it has settled.
+// A disconnect callback can run while the target still holds the slot.
 // Not safe for concurrent use by multiple goroutines.
 type ReadPool struct {
 	bufSize  int
-	pool     *iobuf.BoundedPool[int]
-	buffers  [][]byte
+	slots    *iobuf.BoundedPool[[]byte]
 	inFlight map[Conn]int // conn → pool index
 }
 
@@ -55,20 +52,16 @@ func NewReadPool(capacity int, tier iobuf.BufferTier) *ReadPool {
 	if tier < iobuf.TierPico || tier >= iobuf.TierEnd {
 		tier = iobuf.TierMedium
 	}
-	pool := iobuf.NewBoundedPool[int](capacity)
-	pool.Fill(func() int { return 0 })
-	pool.SetNonblock(true)
+	size := tier.Size()
+	slots := iobuf.NewBoundedPool[[]byte](capacity)
+	slots.Fill(func() []byte { return make([]byte, size) })
+	slots.SetNonblock(true)
 
-	rp := &ReadPool{
-		bufSize:  tier.Size(),
-		pool:     pool,
-		buffers:  make([][]byte, pool.Cap()),
+	return &ReadPool{
+		bufSize:  size,
+		slots:    slots,
 		inFlight: make(map[Conn]int),
 	}
-	for i := range rp.buffers {
-		rp.buffers[i] = make([]byte, rp.bufSize)
-	}
-	return rp
 }
 
 // Acquire gets a buffer index for a connection. Returns -1 if the pool
@@ -77,7 +70,7 @@ func (rp *ReadPool) Acquire(conn Conn) int {
 	if idx, ok := rp.inFlight[conn]; ok {
 		return idx
 	}
-	idx, err := rp.pool.Get()
+	idx, err := rp.slots.Get()
 	if err != nil {
 		return -1
 	}
@@ -90,7 +83,7 @@ func (rp *ReadPool) Acquire(conn Conn) int {
 func (rp *ReadPool) Release(conn Conn) {
 	if idx, ok := rp.inFlight[conn]; ok {
 		delete(rp.inFlight, conn)
-		rp.pool.Put(idx)
+		rp.slots.Put(idx)
 	}
 }
 
@@ -100,10 +93,10 @@ func (rp *ReadPool) Release(conn Conn) {
 // connection does not currently hold a pooled buffer.
 func (rp *ReadPool) Buffer(conn Conn) []byte {
 	idx, ok := rp.inFlight[conn]
-	if !ok || idx < 0 || idx >= len(rp.buffers) {
+	if !ok {
 		return nil
 	}
-	return rp.buffers[idx]
+	return rp.slots.Value(idx)
 }
 
 // Size returns the buffer size for this pool's tier.

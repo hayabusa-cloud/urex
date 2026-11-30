@@ -6,12 +6,16 @@
 
 package urex
 
-import "time"
+import (
+	"time"
 
-// policyLife is the sole descriptive lifecycle state. Its total, pure methods
-// structurally satisfy tempo.Residual without importing a policy into tempo.
-// Resource authority stays in the owning slot; these values may be copied.
+	"code.hybscloud.com/tempo"
+)
+
+// policyLife describes the history of one admission. The slot owns its resources.
 type policyLife uint8
+
+var _ tempo.Residual[policyLife, policyEvent, policyObservation] = policyLife(0)
 
 const (
 	policyVacant policyLife = iota
@@ -130,9 +134,13 @@ func (p *policyState) lookup(e Endpoint) *policySlot {
 	return s
 }
 
-func (p *policyState) rollback(e Endpoint) {
+func (p *policyState) reject(e Endpoint) {
 	p.increment(&p.counts.Rejected)
 	p.observe(e, RejectedObservation, 1)
+}
+
+func (p *policyState) rollback(e Endpoint) {
+	p.reject(e)
 	p.stop(e)
 	p.settle(e)
 }
@@ -213,16 +221,17 @@ func (p *policyState) finish() {
 	p.retiredTail = -1
 }
 
-func (p *policyState) abort(e Endpoint, reason error) {
-	p.fail(e, reason, nil)
+func (p *policyState) abort(e Endpoint, reason error) bool {
+	return p.fail(e, reason, nil)
 }
 
 // A failed send target has released its head. Stop admission and publish the
 // input cause before that receipt can run application code on the owner.
-func (p *policyState) fail(e Endpoint, reason error, failedSend *framedConn) {
+// The result records whether this call delivered reason to HandleError.
+func (p *policyState) fail(e Endpoint, reason error, failedSend *framedConn) bool {
 	s := p.lookup(e)
 	if s == nil || s.life.stopped() {
-		return
+		return false
 	}
 	r := p.runtime
 	conn := s.admission.Conn
@@ -250,6 +259,7 @@ func (p *policyState) fail(e Endpoint, reason error, failedSend *framedConn) {
 	if ownsDispatch {
 		_ = r.finishDispatch(nil)
 	}
+	return true
 }
 
 func (p *policyState) increment(counter *uint64) {

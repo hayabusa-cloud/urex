@@ -27,6 +27,38 @@ func tokenExtCQE(tok takt.Token, res int32, flags uint32) *uring.ExtCQE {
 	return &uring.ExtCQE{Res: res, Flags: flags, Ext: ext}
 }
 
+func TestRuntimeReadPoolFollowsInputProvider(t *testing.T) {
+	f, err := NewFramed(FramedOptions{Residents: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewByteStream(ByteStreamOptions{Residents: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, opts := range map[string]RuntimeOptions{"handler": {}, "framed": {Framed: f}, "stream": {Stream: s}} {
+		t.Run(name, func(t *testing.T) {
+			opts.Policy, err = NewPolicy(PolicyOptions[int]{Residents: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts.MaxConnections = 2
+			rt, err := NewRuntime(nil, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := rt.Shutdown(); err != nil {
+					t.Error(err)
+				}
+			})
+			if (rt.readPool != nil) != (name == "handler") {
+				t.Fatalf("raw read pool present: %t", rt.readPool != nil)
+			}
+		})
+	}
+}
+
 func TestTokenFromContextUsesRawSQEContext(t *testing.T) {
 	ctx := uring.ForFD(17).WithOp(uring.IORING_OP_RECV).WithBufGroup(9)
 	if got := tokenFromContext(ctx); uint64(got) != ctx.Raw() {
@@ -230,6 +262,92 @@ func TestRuntimePollIdleReturnsWouldBlock(t *testing.T) {
 	}
 }
 
+func TestRuntimePollRetirementProgress(t *testing.T) {
+	newConn := func(t *testing.T, rt *Runtime) Conn {
+		t.Helper()
+		pair, err := sock.UnixSocketPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pair[1].Close() })
+		conn := Conn(pair[0].FD().Raw())
+		rt.openConn(conn)
+		return conn
+	}
+
+	for _, resource := range []string{"connection", "timer"} {
+		t.Run(resource, func(t *testing.T) {
+			rt := newInternalTestRuntime(t, NoopHandler{})
+			if err := rt.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var retire func() error
+			if resource == "connection" {
+				conn := newConn(t, rt)
+				if err := rt.startRecv(conn); err != nil {
+					t.Fatal(err)
+				}
+				retire = func() error { return rt.Close(conn) }
+			} else {
+				id, err := rt.RegisterTimer(time.Hour)
+				if err != nil {
+					t.Fatal(err)
+				}
+				retire = func() error {
+					rt.RemoveTimer(id)
+					return nil
+				}
+			}
+
+			// Hold CQE delivery so only the owner's close work can advance a poll.
+			cqes := rt.backend.cqes
+			rt.backend.cqes = cqes[:0]
+			defer func() { rt.backend.cqes = cqes }()
+			holdSpareContexts(t, rt.backend)
+			rt.cancelStarter = func(takt.Token) (takt.Token, error) { return 0, ErrWouldBlock }
+			retireErr := retire()
+			blocked := rt.Poll()
+			rt.cancelStarter = nil
+			if retireErr != nil {
+				t.Fatal(retireErr)
+			}
+			if blocked != ErrWouldBlock || rt.routes.Len() != 1 {
+				t.Fatalf("refused cancel: Poll = %v, routes = %d", blocked, rt.routes.Len())
+			}
+			if err := rt.Poll(); err != nil || rt.routes.Len() != 2 {
+				t.Errorf("new cancel: Poll = %v, routes = %d", err, rt.routes.Len())
+			}
+			if err := rt.Poll(); err != ErrWouldBlock || rt.routes.Len() != 2 {
+				t.Errorf("pending cancel: Poll = %v, routes = %d", err, rt.routes.Len())
+			}
+		})
+	}
+
+	t.Run("cleanup", func(t *testing.T) {
+		handler := &runtimeCloseHandler{}
+		rt := newInternalTestRuntime(t, handler)
+		if err := rt.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		conn := newConn(t, rt)
+		rt.beginClose(conn)
+		if err := rt.Poll(); err != nil || rt.isClosing(conn) || len(handler.closed) != 1 || handler.closed[0] != int32(conn) {
+			t.Errorf("connection cleanup: Poll = %v, closing = %v, closed = %v", err, rt.isClosing(conn), handler.closed)
+		}
+		id, _, err := rt.timers.register(time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt.beginTimerClose(t.Context(), id)
+		if err := rt.Poll(); err != nil || rt.timers.timers[id] != nil {
+			t.Errorf("timer cleanup: Poll = %v, timer = %v", err, rt.timers.timers[id])
+		}
+		if err := rt.Poll(); err != ErrWouldBlock {
+			t.Fatalf("Poll after cleanup = %v", err)
+		}
+	})
+}
+
 func TestRuntimePollRejectsReentrantCall(t *testing.T) {
 	t.Parallel()
 
@@ -411,6 +529,24 @@ func TestFailConnectCleansPendingAndDisconnectsOpenConn(t *testing.T) {
 	}
 	if len(handler.disconnected) != 1 || handler.disconnected[0] != conn {
 		t.Fatalf("disconnects = %v, want [%d]", handler.disconnected, conn)
+	}
+}
+
+func TestFramedConnectReportsSecondaryCloseError(t *testing.T) {
+	f, _, e := nativeState(t)
+	rt := f.runtime
+	conn := e.owner.slots[e.slot].admission.Conn
+	rt.closing = make(map[Conn]struct{})
+	rt.pendingConns = map[Conn]struct{}{conn: {}}
+	rt.dispatchActive = true
+	connectErr, closeErr := errors.New("connect failed"), errors.New("close failed")
+	rt.closeStarter = func(Conn) error { return closeErr }
+	handler := new(runtimeFailureHandler)
+	rt.handler = handler
+
+	rt.failConnect(context.Background(), conn, connectErr)
+	if got := handler.errors; len(got) != 2 || got[0] != connectErr || got[1] != closeErr {
+		t.Fatalf("reported errors = %v, want [%v %v]", got, connectErr, closeErr)
 	}
 }
 
@@ -785,7 +921,14 @@ func TestRuntimeListenWildcardReachesAcceptArm(t *testing.T) {
 				opts:          DefaultRuntimeOptions(),
 				listeners:     make(map[Listener]struct{}),
 				pendingAccept: make(map[Listener]struct{}),
-				acceptStarter: func(Listener) error {
+				acceptStarter: func(listener Listener) error {
+					if network == "tcp6" {
+						fd := iofd.NewFD(listener.Fd())
+						only, err := sock.GetIPv6Only(&fd)
+						if err != nil || !only {
+							t.Errorf("tcp6 wildcard IPV6_V6ONLY = %t, err = %v, want true", only, err)
+						}
+					}
 					return ErrWouldBlock
 				},
 			}
@@ -1210,7 +1353,9 @@ func TestRuntimeDrainReturnsWhenNoRoutesRemain(t *testing.T) {
 	handler := &runtimeCloseHandler{}
 	rt := newInternalTestRuntime(t, handler)
 
-	rt.drain(context.Background())
+	if err := rt.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
 
 	if len(handler.errors) != 0 {
 		t.Fatalf("drain errors = %v, want none", handler.errors)
@@ -1223,22 +1368,20 @@ func TestRuntimeSubmitDrainCancelsRemembersCancelRoute(t *testing.T) {
 
 	const original = takt.Token(123)
 	rt.rememberRoute(original, runtimeRouteRecv, 44)
-	cancelled := make(map[takt.Token]struct{})
 
-	rt.submitDrainCancels(context.Background(), cancelled)
-
-	if _, ok := cancelled[original]; !ok {
-		t.Fatal("submitDrainCancels should mark original token as cancelled")
+	if submitted, err := rt.submitDrainCancels(); !submitted || err != nil {
+		t.Fatalf("new drain cancel = %v, %v", submitted, err)
 	}
-	foundCancelRoute := false
-	rt.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
-		if tok != original && route.kind == runtimeRouteCancel {
-			foundCancelRoute = true
-		}
-		return true
-	})
-	if !foundCancelRoute {
-		t.Fatal("submitDrainCancels should remember the cancel submission route")
+	if submitted, err := rt.submitDrainCancels(); submitted || err != nil {
+		t.Fatalf("existing drain cancel = %v, %v", submitted, err)
+	}
+
+	target, ok := rt.routes.Load(original)
+	if !ok || target.cancelPeer == 0 {
+		t.Fatal("submitDrainCancels should record the accepted cancel on its target")
+	}
+	if control, ok := rt.routes.Load(target.cancelPeer); !ok || control.kind != runtimeRouteCancel || control.cancelPeer != original {
+		t.Fatal("submitDrainCancels should record the target on its cancel")
 	}
 	if len(handler.errors) != 0 {
 		t.Fatalf("submitDrainCancels errors = %v, want none", handler.errors)
@@ -1257,9 +1400,8 @@ func TestSubmitDrainCancelsFailureDoesNotPoisonRetry(t *testing.T) {
 	handler := &runtimeCloseHandler{}
 	attempts := 0
 	rt := &Runtime{
-		handler:         handler,
-		routes:          testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteRecv, fd: 17}}),
-		cancelRequested: make(map[takt.Token]struct{}),
+		handler: handler,
+		routes:  testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteRecv, fd: 17}}),
 		cancelStarter: func(target takt.Token) (takt.Token, error) {
 			attempts++
 			if attempts == 1 {
@@ -1269,16 +1411,16 @@ func TestSubmitDrainCancelsFailureDoesNotPoisonRetry(t *testing.T) {
 		},
 	}
 
-	if rt.submitDrainCancels(context.Background(), rt.cancelRequested) {
-		t.Fatal("fatal cancel submission should stop the current drain attempt")
+	if submitted, err := rt.submitDrainCancels(); submitted || err != ErrInvalidParam {
+		t.Fatalf("failed drain cancel = %v, %v", submitted, err)
 	}
-	if _, ok := rt.cancelRequested[targetTok]; ok {
+	if target, ok := rt.routes.Load(targetTok); !ok || target.cancelPeer != 0 {
 		t.Fatal("failed cancellation must not poison a later Stop retry")
 	}
-	if !rt.submitDrainCancels(context.Background(), rt.cancelRequested) {
-		t.Fatal("later cancellation retry should succeed")
+	if submitted, err := rt.submitDrainCancels(); !submitted || err != nil {
+		t.Fatalf("retried drain cancel = %v, %v", submitted, err)
 	}
-	if _, ok := rt.cancelRequested[targetTok]; !ok {
+	if target, ok := rt.routes.Load(targetTok); !ok || target.cancelPeer != cancelTok {
 		t.Fatal("successful cancellation should mark the target")
 	}
 	if _, ok := rt.routes.Load(cancelTok); !ok {
@@ -1335,7 +1477,6 @@ func TestCloseRetainsDescriptorAndReadSlotUntilTargetCompletion(t *testing.T) {
 		reading:             map[Conn]struct{}{conn: {}},
 		sends:               make(map[Conn]*connSendState),
 		readPool:            readPool,
-		cancelRequested:     make(map[takt.Token]struct{}),
 		pendingConns:        make(map[Conn]struct{}),
 		pendingSubmit:       make(map[Conn]struct{}),
 		pendingRecv:         make(map[Conn]struct{}),
@@ -1397,7 +1538,6 @@ func TestStopListenerRetainsDescriptorUntilAcceptTargetCompletion(t *testing.T) 
 		listeners:           map[Listener]struct{}{listener: {}},
 		pendingAccept:       make(map[Listener]struct{}),
 		routes:              testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{targetTok: {kind: runtimeRouteAccept, fd: int32(listener)}}),
-		cancelRequested:     make(map[takt.Token]struct{}),
 		connBufs:            make(map[Conn][]byte),
 		closing:             make(map[Conn]struct{}),
 		reading:             make(map[Conn]struct{}),
@@ -1441,21 +1581,26 @@ func TestShutdownRetainsOwnershipAfterCancelSubmissionFailureAndCanRetry(t *test
 	)
 	handler := &runtimeCloseHandler{}
 	rt := withTestSendStorage(&Runtime{
-		handler:         handler,
-		routes:          newTokenRouteTable[runtimeCompletionRoute](),
-		connBufs:        map[Conn][]byte{conn: {0}},
-		closing:         make(map[Conn]struct{}),
-		reading:         map[Conn]struct{}{conn: {}},
-		sends:           make(map[Conn]*connSendState),
-		cancelRequested: make(map[takt.Token]struct{}),
+		handler:  handler,
+		routes:   newTokenRouteTable[runtimeCompletionRoute](),
+		connBufs: map[Conn][]byte{conn: {0}},
+		closing:  make(map[Conn]struct{}),
+		reading:  map[Conn]struct{}{conn: {}},
+		sends:    make(map[Conn]*connSendState),
 	})
 	rt.rememberRoute(targetTok, runtimeRouteRecv, int32(conn))
 	rt.cancelStarter = func(takt.Token) (takt.Token, error) {
 		return 0, ErrInvalidParam
 	}
 
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if err := rt.Shutdown(); !errors.Is(err, ErrDrainTimeout) {
 		t.Fatalf("first Shutdown error = %v, want ErrDrainTimeout", err)
+	}
+	if err := rt.Poll(); err != ErrClosed {
+		t.Fatalf("Poll after explicit shutdown timeout = %v", err)
 	}
 
 	if rt.stopComplete {
@@ -1464,10 +1609,7 @@ func TestShutdownRetainsOwnershipAfterCancelSubmissionFailureAndCanRetry(t *test
 	if _, ok := rt.closing[conn]; !ok {
 		t.Fatal("incomplete Shutdown must retain connection ownership")
 	}
-	if _, ok := rt.routes.Load(targetTok); !ok {
-		t.Fatal("incomplete Shutdown must retain the target route")
-	}
-	if _, ok := rt.cancelRequested[targetTok]; ok {
+	if target, ok := rt.routes.Load(targetTok); !ok || target.cancelPeer != 0 {
 		t.Fatal("failed cancellation must remain retryable")
 	}
 	if world := rt.snapshotWorld(); !world.Stopping || !RuntimeWorldValid(world) {
@@ -1609,29 +1751,33 @@ func TestSubmitDrainCancelsWouldBlockPreservesRoutes(t *testing.T) {
 
 	const (
 		targetTok  = takt.Token(31)
-		cancelTok  = takt.Token(32)
 		alreadyTok = takt.Token(33)
 	)
+	// Keep the private cancel in flight while the ordinary pool is exhausted.
+	cancelTok, err := rt.submitCancel(alreadyTok)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rt.routes = testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
 		targetTok:  {kind: runtimeRouteRecv, fd: 41},
-		cancelTok:  {kind: runtimeRouteCancel, fd: 0},
-		alreadyTok: {kind: runtimeRouteSend, fd: 42},
+		cancelTok:  {kind: runtimeRouteCancel, fd: 42, cancelPeer: alreadyTok},
+		alreadyTok: {kind: runtimeRouteSend, fd: 42, cancelPeer: cancelTok},
 	})
-	cancelled := map[takt.Token]struct{}{alreadyTok: {}}
+	defer rt.routes.Delete(targetTok)
+	defer rt.routes.Delete(alreadyTok)
 
-	rt.submitDrainCancels(context.Background(), cancelled)
+	if submitted, err := rt.submitDrainCancels(); submitted || err != nil {
+		t.Fatalf("refused drain cancel = %v, %v", submitted, err)
+	}
 
-	if _, ok := rt.routes.Load(targetTok); !ok {
-		t.Fatal("ErrWouldBlock cancel submission should preserve target route")
+	if target, ok := rt.routes.Load(targetTok); !ok || target.cancelPeer != 0 {
+		t.Fatal("ErrWouldBlock should leave the original target eligible for cancellation")
 	}
-	if _, ok := cancelled[targetTok]; ok {
-		t.Fatal("ErrWouldBlock cancel submission should not mark target as cancelled")
-	}
-	if _, ok := rt.routes.Load(cancelTok); !ok {
+	if control, ok := rt.routes.Load(cancelTok); !ok || control.cancelPeer != alreadyTok {
 		t.Fatal("existing cancel route should be skipped and preserved")
 	}
-	if _, ok := cancelled[alreadyTok]; !ok {
-		t.Fatal("pre-cancelled route marker should be preserved")
+	if target, ok := rt.routes.Load(alreadyTok); !ok || target.cancelPeer != cancelTok {
+		t.Fatal("pre-cancelled target should retain its cancel token")
 	}
 	if got := len(handler.errors); got != 0 {
 		t.Fatalf("errors = %v, want none for ErrWouldBlock drain cancel", handler.errors)
@@ -1645,11 +1791,15 @@ func TestHandleExtCQEAcceptKeepsRouteWhileMore(t *testing.T) {
 		listener = Listener(7)
 		conn     = Conn(41)
 		tok      = takt.Token(2)
+		cancel   = takt.Token(3)
 	)
 	rearms := 0
 	rt := withTestSendStorage(&Runtime{
-		handler:  NoopHandler{},
-		routes:   testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{tok: {kind: runtimeRouteAccept, fd: int32(listener)}}),
+		handler: NoopHandler{},
+		routes: testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
+			tok:    {kind: runtimeRouteAccept, fd: int32(listener), cancelPeer: cancel},
+			cancel: {kind: runtimeRouteCancel, fd: int32(listener), cancelPeer: tok},
+		}),
 		connBufs: make(map[Conn][]byte),
 		closing:  make(map[Conn]struct{}),
 		reading:  make(map[Conn]struct{}),
@@ -1662,8 +1812,11 @@ func TestHandleExtCQEAcceptKeepsRouteWhileMore(t *testing.T) {
 
 	rt.handleExtCQE(context.Background(), tokenExtCQE(tok, int32(conn), uring.IORING_CQE_F_MORE))
 
-	if _, ok := rt.routes.Load(tok); !ok {
+	if target, ok := rt.routes.Load(tok); !ok || target.cancelPeer != cancel {
 		t.Fatal("multishot accept route should remain live while MORE is set")
+	}
+	if control, ok := rt.routes.Load(cancel); !ok || control.retiredTarget != nil {
+		t.Fatal("a nonterminal accept must keep its own context")
 	}
 	if _, ok := rt.connBufs[conn]; !ok {
 		t.Fatal("accept completion should register the new connection")
@@ -1798,8 +1951,7 @@ func TestRemoveTimerRetainsTimerUntilTargetCompletion(t *testing.T) {
 			tok:      {kind: runtimeRouteTimerRead, fd: entry.fd.Raw()},
 			otherTok: {kind: runtimeRouteTimerRead, fd: otherEntry.fd.Raw()},
 		}),
-		retiringTimers:  make(map[int]struct{}),
-		cancelRequested: make(map[takt.Token]struct{}),
+		retiringTimers: make(map[int]struct{}),
 		cancelStarter: func(target takt.Token) (takt.Token, error) {
 			if target != tok {
 				t.Fatalf("cancel target = %d, want %d", target, tok)
@@ -1829,7 +1981,8 @@ func TestRemoveTimerRetainsTimerUntilTargetCompletion(t *testing.T) {
 		t.Fatal("unrelated timer route should remain registered")
 	}
 
-	rt.handleExtCQE(context.Background(), tokenExtCQE(tok, -int32(zcall.ECANCELED), 0))
+	targetCQE := tokenExtCQE(tok, -int32(zcall.ECANCELED), 0)
+	rt.handleExtCQE(t.Context(), targetCQE)
 
 	if _, ok := timers.timers[id]; ok {
 		t.Fatal("timer should close after its target completion is observed")
@@ -1839,6 +1992,13 @@ func TestRemoveTimerRetainsTimerUntilTargetCompletion(t *testing.T) {
 	}
 	if rt.isTimerRetiring(id) {
 		t.Fatal("terminal timer target should clear retirement state")
+	}
+	if control, ok := rt.routes.Load(cancelTok); !ok || control.retiredTarget != targetCQE.Ext {
+		t.Fatal("late timer cancellation should still hold the target token")
+	}
+	rt.handleExtCQE(t.Context(), tokenExtCQE(cancelTok, 0, 0))
+	if _, ok := rt.routes.Load(cancelTok); ok || rt.routes.Len() != 1 {
+		t.Fatal("only the unrelated timer route should remain")
 	}
 	if world := rt.snapshotWorld(); !RuntimeWorldValid(world) {
 		t.Fatalf("snapshot after timer retirement should remain valid: %#v", world)

@@ -86,7 +86,7 @@ func (r *Runtime) activateStream(conn Conn) error {
 	if s == nil || s.onOpen == nil {
 		return nil
 	}
-	if err := r.policyEligibility(conn); err != nil {
+	if err := r.checkRecv(conn); err != nil {
 		return err
 	}
 	e := r.sends[conn].endpoint
@@ -102,7 +102,7 @@ func (s *ByteStream) deliver(c *framedConn) bool {
 	}
 	b := &c.inputs[c.active]
 	chunk := InputChunk{owner: f, endpoint: e, block: c.active, generation: b.generation}
-	chunk.Data = b.data[c.cursor:c.length:c.length]
+	chunk.Data = b.bytes(c.cursor, c.length)
 	c.cursor = c.length
 	if s.onData != nil {
 		s.onData(e, StreamChunk{chunk: chunk})

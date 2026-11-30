@@ -42,6 +42,9 @@ type RuntimeRoute struct {
 // RuntimeWorld is an immutable-by-convention snapshot of Runtime state observed
 // as a cove world.
 //
+// SendConns includes a current copied send or a native output record whose
+// buffer is still held by the host, including during connection close.
+//
 // The sets are fresh maps produced by snapshotWorld or by tests. They carry
 // abstract runtime facts only: no raw buffers, handler internals, SQE/CQE memory,
 // or kernel pointers. RuntimeWorld is for tests and debug verification; it does
@@ -283,7 +286,15 @@ func (r *Runtime) snapshotWorld() RuntimeWorld {
 		w.PendingRecv[conn] = struct{}{}
 	}
 	for conn, state := range r.sends {
-		if state != nil && state.current != nil {
+		if state == nil {
+			continue
+		}
+		sending := state.current != nil
+		if f := r.opts.Framed; f != nil && !sending {
+			c := f.lookup(state.endpoint)
+			sending = c != nil && c.head >= 0 && c.records[c.head].host
+		}
+		if sending {
 			w.SendConns[conn] = struct{}{}
 		}
 	}

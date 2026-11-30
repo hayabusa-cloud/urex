@@ -149,32 +149,25 @@ func TestReadPoolAcquireRelease(t *testing.T) {
 }
 
 func TestReadPoolExhaustion(t *testing.T) {
-	rp := urex.NewReadPool(2, urex.TierMedium)
-
-	c1 := urex.Conn(1)
-	c2 := urex.Conn(2)
-	c3 := urex.Conn(3)
-
-	idx1 := rp.Acquire(c1)
-	idx2 := rp.Acquire(c2)
-	if idx1 < 0 || idx2 < 0 {
-		t.Fatal("first two Acquires should succeed")
+	// A request for three slots provisions four usable buffers.
+	rp := urex.NewReadPool(3, urex.TierPico)
+	for conn := urex.Conn(1); conn <= 4; conn++ {
+		if idx := rp.Acquire(conn); idx < 0 {
+			t.Fatalf("Acquire(%d) = %d", conn, idx)
+		}
+		if buf := rp.Buffer(conn); len(buf) != rp.Size() || cap(buf) != rp.Size() {
+			t.Fatalf("Buffer(%d) length %d, capacity %d, want %d", conn, len(buf), cap(buf), rp.Size())
+		}
 	}
 
-	// Pool capacity is 2, so the third acquire should fail.
-	idx3 := rp.Acquire(c3)
-	if idx3 != -1 {
-		t.Errorf("Acquire on exhausted pool = %d, want -1", idx3)
+	if got := rp.Acquire(5); got != -1 || rp.Buffer(5) != nil {
+		t.Fatalf("exhausted Acquire(5) = %d, buffer present = %v", got, rp.Buffer(5) != nil)
 	}
-
-	// Release one and retry.
-	rp.Release(c1)
-	idx3 = rp.Acquire(c3)
-	if idx3 < 0 {
-		t.Error("Acquire after Release should succeed")
+	slot := rp.Acquire(2)
+	rp.Release(2)
+	if got := rp.Acquire(5); got < 0 || got != slot {
+		t.Fatalf("Acquire(5) = %d, want returned slot %d", got, slot)
 	}
-	rp.Release(c2)
-	rp.Release(c3)
 }
 
 func TestReadPoolBuffer(t *testing.T) {

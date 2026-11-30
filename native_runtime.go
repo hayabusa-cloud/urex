@@ -182,7 +182,7 @@ func (f *Framed) decode(c *framedConn) bool {
 		}
 		block := &c.inputs[c.active]
 		start := c.cursor
-		n, chunk, err := c.decoder.Decode(block.data[c.cursor:c.length:c.length])
+		n, chunk, err := c.decoder.Decode(block.bytes(c.cursor, c.length))
 		c.cursor += n
 		progress = progress || n > 0
 		if err != nil && err != framer.ErrMore {
@@ -193,6 +193,9 @@ func (f *Framed) decode(c *framedConn) bool {
 			f.assemble(c, chunk, start, n, now)
 		} else if fn := f.options.OnChunk; fn != nil && (chunk.Begin || chunk.End || len(chunk.Data) > 0) {
 			fn(e, InputChunk{Chunk: chunk, owner: f, endpoint: e, block: c.active, generation: block.generation})
+			if f.runtime.isStopping() {
+				break
+			}
 		}
 	}
 	return progress
@@ -337,6 +340,9 @@ func (f *Framed) endNotice(c *framedConn, direction Direction) {
 func (f *Framed) pump(ctx context.Context) bool {
 	progress := false
 	for i := range f.conns {
+		if f.runtime.isStopping() {
+			break
+		}
 		c := &f.conns[i]
 		e := c.endpoint
 		if e.owner == nil || e.owner.lookup(e) == nil || !e.owner.slots[e.slot].life.live() {
@@ -353,24 +359,24 @@ func (f *Framed) pump(ctx context.Context) bool {
 			continue
 		}
 		if !c.inputEnd && c.cursor == c.length && (len(c.inputs) > 1 || c.loans == 0) && !f.runtime.isReading(conn) {
-			if err := f.runtime.startRecv(conn); err != nil {
-				if err != ErrWouldBlock {
-					e.owner.abort(e, err)
-				}
-			} else {
+			if err := f.runtime.startRecv(conn); err != ErrWouldBlock {
 				progress = true
+				if err != nil {
+					e.owner.abort(e, err)
+					continue
+				}
 			}
 		}
 		if c.head >= 0 && !c.records[c.head].host {
-			if err := f.send(c); err != nil {
-				if err != ErrWouldBlock {
-					e.owner.abort(e, err)
-				}
-			} else {
+			if err := f.send(c); err != ErrWouldBlock {
 				progress = true
+				if err != nil {
+					e.owner.abort(e, err)
+					continue
+				}
 			}
 		}
-		if c.outputEnd && !c.outputDone && c.head < 0 && e.owner.slots[e.slot].life.live() {
+		if c.outputEnd && !c.outputDone && c.head < 0 && e.owner.slots[e.slot].life.live() && !f.runtime.isStopping() {
 			if errno := zcall.Shutdown(uintptr(int32(conn)), zcall.SHUT_WR); errno != 0 {
 				e.owner.abort(e, zcall.Errno(errno))
 			} else {

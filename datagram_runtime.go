@@ -33,30 +33,28 @@ type packetRoute struct {
 // Keep a target's identity unavailable for reuse while a published cancellation
 // can still match it. Target completion releases payload readers, but not this
 // numeric cancellation reference. Both CQE orders discharge the same pair.
-func (p *Datagrams) recycle(kind uint8, ext *uring.ExtSQE) {
+func (p *Datagrams) recycle(kind uint8, cqe *uring.ExtCQE) {
 	switch kind {
 	case packetReceive, packetReadReady:
 		if p.rxCancel != 0 {
-			p.rxRetired = ext
+			p.rxRetired = cqe.Ext
 			return
 		}
 	case packetSend, packetWriteReady:
 		if p.txCancel != 0 {
-			p.txRetired = ext
+			p.txRetired = cqe.Ext
 			return
 		}
 	case packetCancelRead:
-		if p.rxRetired != nil {
-			p.runtime.ring.PutExtSQE(p.rxRetired)
-			p.rxRetired = nil
-		}
+		p.runtime.settleCancel(cqe, p.rxRetired)
+		p.rxRetired = nil
+		return
 	case packetCancelWrite:
-		if p.txRetired != nil {
-			p.runtime.ring.PutExtSQE(p.txRetired)
-			p.txRetired = nil
-		}
+		p.runtime.settleCancel(cqe, p.txRetired)
+		p.txRetired = nil
+		return
 	}
-	p.runtime.ring.PutExtSQE(ext)
+	p.runtime.ring.PutExtSQE(cqe.Ext)
 }
 
 func (p *Datagrams) remember(tok takt.Token, kind uint8) {
@@ -303,7 +301,7 @@ func (p *Datagrams) finishPacket(err error, written int, now time.Time) {
 }
 
 func (p *Datagrams) cancel(target takt.Token, kind uint8) (takt.Token, error) {
-	tok, err := submitBackendOpConcrete(p.runtime.backend, CancelOp{Target: target})
+	tok, err := p.runtime.submitCancel(target)
 	if err != nil {
 		return 0, err
 	}

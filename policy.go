@@ -179,8 +179,7 @@ func (p *Policy[S]) policyState() *policyState {
 
 func (p *Policy[S]) admit(a Admission) (Endpoint, error) {
 	if p.options.Filter != nil && !p.options.Filter(a) {
-		p.state.increment(&p.state.counts.Rejected)
-		p.state.observe(Endpoint{}, RejectedObservation, 1)
+		p.state.reject(Endpoint{})
 		return Endpoint{}, ErrAdmission
 	}
 	count, limit := p.state.inbound, p.options.Inbound
@@ -188,8 +187,7 @@ func (p *Policy[S]) admit(a Admission) (Endpoint, error) {
 		count, limit = p.state.outbound, p.options.Outbound
 	}
 	if count >= limit || p.state.free < 0 {
-		p.state.increment(&p.state.counts.Rejected)
-		p.state.observe(Endpoint{}, RejectedObservation, 1)
+		p.state.reject(Endpoint{})
 		return Endpoint{}, ErrWouldBlock
 	}
 	i := p.state.free
@@ -198,6 +196,7 @@ func (p *Policy[S]) admit(a Admission) (Endpoint, error) {
 	s.generation++
 	// Exhausted generations permanently retire the slot instead of aliasing.
 	if s.generation == 0 {
+		p.state.reject(Endpoint{})
 		return Endpoint{}, ErrWouldBlock
 	}
 	s.life = policyVacant.Step(policyReserve)
@@ -327,11 +326,12 @@ func (p *Policy[S]) progress(e Endpoint, now time.Time) {
 	}
 }
 
-// Reserve atomically charges ordinary resource capacity. Failure leaves the
-// caller's resources and ledger unchanged. The returned ticket is affine by
-// caller contract: return it exactly once after the corresponding use ends.
-// Amounts must be nonnegative. Capacity pressure returns ErrWouldBlock without
-// a ticket; the caller may retry after resources are returned.
+// Reserve charges ordinary capacity and returns a ticket on success. Return
+// the ticket once after the corresponding use ends. A failed call issues no
+// ticket and makes no charge for the requested amount. Deadline expiry stops
+// the endpoint and can run callbacks that return earlier reservations before
+// Reserve returns. Amounts must be nonnegative. On ErrWouldBlock, the caller
+// may retry after resources are returned.
 func (p *Policy[S]) Reserve(e Endpoint, amount Resources) (Reservation, error) {
 	return p.state.reserve(e, amount, false)
 }
@@ -390,4 +390,14 @@ func (r *Runtime) policyEligibility(conn Conn) error {
 		return ErrDeadline
 	}
 	return nil
+}
+
+// A deadline observed while submitting for a published endpoint belongs to
+// its policy. Stop that admission before its error handler can reenter.
+func (r *Runtime) stopExpiredEndpoint(conn Conn, err error) bool {
+	if err != ErrDeadline {
+		return false
+	}
+	e, live := r.Endpoint(conn)
+	return live && e.owner.abort(e, err)
 }

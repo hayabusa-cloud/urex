@@ -47,7 +47,7 @@ func TestRuntimeSendReentrantCompletionRetainsSuccessor(t *testing.T) {
 			}
 			rt.cancelStarter = func(takt.Token) (takt.Token, error) { return 3, nil }
 			owner := &EffHandler{}
-			first, err := rt.sendForEff(owner, conn, []byte("first"))
+			first, err, _ := rt.send(conn, []byte("first"), owner)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -56,7 +56,7 @@ func TestRuntimeSendReentrantCompletionRetainsSuccessor(t *testing.T) {
 				if rt.writtenCompletion != (sendCompletionIdentity{handler: owner, receipt: first}) {
 					t.Fatal("retirement changed the completing receipt")
 				}
-				second, err = rt.sendForEff(owner, conn, []byte("second"))
+				second, err, _ = rt.send(conn, []byte("second"), owner)
 				if err != nil {
 					t.Fatal(err)
 				}

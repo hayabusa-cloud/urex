@@ -15,8 +15,10 @@ import (
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/framer"
+	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
 )
@@ -41,6 +43,46 @@ func newLifetimeRuntime(t *testing.T, h urex.Handler) *urex.Runtime {
 		t.Fatal(err)
 	}
 	return rt
+}
+
+func TestRuntimeCancellationWithFullContextPool(t *testing.T) {
+	armListeners := func(t *testing.T, rt *urex.Runtime, n int) {
+		t.Helper()
+		for range n {
+			if err := rt.Listen("tcp4", "127.0.0.1:0"); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Poll(); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
+				t.Fatal(err)
+			}
+		}
+		if spare := rt.Ring().ExtSQE(); spare != nil {
+			rt.Ring().PutExtSQE(spare)
+			t.Fatal("expected all ordinary request contexts to be in use")
+		}
+	}
+	t.Run("listener shutdown", func(t *testing.T) {
+		rt := newLifetimeRuntime(t, nil)
+		armListeners(t, rt, uring.EntriesPico)
+		if err := rt.Shutdown(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Poll(); !errors.Is(err, urex.ErrClosed) {
+			t.Fatalf("poll after shutdown: %v", err)
+		}
+	})
+	t.Run("packet retirement while serving", func(t *testing.T) {
+		rt, packets, _, _ := packetFixture(t, "udp4", urex.DatagramOptions{Receives: 1, Records: 1, MaxPacket: 64})
+		armListeners(t, rt, uring.EntriesPico-1)
+		packets.Close()
+		pollLifetimeUntil(t, rt, packets.Retired)
+		// The retired packet target funds another ordinary listener. The same
+		// private cancellation context must now be available to the runtime.
+		armListeners(t, rt, 1)
+		if err := rt.Shutdown(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func lifetimePeer(t *testing.T) net.Listener {
@@ -78,6 +120,49 @@ func pollLifetimeUntil(t *testing.T, rt *urex.Runtime, ready func() bool) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestCloseReturnFromDisconnect(t *testing.T) {
+	peer := lifetimePeer(t)
+	var rt *urex.Runtime
+	var repeated, closed, returned bool
+	mux := new(urex.ServeMux)
+	mux.OnConnect(func(_ context.Context, conn urex.Conn) {
+		// The connect has completed and the first receive has yet to start.
+		if err := rt.Close(conn); err != nil {
+			t.Fatal(err)
+		}
+		if !closed {
+			t.Fatal("initiating Close returned before HandleClose")
+		}
+		returned = true
+	})
+	mux.OnDisconnect(func(_ context.Context, conn urex.Conn) {
+		if err := rt.Close(conn); err != nil {
+			t.Fatal(err)
+		}
+		fd := iofd.NewFD(int(conn))
+		if _, err := sock.GetPeername(&fd); err != nil {
+			t.Fatalf("descriptor at repeated Close return: %v", err)
+		}
+		repeated = true
+	})
+	mux.OnClose(func(_ context.Context, raw int32) {
+		if !repeated || closed {
+			t.Fatal("unexpected HandleClose order")
+		}
+		fd := iofd.NewFD(int(raw))
+		if _, err := sock.GetPeername(&fd); err != sock.ErrClosed {
+			t.Fatalf("descriptor at HandleClose: got %v, want ErrClosed", err)
+		}
+		closed = true
+	})
+	mux.OnError(func(_ context.Context, err error) { t.Error(err) })
+	rt = newLifetimeRuntime(t, mux)
+	if _, err := rt.Connect("tcp4", peer.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	pollLifetimeUntil(t, rt, func() bool { return returned })
 }
 
 func replaceLifetimeConn(t *testing.T, rt *urex.Runtime, conn urex.Conn, peer net.Listener) urex.Conn {
@@ -373,6 +458,50 @@ func TestDataCallbacksPreserveReplacement(t *testing.T) {
 				t.Fatalf("delivered %d stale data events", delivered)
 			}
 			requireLiveReplacement(t, rt, replacement)
+		})
+	}
+}
+
+func TestRawReadRange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		slots int
+	}{{"owned", 0}, {"pooled", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []byte
+			mux := new(urex.ServeMux)
+			mux.OnData(func(_ context.Context, _ urex.Conn, b []byte) {
+				if len(b) != cap(b) {
+					t.Fatalf("callback length %d, capacity %d", len(b), cap(b))
+				}
+				got = append(got, b...)
+			})
+			opts := urex.DefaultRuntimeOptions()
+			opts.MaxConnections = tc.slots
+			opts.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18 }}
+			rt, err := urex.NewRuntime(mux, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := rt.Shutdown(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := rt.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			peer := lifetimeClient(t, rt)
+			for _, payload := range []string{"A", "bc"} {
+				got = got[:0]
+				if n, err := peer.Write([]byte(payload)); err != nil || n != len(payload) {
+					t.Fatal(n, err)
+				}
+				pollLifetimeUntil(t, rt, func() bool { return len(got) >= len(payload) })
+				if string(got) != payload {
+					t.Fatalf("read %q, want %q", got, payload)
+				}
+			}
 		})
 	}
 }

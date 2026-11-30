@@ -9,13 +9,103 @@ package urex_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
 )
+
+func TestRuntimeShutdownClosesQueuedAccepts(t *testing.T) {
+	for _, profile := range []string{"default", "policy"} {
+		for _, stop := range []struct {
+			when     string
+			admitted int
+		}{{"direct", 0}, {"first-accept", 1}} {
+			t.Run(profile+"/"+stop.when, func(t *testing.T) {
+				var clients [2]net.Conn
+				var rt *urex.Runtime
+				var policy urex.RuntimePolicy
+				filtered, accepted, disconnected, closed, stopped := 0, 0, 0, 0, 0
+				if profile == "policy" {
+					p, err := urex.NewPolicy(urex.PolicyOptions[int]{
+						Residents: len(clients), Inbound: len(clients),
+						Filter: func(urex.Admission) bool { filtered++; return true },
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					policy = p
+				}
+				h := new(urex.ServeMux)
+				h.OnAccept(func(context.Context, urex.Conn, urex.Listener) {
+					accepted++
+					if stop.when == "first-accept" && accepted == 1 {
+						if err := rt.Shutdown(); !errors.Is(err, urex.ErrWouldBlock) {
+							t.Errorf("Shutdown from HandleAccept = %v, want ErrWouldBlock", err)
+						}
+					}
+				})
+				h.OnDisconnect(func(context.Context, urex.Conn) { disconnected++ })
+				h.OnClose(func(context.Context, int32) { closed++ })
+				h.OnStop(func(context.Context) { stopped++ })
+				h.OnError(func(_ context.Context, err error) { t.Errorf("runtime error: %v", err) })
+				rt = policyRuntime(t, policy, h, true)
+				addr := attachRuntimeListener(t, rt)
+				for i := range clients {
+					client, err := net.DialTimeout("tcp4", addr, time.Second)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { client.Close() })
+					clients[i] = client
+				}
+				// Only accepts are armed. Drive submissions without consuming either
+				// completion so shutdown must settle both accepted descriptors.
+				ring := rt.Ring()
+				deadline := time.Now().Add(2 * time.Second)
+				for ring.CQPending() < len(clients) {
+					if _, err := ring.WaitExtended(nil); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
+						t.Fatal(err)
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("queued %d of %d accepts", ring.CQPending(), len(clients))
+					}
+				}
+				if stop.when == "direct" {
+					if err := rt.Shutdown(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					pollLifetimeUntil(t, rt, func() bool { return stopped != 0 })
+				}
+				if accepted != stop.admitted || disconnected != stop.admitted || closed != stop.admitted || stopped != 1 {
+					t.Errorf("accept/disconnect/close/stop = %d/%d/%d/%d, want %d/%d/%d/1",
+						accepted, disconnected, closed, stopped, stop.admitted, stop.admitted, stop.admitted)
+				}
+				if profile == "policy" && filtered != stop.admitted {
+					t.Errorf("policy saw %d admissions, want %d", filtered, stop.admitted)
+				}
+				for _, client := range clients {
+					if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					var b [1]byte
+					if n, err := client.Read(b[:]); n != 0 || err != io.EOF {
+						t.Errorf("peer read = (%d, %v), want (0, EOF)", n, err)
+					}
+				}
+				if err := rt.Poll(); !errors.Is(err, urex.ErrClosed) {
+					t.Errorf("Poll after shutdown = %v, want ErrClosed", err)
+				}
+			})
+		}
+	}
+}
 
 func TestRuntimeListenDefersCallbackShutdown(t *testing.T) {
 	for _, entry := range []string{"Listen", "ListenFD"} {

@@ -165,17 +165,13 @@ func TestRunIgnoresWouldBlockUntilContextCancel(t *testing.T) {
 }
 
 func TestListenAndServeReportsListenSetupError(t *testing.T) {
-	probe, err := urex.NewRuntime(urex.NoopHandler{}, urex.DefaultRuntimeOptions())
-	if err != nil {
-		t.Skipf("NewRuntime unavailable: %v", err)
-	}
-	probe.Stop()
-
 	handler := &listenSetupStopHandler{}
-
-	err = urex.ListenAndServe(context.Background(), "bad-network", "127.0.0.1:0", handler)
-	if err == nil {
-		t.Fatal("ListenAndServe setup err = nil, want error")
+	err := urex.ListenAndServe(context.Background(), "bad-network", "127.0.0.1:0", handler)
+	if !errors.Is(err, net.UnknownNetworkError("bad-network")) {
+		if !handler.stopped && (errors.Is(err, uring.ErrPermission) || errors.Is(err, uring.ErrNotSupported) || errors.Is(err, iofd.ErrNoMemory)) {
+			t.Skipf("default ring unavailable: %v", err)
+		}
+		t.Fatalf("ListenAndServe setup error = %v, want unknown network", err)
 	}
 	if !handler.stopped {
 		t.Fatal("ListenAndServe setup error did not stop runtime")

@@ -68,7 +68,8 @@ var (
 
 	// ErrSendQueueFull indicates that a send was rejected before its data was
 	// copied because accepting it would exceed a per-connection queue bound.
-	// The caller retains ownership and may retry after write progress.
+	// The caller retains ownership. A payload within the byte limit can be
+	// retried after HandleWritten. A larger payload can never fit.
 	ErrSendQueueFull = errors.New("urex: send queue full")
 
 	// ErrEffPendingDataFull indicates that an effect protocol remained

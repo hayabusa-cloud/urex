@@ -30,8 +30,8 @@ type ConnectHandler interface {
 }
 
 // DataHandler handles received data on a connection.
-// HandleData receives a runtime-owned view; handlers and middleware must not
-// retain references beyond the handler call.
+// HandleData borrows exactly the received bytes. Length and capacity both end
+// at the completed byte count. The view is valid only during the callback.
 type DataHandler interface {
 	HandleData(ctx context.Context, conn Conn, data []byte)
 }
@@ -71,7 +71,12 @@ type TickedHandler interface {
 	HandleTicked(ctx context.Context, id int, at time.Time) bool
 }
 
-// ErrorHandler handles runtime errors.
+// ErrorHandler handles runtime errors. HandleError receives the cause. Connection
+// lifecycle callbacks identify the affected Conn. On an established connection
+// with the default raw handler, a terminal I/O error is reported before
+// disconnection. A [Runtime.Send] to that connection can still be accepted
+// during HandleError. With a bound policy, terminal I/O failure stops ordinary
+// endpoint admission before HandleError.
 type ErrorHandler interface {
 	HandleError(ctx context.Context, err error)
 }

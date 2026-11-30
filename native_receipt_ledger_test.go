@@ -1,0 +1,545 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package urex
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"code.hybscloud.com/framer"
+	"code.hybscloud.com/takt"
+	"code.hybscloud.com/uring"
+)
+
+// FramedQueueBlocksForTest snapshots the physical blocks of live receipts.
+// The returned reader observes the same resident's reusable IDs in push order.
+func FramedQueueBlocksForTest(f *Framed, e Endpoint, receipts []Receipt) ([][]int, func() []int) {
+	c := &f.conns[e.slot]
+	blocks := make([][]int, len(receipts))
+	for i, receipt := range receipts {
+		r := &c.records[receipt.slot]
+		blocks[i] = slices.Clone(r.blocks[:r.count])
+	}
+	return blocks, func() []int { return slices.Clone(c.free[:c.freeN]) }
+}
+
+func TestFramedCommitPrefix(t *testing.T) {
+	f, p, e := nativeStateOptions(t, FramedOptions{Residents: 1, Blocks: 2, Records: 3})
+	c := &f.conns[e.slot]
+	initial := p.state.used
+	// Every legal committed length and every attainable original block count.
+	for blocks, size := range []int{0, 8192, 16384} {
+		for length := 0; length <= size; length++ {
+			d, err := f.Borrow(e, size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := d.Commit(length)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &c.records[rec.slot]
+			header := []byte{byte(length)}
+			if length >= 254 {
+				header = []byte{254, byte(length >> 8), byte(length)}
+			}
+			if r.length != length || !slices.Equal(header, r.header[:r.headerLen]) ||
+				r.count != blocks || c.freeN != 2-blocks || p.state.used.Blocks != initial.Blocks+blocks {
+				t.Fatalf("borrow %d, commit %d: header %x, length %d, held %d, free %d, charged %d",
+					size, length, r.header[:r.headerLen], r.length, r.count, c.freeN, p.state.used.Blocks-initial.Blocks)
+			}
+			if err := rec.Return(); err != nil || p.state.used != initial {
+				t.Fatalf("return after commit %d from %d: %v, used %+v", length, size, err, p.state.used)
+			}
+		}
+	}
+	// These three records have the same wire header. The caller can still
+	// distinguish their original sizes using ordinary one-block borrows.
+	for blocks, size := range []int{0, 8192, 16384} {
+		d, err := f.Borrow(e, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Commit(size + 1); err != ErrInvalidParam {
+			t.Fatalf("oversized commit: %v", err)
+		}
+		rec, err := d.Commit(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Commit(0); err != ErrClosed {
+			t.Fatalf("sealed draft: %v", err)
+		}
+		var probes []Draft
+		for range 2 - blocks {
+			other, err := f.Borrow(e, 1)
+			if err != nil {
+				t.Fatalf("borrow after zero-byte commit from %d: %v", size, err)
+			}
+			probes = append(probes, other)
+		}
+		if _, err := f.Borrow(e, 1); err != ErrWouldBlock {
+			t.Fatalf("exhausted output backing: %v", err)
+		}
+		for _, other := range probes {
+			if err := other.Abort(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rec.Return(); err != nil || p.state.used != initial {
+			t.Fatalf("return after capacity probe: %v, used %+v", err, p.state.used)
+		}
+	}
+}
+
+func TestFramedPreparationStorage(t *testing.T) {
+	const top = ^uint64(0)
+	for _, cut := range []string{"prepared", "ordinary-pressure", "control-pressure", "ordinary-wrap", "control-wrap"} {
+		t.Run(cut, func(t *testing.T) {
+			p, err := NewPolicy(PolicyOptions[int]{Residents: 1, Inbound: 1, Reservations: 5, ControlReservations: 2,
+				Budget: Resources{Bytes: 16384, Blocks: 2, Requests: 4}, ControlReserve: Resources{Requests: 2}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := NewFramed(FramedOptions{Residents: 1, Records: 3, Blocks: 2, InputBlocks: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, err := p.admit(Admission{Conn: -1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &p.state
+			i, j := s.ordinaryFree, s.controlFree
+			if i != 4 || j != 1 {
+				t.Fatalf("constructor heads ordinary=%d control=%d", i, j)
+			}
+			ordinary, control := s.claims[i], s.claims[j]
+			switch cut {
+			case "ordinary-pressure":
+				s.budget.Bytes--
+			case "control-pressure":
+				s.controlReserve.Requests--
+				s.claims[i].generation = top - 1
+			case "ordinary-wrap":
+				s.claims[i].generation = top
+			case "control-wrap":
+				s.claims[j].generation = top
+			}
+			err = f.prepare(e)
+			c := &f.conns[e.slot]
+			if cut == "prepared" {
+				backing := Resources{Bytes: 16384, Blocks: 2, Requests: 2}
+				if err != nil || c.endpoint != e || c.inputCharge != (Reservation{s, i, 1}) ||
+					c.controlCharge != (Reservation{s, j, 1}) || s.used != backing || s.controlUsed != (Resources{Requests: 2}) ||
+					s.slots[e.slot].claims != 2 || c.record != 0 || c.head != -1 || c.tail != -1 || c.loans != 0 ||
+					c.freeN != 2 || !slices.Equal(c.free, []int{0, 1}) {
+					t.Fatalf("prepared endpoint, reservations or empty queue differ: %v", err)
+				}
+				for k, record := range c.records {
+					next := k + 1
+					if next == len(c.records) {
+						next = -1
+					}
+					if record != (frameRecord{next: next}) {
+						t.Fatalf("cold record %d differs", k)
+					}
+				}
+				return
+			}
+			if err != ErrWouldBlock || c.endpoint != (Endpoint{}) || s.used != (Resources{}) ||
+				s.controlUsed != (Resources{}) || s.slots[e.slot].claims != 0 {
+				t.Fatalf("refusal published a resident or retained charges: %v", err)
+			}
+			ordinaryHead, controlHead := i, j
+			switch cut {
+			case "control-pressure":
+				ordinary.generation = top
+			case "ordinary-wrap":
+				ordinaryHead = ordinary.next
+			case "control-wrap":
+				ordinary.generation = 1
+				controlHead = control.next
+			}
+			if s.ordinaryFree != ordinaryHead || s.controlFree != controlHead || s.claims[i] != ordinary || s.claims[j] != control {
+				t.Fatalf("refusal changed the wrong head or generation: ordinary=%+v control=%+v", s.claims[i], s.claims[j])
+			}
+			if cut == "control-pressure" {
+				// The ordinary budget was fully restored. Its returned head has one fewer incarnation.
+				if _, err := p.Reserve(e, Resources{}); err != ErrWouldBlock || s.ordinaryFree != ordinary.next {
+					t.Fatalf("last generation should quarantine the returned head: %v", err)
+				}
+				res, err := p.Reserve(e, Resources{})
+				if err != nil || res.slot != ordinary.next || res.Return() != nil {
+					t.Fatalf("next ordinary head was unavailable: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestReturnedReceiptHidesQueueSuccessor(t *testing.T) {
+	type observation struct {
+		returned                           frameRecord
+		recordFree, ordinaryFree, ctrlFree int
+		pins                               int
+		used, control                      Resources
+	}
+	var previous observation
+	var previousClaims []policyClaim
+	for _, sendSecond := range []bool{false, true} {
+		var loans [2]InputLoan
+		f, p, e := nativeStateOptions(t, FramedOptions{Residents: 1, Records: 2, OnChunk: func(_ Endpoint, chunk InputChunk) {
+			for i := range loans {
+				var err error
+				if loans[i], err = chunk.Retain(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}})
+		feedAssembly(t, f, e, []byte{1, 'x'}, 2)
+		first := queueNativeByte(t, f, e)
+		draft, err := f.Borrow(e, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := draft.Commit(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sendSecond {
+			if _, err := f.TrySend(e, second); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &f.conns[e.slot]
+		var notified []int
+		f.options.OnReceipt = func(r Receipt) {
+			notified = append(notified, r.slot)
+			if err := r.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if r != first {
+				return
+			}
+			seen := observation{c.records[r.slot], c.record, p.state.ordinaryFree, p.state.controlFree,
+				c.loans, p.state.used, p.state.controlUsed}
+			claims := slices.Clone(p.state.claims)
+			for i := range claims {
+				if claims[i].live && claims[i].endpoint != e {
+					t.Fatal("live claim refers to another endpoint")
+				}
+				claims[i].endpoint.owner = nil // compare the two owner-local heaps up to owner identity
+			}
+			if sendSecond && (seen != previous || !slices.Equal(claims, previousClaims)) {
+				t.Fatal("the returned record or allocator distinguished the two send queues")
+			}
+			previous, previousClaims = seen, claims
+		}
+		p.state.stop(e)
+		f.stop(c)
+		want := []int{first.slot}
+		if sendSecond {
+			want = append(want, second.slot)
+		} else if err := second.Return(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(notified, want) || previous.pins != 2 || previous.returned.next != -1 {
+			t.Fatalf("notifications %v, want %v, pins %d, returned link %d", notified, want, previous.pins, previous.returned.next)
+		}
+		f.settled(c)
+		p.state.settle(e)
+		for _, l := range loans {
+			if err := l.Return(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if p.Stats().Residents != 0 || p.Stats().Used != (Resources{}) {
+			t.Fatal("surviving loans failed to settle the endpoint")
+		}
+	}
+}
+
+func receiptOwnerCut(t *testing.T) (*Framed, *Policy[int], Endpoint, Message) {
+	t.Helper()
+	f, p, e := nativeStateOptions(t, FramedOptions{Residents: 1, Blocks: 4, Records: 4, InputBlocks: 4, MaxMessage: 9000, Messages: 1})
+	inbox, err := f.Inbox(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedAssembly(t, f, e, frameBytes(nil), 1)
+	m, err := inbox.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, p, e, m
+}
+
+func TestReceiptReturnsItsBookedReservation(t *testing.T) {
+	f, p, e, m := receiptOwnerCut(t)
+	msg := p.state.claims[f.conns[e.slot].messages[m.slot].charge.slot].amount
+	if msg != (Resources{Records: 1, Spans: 3, Waiters: 1}) {
+		t.Fatalf("held message charge = %+v", msg)
+	}
+	base, control := p.state.used.sub(msg), p.state.controlUsed
+	baseClaims := p.state.slots[e.slot].claims - 1
+	other, err := f.Borrow(e, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherRecord := other.lookup(frameDraft)
+	otherTicket := otherRecord.charge
+	otherAmount := Resources{Bytes: framer.MaxHeaderSize, Records: 1, Spans: 1, Receipts: 1}
+	d, err := f.Borrow(e, 9000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, r := d.lookup(frameDraft)
+	if err := m.Return(); err != nil {
+		t.Fatal(err)
+	}
+	ticket := r.charge
+	amount := Resources{Bytes: 16384 + framer.MaxHeaderSize, Blocks: 2, Records: 1, Spans: 3, Receipts: 1}
+	checkBooked := func() {
+		t.Helper()
+		claim := p.state.claims[ticket.slot]
+		if ticket.owner != &p.state || r.charge != ticket || ticket.slot == otherTicket.slot ||
+			!claim.live || claim.control || claim.endpoint != e ||
+			claim.generation != ticket.generation || claim.amount != amount ||
+			p.state.used != base.add(otherAmount).add(amount) || p.state.controlUsed != control ||
+			p.state.slots[e.slot].claims != baseClaims+2 {
+			t.Fatal("record, ticket and resource counters disagree")
+		}
+	}
+	checkBooked()
+	record, err := d.Commit(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBooked()
+	receipt, err := f.TrySend(e, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receipt.Return(); err != ErrWouldBlock {
+		t.Fatalf("queued receipt returned %v", err)
+	}
+	checkBooked()
+	r.host = true
+	f.written(c, &uring.CQEView{Res: 1})
+	checkBooked()
+	r.host = true
+	f.written(c, &uring.CQEView{Res: int32(r.headerLen + r.length - r.offset)})
+	checkBooked()
+	if err := receipt.Return(); err != nil {
+		t.Fatal(err)
+	}
+	survivor := p.state.claims[otherTicket.slot]
+	if r.charge.owner != nil || p.state.claims[ticket.slot].live || !survivor.live ||
+		survivor.generation != otherTicket.generation || survivor.amount != otherAmount ||
+		p.state.used != base.add(otherAmount) || p.state.controlUsed != control || p.state.slots[e.slot].claims != baseClaims+1 {
+		t.Fatal("return did not debit exactly the selected record")
+	}
+	reused, err := f.Borrow(e, 9000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, current := reused.lookup(frameDraft)
+	if reused.slot != d.slot || reused.generation == d.generation ||
+		current.charge.slot != ticket.slot || current.charge.generation == ticket.generation {
+		t.Fatal("fixture did not reuse both slots with fresh generations")
+	}
+	if receipt.Return() != ErrClosed || ticket.Return() != ErrClosed ||
+		!p.state.claims[current.charge.slot].live || p.state.used != base.add(otherAmount).add(amount) {
+		t.Fatal("a stale alias changed the new reservation")
+	}
+	if reused.Abort() != nil || other.Abort() != nil || p.state.used != base ||
+		p.state.controlUsed != control || p.state.slots[e.slot].claims != baseClaims {
+		t.Fatal("remaining reservations failed to reconcile")
+	}
+}
+
+func TestStoppedReceiptRetiresWithSibling(t *testing.T) {
+	for _, order := range []string{"target-first", "cancel-first"} {
+		t.Run(order, func(t *testing.T) {
+			f, p, e, m := receiptOwnerCut(t)
+			c, rt := &f.conns[e.slot], f.runtime
+			const conn Conn = 7
+			sibling, err := f.Borrow(e, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := f.Borrow(e, 9000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := d.Commit(5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := f.TrySend(e, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Return(); err != nil {
+				t.Fatal(err)
+			}
+			rt.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4)
+			rt.closing = make(map[Conn]struct{})
+			const header, target, control = takt.Token(7), takt.Token(8), takt.Token(9)
+			rt.rememberRoute(header, runtimeRouteSend, int32(conn))
+			c.records[c.head].host = true
+			ctx := context.Background()
+			rt.handleExtCQE(ctx, tokenExtCQE(header, 1, 0))
+			rt.rememberRoute(target, runtimeRouteSend, int32(conn))
+			c.records[c.head].host = true
+			if err := f.reserveMessage(c); err != nil {
+				t.Fatal(err)
+			}
+			rt.cancelStarter = func(takt.Token) (takt.Token, error) { return control, nil }
+			closed := 0
+			rt.closeStarter = func(conn Conn) error {
+				closed++
+				delete(rt.closing, conn)
+				f.settled(c)
+				p.state.settle(e)
+				return nil
+			}
+			if !rt.beginClose(conn) {
+				t.Fatal("close did not start")
+			}
+			if _, err := rt.progressConnClose(ctx, conn); err != nil {
+				t.Fatal(err)
+			}
+			if rt.routes.Len() != 2 || receipt.Return() != ErrWouldBlock {
+				t.Fatal("missing target or cancel")
+			}
+			first, second := tokenExtCQE(target, 2, 0), tokenExtCQE(control, 0, 0)
+			if order == "cancel-first" {
+				first, second = second, first
+			}
+			rt.handleExtCQE(ctx, first)
+			if _, err := rt.progressConnClose(ctx, conn); err != nil || closed != 0 {
+				t.Fatal("premature close", err)
+			}
+			rt.handleExtCQE(ctx, second)
+			if _, err := rt.progressConnClose(ctx, conn); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := receipt.Observe()
+			if closed != 1 || !ok || !got.Done || !got.Released || got.Written != 2 || got.Err != ErrClosed {
+				t.Fatalf("closes=%d, receipt=%+v, present=%t", closed, got, ok)
+			}
+			if err := receipt.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.Borrow(e, 0); err != ErrClosed {
+				t.Fatalf("settled borrow=%v", err)
+			}
+			if receipt.Return() != ErrClosed || p.state.slots[e.slot].claims != 1 {
+				t.Fatal("only sibling should remain")
+			}
+			if err := sibling.Abort(); err != nil || p.Stats().Residents != 0 {
+				t.Fatal("sibling release did not retire the endpoint", err)
+			}
+		})
+	}
+}
+
+func TestReceiptFinalizerSeesReleasedLedger(t *testing.T) {
+	for _, deferred := range []bool{false, true} {
+		f, p, e := nativeState(t)
+		d, err := f.Borrow(e, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, r := d.lookup(frameDraft)
+		ticket := r.charge
+		record, err := d.Commit(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := f.TrySend(e, record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finalized := 0
+		p.options.Finalize = func(*int) {
+			finalized++
+			if p.state.claims[ticket.slot].live || r.phase != 0 || r.charge.owner != nil ||
+				p.state.slots[e.slot].claims != 0 || p.state.used != (Resources{}) || p.state.controlUsed != (Resources{}) {
+				t.Error("finalizer observed outstanding claims or a live receipt")
+			}
+		}
+		r.host = true
+		p.state.stop(e)
+		f.stop(c)
+		if receipt.Return() != ErrWouldBlock || !p.state.claims[ticket.slot].live {
+			t.Fatal("stop debited a pending host target")
+		}
+		f.written(c, &uring.CQEView{Res: 1})
+		f.settled(c)
+		p.state.settle(e)
+		if p.state.slots[e.slot].claims != 1 || finalized != 0 {
+			t.Fatal("a settled endpoint lost its receipt reservation")
+		}
+		f.runtime.dispatchActive = deferred
+		if err := receipt.Return(); err != nil {
+			t.Fatal(err)
+		}
+		if deferred {
+			if finalized != 0 || !p.state.slots[e.slot].queued {
+				t.Fatal("finalization escaped the enclosing dispatch")
+			}
+			f.runtime.dispatchActive = false
+			p.state.finish()
+		}
+		if finalized != 1 || receipt.Return() != ErrClosed || ticket.Return() != ErrClosed || p.Stats().Residents != 0 {
+			t.Fatal("finalization or a repeated return changed the settled ledger")
+		}
+	}
+}
+
+func TestOutputEndPreservesReceiptAndInput(t *testing.T) {
+	f, p, e, m := receiptOwnerCut(t)
+	receipt := queueNativeByte(t, f, e)
+	c := &f.conns[e.slot]
+	before, claims := p.Stats(), p.state.slots[e.slot].claims
+	if err := f.End(e, Output); err != nil {
+		t.Fatal(err)
+	}
+	// Revocation precedes size validation for both an ended and a missing endpoint.
+	for _, endpoint := range []Endpoint{e, {}} {
+		if _, err := f.Borrow(endpoint, -1); err != ErrClosed {
+			t.Fatalf("borrow after revocation = %v", err)
+		}
+	}
+	if p.Stats() != before || p.state.slots[e.slot].claims != claims || receipt.Return() != ErrWouldBlock {
+		t.Fatal("ending output changed a pending receipt or its reservation")
+	}
+	if err := m.Return(); err != nil {
+		t.Fatal(err)
+	}
+	feedAssembly(t, f, e, frameBytes([]byte{'x'}), 2)
+	q, _ := f.Inbox(e)
+	next, err := q.Take()
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageMatches(t, next, []byte{'x'})
+	if err := next.Return(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // one header byte and one payload byte
+		c.records[c.head].host = true
+		f.written(c, &uring.CQEView{Res: 1})
+	}
+	if err := receipt.Return(); err != nil {
+		t.Fatal(err)
+	}
+}

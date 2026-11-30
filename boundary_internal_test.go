@@ -207,6 +207,3 @@ func TestFramerMiddlewareTerminalErrorUsesRuntimeClose(t *testing.T) {
 		t.Fatal("framer state should be cleared after terminal error")
 	}
 }
-
-// Protocol-codec middleware regressions for WebSocket and HTTP/2 now live with
-// their owning packages (zws and zh2). urex no longer ships those codecs.

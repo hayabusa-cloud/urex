@@ -109,7 +109,7 @@ func (m Message) Len() int {
 	return r.length
 }
 
-// Segments returns the number of retained ranges, at most four in this profile.
+// Segments returns the number of retained ranges, at most three in this profile.
 // Empty messages have no segments. It is independent of receive fragmentation.
 func (m Message) Segments() int {
 	_, r := m.lookup()
@@ -127,7 +127,7 @@ func (m Message) Bytes(i int) []byte {
 		return nil
 	}
 	s := r.spans[i]
-	return c.inputs[s.block].data[s.start:s.end:s.end]
+	return c.inputs[s.block].bytes(s.start, s.end)
 }
 
 // Return releases the message and its outstanding capacity once. End all byte

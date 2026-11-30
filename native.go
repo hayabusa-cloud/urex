@@ -41,7 +41,8 @@ type FramedOptions struct {
 	// Messages enables whole-message input and bounds assembling, queued and
 	// consumer-held messages together. InboxSlots bounds only the queue and
 	// defaults to Messages. OnChunk must be nil in this mode. InputBlocks must
-	// cover 1 + Messages*ceil((8191+8+MaxMessage)/8192); zero selects that bound.
+	// cover Messages times the maximum payload spans, 1 + ceil((MaxMessage-1)/8192).
+	// Zero selects that minimum.
 	Messages, InboxSlots int
 	// AssemblyTimeout starts at the first consumed header byte, independently
 	// of fixed and idle deadlines. Zero disables this deadline.
@@ -69,7 +70,6 @@ type framedConn struct {
 	inputs                                   []inputBlock
 	active                                   int
 	receiving                                inputBinding
-	pinned                                   int
 	messages                                 []messageRecord
 	messageFree, assembling, outstanding     int
 	inbox                                    []int
@@ -127,7 +127,7 @@ func NewFramed(o FramedOptions) (*Framed, error) {
 	if o.MaxMessage == 0 {
 		o.MaxMessage = 16384
 	}
-	if o.Messages < 0 || o.Messages > (int(^uint(0)>>1)-1)/4 || o.InboxSlots < 0 || o.AssemblyTimeout < 0 ||
+	if o.Messages < 0 || o.InboxSlots < 0 || o.AssemblyTimeout < 0 ||
 		o.Messages == 0 && (o.InboxSlots != 0 || o.AssemblyTimeout != 0) || o.Messages > 0 && o.OnChunk != nil {
 		return nil, ErrInvalidParam
 	}
@@ -141,7 +141,11 @@ func NewFramed(o FramedOptions) (*Framed, error) {
 		if o.MaxMessage < 1 || o.MaxMessage > 16384 {
 			return nil, ErrInvalidParam
 		}
-		minimum := 1 + o.Messages*inputEnvelope(o.MaxMessage)
+		spans := inputEnvelope(o.MaxMessage)
+		if o.Messages > int(^uint(0)>>1)/spans {
+			return nil, ErrInvalidParam
+		}
+		minimum := o.Messages * spans
 		if o.InputBlocks == 0 {
 			o.InputBlocks = minimum
 		}
@@ -199,7 +203,7 @@ func (f *Framed) prepare(e Endpoint) error {
 	c.decoder, _ = framer.NewDecoder(nil, uint64(f.options.MaxMessage))
 	c.cursor, c.length, c.loans = 0, 0, 0
 	c.active, c.receiving = 0, inputBinding{}
-	c.pinned, c.outstanding, c.inboxHead, c.inboxLength = 0, 0, 0, 0
+	c.outstanding, c.inboxHead, c.inboxLength = 0, 0, 0
 	c.messageFree, c.assembling = 0, -1
 	c.inputErr, c.inputNoticed = nil, false
 	for i := range c.messages {
@@ -475,9 +479,6 @@ func (c InputChunk) Retain() (InputLoan, error) {
 	}
 	state := &c.owner.conns[c.endpoint.slot]
 	state.loans++
-	if state.inputs[c.block].loans == 0 {
-		state.pinned++
-	}
 	state.inputs[c.block].loans++
 	return InputLoan{chunk: c, charge: charge}, nil
 }
@@ -508,9 +509,6 @@ func (l InputLoan) Return() error {
 		return ErrClosed
 	}
 	block.loans--
-	if block.loans == 0 {
-		c.pinned--
-	}
 	c.loans--
 	l.chunk.owner.releaseInput(c)
 	return l.charge.Return()

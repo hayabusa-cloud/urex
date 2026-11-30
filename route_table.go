@@ -23,7 +23,7 @@ type fixedTokenRoute[V any] struct {
 }
 
 // The native profile bounds live targets and their cancellations before
-// activation. Linear probing stays below half capacity; deletion backshifts
+// activation. At most half the slots are live. Deletion backshifts
 // the cluster and cannot accumulate tombstones or allocate during reuse.
 func newBoundedTokenRouteTable[V any](targets int) *tokenRouteTable[V] {
 	n := 8

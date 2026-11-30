@@ -10,9 +10,14 @@ import (
 	"time"
 
 	"code.hybscloud.com/framer"
+	"code.hybscloud.com/iobuf"
 )
 
-func inputEnvelope(length int) int { return (8191 + framer.MaxHeaderSize + length + 8191) / 8192 }
+// The first payload byte can be the last byte of a block. The decoder copies
+// header bytes into its own state, so only the remaining payload needs room.
+func inputEnvelope(length int) int {
+	return 1 + (length+iobuf.BufferSizeMedium-2)/iobuf.BufferSizeMedium
+}
 
 type inputSpan struct {
 	block, start, end int
@@ -21,7 +26,7 @@ type inputSpan struct {
 type messageRecord struct {
 	generation          uint64
 	phase               uint8
-	spans               [4]inputSpan
+	spans               [3]inputSpan
 	count, length, next int
 	started             bool
 	charge              Reservation
@@ -33,9 +38,8 @@ const (
 	messageTaken
 )
 
-// reserveMessage acquires the whole completion envelope before the first
-// header byte. The endpoint already owns the fixed input backing reservation;
-// this reservation assigns its free backing promises and message metadata.
+// reserveMessage books message metadata before the first header byte. Each
+// outstanding message already has its maximum payload backing at admission.
 func (f *Framed) reserveMessage(c *framedConn) error {
 	if len(c.messages) == 0 || c.assembling >= 0 {
 		return nil
@@ -45,14 +49,6 @@ func (f *Framed) reserveMessage(c *framedConn) error {
 		return ErrWouldBlock
 	}
 	spans := inputEnvelope(f.options.MaxMessage)
-	assigned := c.pinned
-	if c.inputs[c.active].loans == 0 {
-		assigned++
-	}
-	if len(c.inputs)-assigned < spans {
-		c.endpoint.owner.observe(c.endpoint, PressureObservation, 1)
-		return ErrWouldBlock
-	}
 	charge, err := c.endpoint.owner.reserve(c.endpoint, Resources{Records: 1, Spans: spans, Waiters: 1}, false)
 	if err != nil {
 		return err
@@ -91,11 +87,8 @@ func (f *Framed) assemble(c *framedConn, chunk framer.Chunk, start int, consumed
 			m.spans[m.count-1].end = end
 		} else {
 			b := &c.inputs[c.active]
-			m.spans[m.count] = inputSpan{c.active, start, end}
+			m.spans[m.count] = inputSpan{block: c.active, start: start, end: end}
 			m.count++
-			if b.loans == 0 {
-				c.pinned++
-			}
 			b.loans++
 			c.loans++
 		}
@@ -117,9 +110,6 @@ func (f *Framed) returnMessage(c *framedConn, i int) {
 	for _, span := range m.spans[:m.count] {
 		b := &c.inputs[span.block]
 		b.loans--
-		if b.loans == 0 {
-			c.pinned--
-		}
 		c.loans--
 	}
 	charge, generation := m.charge, m.generation

@@ -17,6 +17,205 @@ import (
 	"code.hybscloud.com/urex"
 )
 
+func TestNativeEndOwnsDispatch(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		for _, action := range []string{"poll", "shutdown", "stop"} {
+			name := "framed/" + action
+			if raw {
+				name = "stream/" + action
+			}
+			t.Run(name, func(t *testing.T) {
+				var rt *urex.Runtime
+				var endpoint urex.Endpoint
+				inNotice := false
+				notices, stopped := 0, 0
+				h := new(urex.ServeMux)
+				h.OnAccept(func(_ context.Context, c urex.Conn, _ urex.Listener) { endpoint, _ = rt.Endpoint(c) })
+				h.OnError(func(_ context.Context, err error) { t.Errorf("runtime: %v", err) })
+				h.OnStop(func(context.Context) {
+					if inNotice {
+						t.Error("shutdown overtook OnEnd")
+					}
+					stopped++
+				})
+				onEnd := func(_ urex.Endpoint, direction urex.Direction) {
+					if direction != urex.Input {
+						return
+					}
+					inNotice = true
+					notices++
+					if err := rt.Poll(); err != urex.ErrWouldBlock {
+						t.Errorf("OnEnd Poll: %v", err)
+					}
+					switch action {
+					case "shutdown":
+						if err := rt.Shutdown(); err != urex.ErrWouldBlock {
+							t.Errorf("OnEnd Shutdown: %v", err)
+						}
+					case "stop":
+						rt.Stop()
+					}
+					if err := rt.Poll(); err != urex.ErrWouldBlock {
+						t.Errorf("second OnEnd Poll: %v", err)
+					}
+					inNotice = false
+				}
+				var end func(urex.Endpoint, urex.Direction) error
+				if raw {
+					var stream *urex.ByteStream
+					rt, stream = streamFixture(t, urex.ByteStreamOptions{OnEnd: onEnd}, h)
+					end = stream.End
+				} else {
+					var framed *urex.Framed
+					rt, framed, _ = nativeFixture(t, urex.FramedOptions{Residents: 1, OnEnd: onEnd}, h)
+					end = framed.End
+				}
+				lifetimeClient(t, rt)
+				pollLifetimeUntil(t, rt, func() bool { return endpoint != (urex.Endpoint{}) })
+				if err := end(endpoint, urex.Input); err != nil {
+					t.Fatal(err)
+				}
+				wantStopped := 1
+				if action == "poll" {
+					wantStopped = 0
+				}
+				if notices != 1 || stopped != wantStopped {
+					t.Fatalf("notices=%d stopped=%d", notices, stopped)
+				}
+			})
+		}
+	}
+}
+
+func TestPolicyFailureOwnsDispatch(t *testing.T) {
+	for _, trigger := range []string{"check", "deadline", "progress"} {
+		t.Run(trigger, func(t *testing.T) {
+			var rt *urex.Runtime
+			var endpoint urex.Endpoint
+			inError := false
+			reported, stopped, finalized := 0, 0, 0
+			want := urex.ErrDeadline
+			if trigger == "check" {
+				want = urex.ErrPolicyGuard
+			}
+			p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1, Inbound: 1,
+				Rules:    []urex.PolicyRule[int]{{At: urex.ResumeFrontier, Check: func(urex.PolicyView[int]) bool { return false }}},
+				Finalize: func(*int) { finalized++ },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := new(urex.ServeMux)
+			h.OnAccept(func(_ context.Context, c urex.Conn, _ urex.Listener) { endpoint, _ = rt.Endpoint(c) })
+			h.OnError(func(_ context.Context, err error) {
+				if err != want {
+					t.Errorf("runtime: %v", err)
+					return
+				}
+				reported++
+				inError = true
+				if err := rt.Poll(); err != urex.ErrWouldBlock {
+					t.Errorf("HandleError Poll: %v", err)
+				}
+				if err := rt.Shutdown(); err != urex.ErrWouldBlock {
+					t.Errorf("HandleError Shutdown: %v", err)
+				}
+				if finalized != 0 || stopped != 0 {
+					t.Error("shutdown overtook policy failure callback")
+				}
+				inError = false
+			})
+			h.OnStop(func(context.Context) {
+				if inError {
+					t.Error("shutdown reentered policy failure callback")
+				}
+				stopped++
+			})
+			rt = policyRuntime(t, p, h, true)
+			lifetimeClient(t, rt)
+			pollLifetimeUntil(t, rt, func() bool { return endpoint != (urex.Endpoint{}) })
+			if trigger != "check" {
+				if err := p.Deadline(endpoint, time.Now().Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch trigger {
+			case "check":
+				err = p.Check(endpoint, urex.ResumeFrontier)
+			case "deadline":
+				err = p.Deadline(endpoint, time.Now().Add(time.Hour))
+			case "progress":
+				err = p.Progress(endpoint)
+			}
+			if err != want || reported != 1 || finalized != 1 || stopped != 1 || p.Stats().Residents != 0 {
+				t.Fatalf("policy failure: err=%v reported=%d finalized=%d stopped=%d residents=%d", err, reported, finalized, stopped, p.Stats().Residents)
+			}
+		})
+	}
+}
+
+func TestNativeNotificationsPreserveOuterDispatch(t *testing.T) {
+	for _, trigger := range []string{"end", "policy"} {
+		t.Run(trigger, func(t *testing.T) {
+			var rt *urex.Runtime
+			var framed *urex.Framed
+			var policy *urex.Policy[int]
+			inAccept := false
+			stopped, notices := 0, 0
+			stop := func() {
+				notices++
+				if err := rt.Shutdown(); err != urex.ErrWouldBlock {
+					t.Errorf("nested Shutdown: %v", err)
+				}
+			}
+			h := new(urex.ServeMux)
+			h.OnAccept(func(_ context.Context, conn urex.Conn, _ urex.Listener) {
+				inAccept = true
+				e, _ := rt.Endpoint(conn)
+				if trigger == "end" {
+					if err := framed.End(e, urex.Input); err != nil {
+						t.Error(err)
+					}
+				} else if err := policy.Check(e, urex.ResumeFrontier); err != urex.ErrPolicyGuard {
+					t.Errorf("guard: %v", err)
+				}
+				if err := rt.Poll(); err != urex.ErrWouldBlock || stopped != 0 {
+					t.Errorf("outer dispatch lost: poll=%v stopped=%d", err, stopped)
+				}
+				inAccept = false
+			})
+			h.OnError(func(_ context.Context, err error) {
+				if trigger != "policy" || err != urex.ErrPolicyGuard {
+					t.Errorf("runtime: %v", err)
+					return
+				}
+				stop()
+			})
+			h.OnStop(func(context.Context) {
+				if inAccept {
+					t.Error("shutdown overtook accept callback")
+				}
+				stopped++
+			})
+			rt, framed, policy = nativePolicyFixture(t, urex.FramedOptions{Residents: 1,
+				OnEnd: func(_ urex.Endpoint, _ urex.Direction) { stop() },
+			}, h, func(o *urex.PolicyOptions[int]) {
+				o.Rules = []urex.PolicyRule[int]{{At: urex.ResumeFrontier, Check: func(urex.PolicyView[int]) bool { return false }}}
+				o.Finalize = func(*int) {
+					if inAccept {
+						t.Error("retirement overtook accept callback")
+					}
+				}
+			})
+			lifetimeClient(t, rt)
+			pollLifetimeUntil(t, rt, func() bool { return stopped == 1 })
+			if notices != 1 || policy.Stats().Residents != 0 {
+				t.Fatalf("notices=%d residents=%d", notices, policy.Stats().Residents)
+			}
+		})
+	}
+}
+
 func TestFramedSendFailureAtReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
