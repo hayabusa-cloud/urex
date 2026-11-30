@@ -1,0 +1,14 @@
+{
+  "package": "workflow",
+  "name": "Echo",
+  "local": "int",
+  "nodes": [
+    {"op": "receive", "next": 1, "eof": 5},
+    {"op": "length", "max": 8192, "next": 2, "else": 6},
+    {"op": "build", "next": 3},
+    {"op": "send", "next": 4},
+    {"op": "receipt", "next": 0},
+    {"op": "end"},
+    {"op": "abort"}
+  ]
+}
