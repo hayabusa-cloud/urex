@@ -239,6 +239,15 @@ resumeRecv(borrowed(data_view))
 queueWhileWaiting(data_view, non_receive_effect)
   -> enqueue_bounded(copy(data_view))
   -> drain_in_arrival_order_when_receive_authority_returns
+
+stepEffects(cc, kont.Throw[ProtocolError](pe)) where pe.Conn = cc.Conn
+  -> report(&pe) -> discard(cc.suspension) -> beginClose(cc.Conn)
+
+stepEffects(cc, kont.Throw[ProtocolError](pe)) where pe.Conn != cc.Conn
+  -> report(ErrConnectionAffinity) -> discard(cc.suspension) -> beginClose(cc.Conn)
+
+stepEffects(cc, op) where op not in {SendDataOp, RecvDataOp, CloseConnOp, kont.Throw[ProtocolError]}
+  -> report(ErrUnsupportedEffect) -> discard(cc.suspension) -> beginClose(cc.Conn)
 ```
 
 ## Preservation

@@ -14,7 +14,7 @@ In a second terminal, send the bytes `07 35`. OpenBSD netcat’s `-N` closes the
 printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 ```
 
-The client prints `07 ca` and the server exits. Running the command without `-listen` just constructs the handler.
+The client prints `07 ca` and the server exits. The server allows one minute from startup for the exchange and exits with an error if it has not finished by then. Running the command without `-listen` just constructs the handler.
 
 ## Follow one reply
 

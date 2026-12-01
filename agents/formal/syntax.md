@@ -11,7 +11,7 @@ tau_urex ::=
   | ConnContext | RuntimeWorld | Token
   | RouteGeneration | RouteID | RuntimeRouteEntry
   | Result | Completion | CQEResult | StreamCompletion[CQEResult]
-  | ReqExpr[ConnContext] | RuleExpr[ConnContext]
+  | ReqExpr[ConnContext] | RuleExpr[ConnContext] | ProtocolError
   | Eff[A] | Expr[A] | Endpoint | SuspensionView[ConnContext,A]
   | R[kappa] | Shadow[kappa]
 
@@ -49,6 +49,7 @@ connection_effect_Delta ::=
     SendDataOp
   | RecvDataOp
   | CloseConnOp
+  | kont.Throw[ProtocolError]
 
 connection_acquisition_effect_Delta ::=
     DialOp
@@ -73,7 +74,7 @@ Delta_urex =
 
 `PollRemoveOp` is an exported low-level operation. Its target is the original poll request’s `user_data` token. File-descriptor cancellation uses a separate operation.
 
-The connection-scoped bridge accepts effects for its ambient `ConnContext.Conn`. Dial and accept acquire connections and require a different interpreter.
+Started on `HandleAccept`, the connection-scoped bridge accepts `SendDataOp`, `RecvDataOp`, `CloseConnOp`, and `ThrowProtocol` (`kont.Throw[ProtocolError]`) for its ambient `ConnContext.Conn`. Dial and accept acquire connections and require a different interpreter.
 
 ## Context and Observation Forms
 

@@ -11,7 +11,7 @@ Select an [execution surface](surfaces/INDEX.md) first. Add a protocol, computat
 | `takt` | Abstract execution contracts | Token correlation, polling and independent stream-result/frontier evidence |
 | `urex` | Concrete execution and resource lifetime | Selected surface's admission, completion, waiting and retirement contracts |
 
-Evaluate a changing guard when its protected action runs. After disposing of a suspension, the owner still services any accepted I/O. `sess.Send` and `sess.Recv` exchange values between endpoints. The protocol must map them to socket bytes. `EffHandler` and `EffMiddleware` interpret send, receive, and close on the ambient connection. Dial and accept require acquisition authority.
+Evaluate a changing guard when its protected action runs. After disposing of a suspension, the owner still services any accepted I/O. `sess.Send` and `sess.Recv` exchange values between endpoints. The protocol must map them to socket bytes. Started on accept, `EffHandler` and `EffMiddleware` interpret send, receive, close, and `ThrowProtocol` on the ambient connection. Dial and accept require acquisition authority.
 
 The [native workflow emitter](../examples/workflow/README.md) accepts a finite set of Inbox and Framed operations. Arbitrary `kont` closures and `sess` protocols require their own interpreters. The generated program counter selects the cleanup call because all paths reaching an instruction agree on which kind of handle the frame owns. `Step` checks eligibility before ordinary work and continues mandatory cleanup after eligibility ends. A receipt return still checks current provider readiness. [Workflow contract](../spec/workflow.md)
 

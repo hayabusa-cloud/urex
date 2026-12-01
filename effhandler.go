@@ -21,12 +21,12 @@ import (
 const DefaultEffPendingDataLimit = 1 << 20
 
 // EffHandler bridges kont algebraic effects with the urex event loop.
-// Each connection maintains a [ConnSuspensionView], a contextualized
+// Each accepted connection maintains a [ConnSuspensionView], a contextualized
 // [kont.Suspension] paired with ambient [ConnContext] via [cove], that
 // is advanced when data arrives. The computation yields [SendDataOp],
-// [RecvDataOp], [CloseConnOp], and related operations. EffHandler interprets these
-// effects by delegating to the [Runtime] and resumes the continuation
-// when the I/O completes.
+// [RecvDataOp], and [CloseConnOp], which EffHandler delegates to the [Runtime]
+// and resumes when the I/O completes. The computation may abort with
+// [ThrowProtocol].
 // Normal protocol completion closes the original connection if it is still
 // live. A close completion may finish its pure tail; any residual effect is
 // discarded with [ErrClosed]. Cleanup never closes a replacement that reuses
@@ -518,7 +518,7 @@ func (h *EffHandler) stepEffects(ctx context.Context, cc *connCont) {
 			h.abort(ctx, cc, &pe, pe.Conn, true)
 			return
 		default:
-			h.abort(ctx, cc, ErrUnsupportedEffect, 0, false)
+			h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ctx.Conn, true)
 			return
 		}
 	}
@@ -587,10 +587,10 @@ func (h *EffHandler) rejectCrossConnectionAcquisition(ctx context.Context, cc *c
 	h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ctx.Conn, true)
 }
 
-// EffMiddleware creates a [Middleware] that runs a kont.Eff protocol per
-// connection, intercepting data and written events while forwarding other
-// events to the next handler. If rt is nil during setup, [NewRuntime] binds
-// the middleware automatically when the final handler graph is installed.
+// EffMiddleware creates a [Middleware] that runs a kont.Eff protocol for each
+// accepted connection, intercepting data and written events while forwarding
+// other events to the next handler. If rt is nil during setup, [NewRuntime]
+// binds the middleware automatically when the final handler graph is installed.
 func EffMiddleware(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) Middleware {
 	return func(next Handler) Handler {
 		return &effMiddlewareHandler{

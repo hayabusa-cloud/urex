@@ -39,9 +39,12 @@ var (
 	// [StreamBackend].
 	ErrMore = iox.ErrMore
 
-	// ErrInvalidParam indicates an invalid parameter was passed to an io_uring
-	// operation. Returned by [Runtime.Send] when the data slice is empty and by
-	// [Runtime.RegisterTimer] when the interval is not positive.
+	// ErrInvalidParam indicates an invalid parameter or unsupported option
+	// combination. Returned by [NewRuntime] for invalid Policy, Framed, or
+	// Stream bindings, by [Runtime.Listen] and [Runtime.ListenFD] for a second
+	// listener on Framed or ByteStream, by [Runtime.Send] when the data slice
+	// is empty, and by [Runtime.RegisterTimer] when the interval is not
+	// positive or Framed or ByteStream is active.
 	ErrInvalidParam = uring.ErrInvalidParam
 
 	// ErrClosed indicates that the runtime or connection no longer accepts work.

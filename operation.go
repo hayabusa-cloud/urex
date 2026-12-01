@@ -39,56 +39,71 @@ type ConnectOp struct {
 }
 
 // ReadOp reads from a file descriptor into a buffer.
-// Caller must keep Buf valid until the completion callback fires.
+// Caller must keep Buf valid until the target completion is observed.
+//
+// For seekable files, offset zero selects absolute file offset zero, a positive
+// offset selects that absolute position, and -1 uses and advances the file's
+// current position. Values below -1 fail submission with [ErrInvalidParam].
+// Caller must let one -1 operation on a file complete before submitting the
+// next; overlapping ones start at an unspecified position.
 type ReadOp struct {
-	FD  int32
-	Buf []byte
+	FD     int32
+	Buf    []byte
+	Offset int64
 }
 
 // WriteOp writes a buffer to a file descriptor.
-// Caller must keep Buf valid until the completion callback fires.
+// Caller must keep Buf valid until the target completion is observed.
+// Offset follows the [ReadOp] rules.
 type WriteOp struct {
-	FD  int32
-	Buf []byte
+	FD     int32
+	Buf    []byte
+	Offset int64
 }
 
-// ReadVOp performs vectored read from a file descriptor.
-// Caller must keep IOVs and their backing buffers valid until the completion
-// callback fires.
+// ReadVOp performs vectored read from a file descriptor, starting at file
+// offset zero.
+// Caller must keep IOVs and their backing buffers valid until the target
+// completion is observed.
 type ReadVOp struct {
 	FD   int32
 	IOVs [][]byte
 }
 
-// WriteVOp performs vectored write to a file descriptor.
-// Caller must keep IOVs and their backing buffers valid until the completion
-// callback fires.
+// WriteVOp performs vectored write to a file descriptor, starting at file
+// offset zero.
+// Caller must keep IOVs and their backing buffers valid until the target
+// completion is observed.
 type WriteVOp struct {
 	FD   int32
 	IOVs [][]byte
 }
 
 // ReadFixedOp reads using a registered buffer at the given index.
-// The registered buffer table must remain valid until the completion callback
-// fires.
+// The registered buffer table must remain valid until the target completion is
+// observed.
+// Offset follows the [ReadOp] rules.
 type ReadFixedOp struct {
 	FD       int32
 	BufIndex int
+	Offset   int64
 }
 
 // WriteFixedOp writes from a registered buffer at the given index.
-// The registered buffer table must remain valid until the completion callback
-// fires.
+// The registered buffer table must remain valid until the target completion is
+// observed.
+// Offset follows the [ReadOp] rules.
 type WriteFixedOp struct {
 	FD       int32
 	BufIndex int
 	N        int
+	Offset   int64
 }
 
 // ReceiveOp receives data from a socket via the low-level uring receive path.
 // If Buf is non-nil, it follows the underlying uring.Receive wrapper semantics:
-// MSG_WAITALL is used and caller must keep Buf valid until the completion
-// callback fires.
+// MSG_WAITALL is used and caller must keep Buf valid until the target
+// completion is observed.
 // If Buf is nil, buffer selection from the kernel-provided buffer ring is used.
 type ReceiveOp struct {
 	FD  int32
@@ -107,7 +122,7 @@ type ReceiveMultiShotOp struct {
 }
 
 // SendOp sends data to a socket via the low-level uring send path.
-// Caller must keep Buf valid until the completion callback fires.
+// Caller must keep Buf valid until the target completion is observed.
 type SendOp struct {
 	FD  int32
 	Buf []byte
@@ -235,11 +250,19 @@ func (op ConnectOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 }
 
 func (op ReadOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.Read(ctx.WithFD(iofd.FD(op.FD)), op.Buf)
+	ctx = ctx.WithFD(iofd.FD(op.FD))
+	if op.Offset == 0 {
+		return ring.Read(ctx, op.Buf)
+	}
+	return ring.Read(ctx, op.Buf, uring.WithOffset(op.Offset))
 }
 
 func (op WriteOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.Write(ctx.WithFD(iofd.FD(op.FD)), op.Buf)
+	ctx = ctx.WithFD(iofd.FD(op.FD))
+	if op.Offset == 0 {
+		return ring.Write(ctx, op.Buf)
+	}
+	return ring.Write(ctx, op.Buf, uring.WithOffset(op.Offset))
 }
 
 func (op ReadVOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
@@ -251,12 +274,21 @@ func (op WriteVOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 }
 
 func (op ReadFixedOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	_, err := ring.ReadFixed(ctx.WithFD(iofd.FD(op.FD)), op.BufIndex)
+	ctx = ctx.WithFD(iofd.FD(op.FD))
+	if op.Offset == 0 {
+		_, err := ring.ReadFixed(ctx, op.BufIndex)
+		return err
+	}
+	_, err := ring.ReadFixed(ctx, op.BufIndex, uring.WithOffset(op.Offset))
 	return err
 }
 
 func (op WriteFixedOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.WriteFixed(ctx.WithFD(iofd.FD(op.FD)), op.BufIndex, op.N)
+	ctx = ctx.WithFD(iofd.FD(op.FD))
+	if op.Offset == 0 {
+		return ring.WriteFixed(ctx, op.BufIndex, op.N)
+	}
+	return ring.WriteFixed(ctx, op.BufIndex, op.N, uring.WithOffset(op.Offset))
 }
 
 func (op ReceiveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {

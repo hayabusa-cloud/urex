@@ -4,8 +4,7 @@ Sources: [operation carriers](../../operation.go), [Backend completion](../../ba
 
 ## Acquired Results
 
-The optional [native framed profile](../../docs/native.md) adds these resource
-transitions on the same Runtime owner:
+The optional [native framed profile](../../docs/native.md) adds these resource transitions on the same Runtime owner:
 
 ```text
 Draft --Commit--> Record --TrySend(nil)--> host-owned record + Receipt
@@ -15,12 +14,7 @@ reuse input iff host read settled and callback ended and retained loans = 0
 retire resident iff host/cancel targets settled and callbacks ended and all charges returned
 ```
 
-Its [provider code](../../native.go) supplies fixed iobuf storage and affine
-draft/record/input-loan handles. [Host integration](../../native_runtime.go)
-preserves unfinished output suffixes, borrowed decoder input and directional
-end under pressure. Receipt outcome can precede host release; shutdown cannot
-reclaim caller-held loans. These are source obligations and tested contracts,
-not a mechanized Go/kernel refinement theorem.
+Its [provider code](../../native.go) supplies fixed iobuf storage and affine draft/record/input-loan handles. [Host integration](../../native_runtime.go) preserves unfinished output suffixes, borrowed decoder input and directional end under pressure. Receipt outcome can precede host release; shutdown cannot reclaim caller-held loans. These are source obligations and tested contracts, not a mechanized Go/kernel refinement theorem.
 
 The ordinary [accept](https://man7.org/linux/man-pages/man3/io_uring_prep_accept.3.html) and [openat](https://man7.org/linux/man-pages/man3/io_uring_prep_openat.3.html) operations selected by these carriers return newly installed descriptors. Request storage and acquired descriptors have separate owners and retirement conditions.
 

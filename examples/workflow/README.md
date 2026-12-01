@@ -12,7 +12,7 @@ The three subtests run generated Go, a direct implementation and an interpreter.
 
 ## Drive a connection
 
-Enable whole-message input with `FramedOptions.Messages` on the `Framed` instance bound to the runtime. Give its policy capacity for incoming messages, output records and receipts. Keep one zero-initialized `workflow.Echo` per admitted endpoint. On the runtime owner, poll for I/O and call `Step(frames, policy, endpoint)` once per live frame each round. [Sizing the framed transport](../../docs/native.md#capacity)
+Enable whole-message input with `FramedOptions.Messages` on the `Framed` instance bound to the runtime. Give its policy capacity for incoming messages, output records and receipts. Keep one zero-initialized `workflow.Echo` per admitted endpoint. On the runtime owner, poll for I/O and call `Step(framed, policy, endpoint)` once per live frame each round. [Sizing the framed transport](../../docs/native.md#capacity)
 
 | `Step` result | What the owner does |
 |---|---|

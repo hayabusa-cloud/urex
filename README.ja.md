@@ -67,7 +67,7 @@ Proactor モデルでは、先に操作を投入し、後からその完了を�
 | [`Runtime`](agents/surfaces/runtime.md) | TCP 接続、UDP データグラム、タイマーを扱います。`Run` にループを任せることも、自分で `Start` と `Poll` を呼ぶこともできます。受け入れたソケットはランタイムが所有します。コールバックは速やかに戻るようにします。 |
 | [`Backend`](agents/surfaces/backend.md) | 単発の操作を投入し、トークンで完了通知と対応付けます。通常の I/O バッファは、対象操作の完了を確認するまで有効に保ちます。`AcceptOp` が成功したら、受け取ったファイル記述子を引き渡すか、自分で閉じます。 |
 | [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了した時点で、`takt.Loop` が中断中の計算を再開します。 |
-| [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信バッファや、引き渡しまたはクローズが必要なソケットが返ることがあります。 |
+| [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信バッファや、引き渡しまたはクローズが必要な受け入れたソケットが返ることがあります。 |
 
 コーディングエージェントと作業する場合は、タスク別索引から、選んだ API の所有権の規則と確認項目をたどれます。[タスク別索引](agents/INDEX.md) · [接続ポリシー](docs/policy.md) · [用途別のサンプル](examples/README.md)
 

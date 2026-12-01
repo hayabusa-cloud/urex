@@ -4,11 +4,7 @@
 
 Choose `NewLoopBackend(b)` to run one-shot continuations through `takt.Loop`. Use [Backend](backend.md) directly for typed completions. A [StreamBackend](stream.md) owns multishot routes and delivers their events. Its `CancelExpr(id)` lets the one-shot loop observe a cancellation result.
 
-For a computation returning `int32`, use `takt.NewLoop[*urex.LoopBackend, int32](adapter, capacity, options...)`. Supply positive local capacity.
-Submit admits a computation locally; Poll offers its reached operation and
-retains proven nonaccepting backpressure. The caller still owns native retirement.
-The separate [runner example](../../examples/runner/README.md) demonstrates a
-bounded native owner with held cleanup capacity; it does not change this adapter.
+For a computation returning `int32`, use `takt.NewLoop[*urex.LoopBackend, int32](adapter, capacity, options...)`. Supply positive local capacity. Submit admits a computation locally; Poll offers its reached operation and retains proven nonaccepting backpressure. The caller still owns native retirement. The separate [runner example](../../examples/runner/README.md) demonstrates a bounded native owner with held cleanup capacity; it does not change this adapter.
 
 `Loop.Drain` discards the loop’s pending continuations. An accepted read can still write into its buffer afterward. The native owner keeps the buffer live and polls for the target completion. A fresh loop can admit a previously refused expression. [Read after drain](../../backend_test.go#L372)
 

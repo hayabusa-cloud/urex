@@ -9,6 +9,7 @@ Choose the Go operation that supplies the authority required by the term. For th
 | `perform send(conn, data)` | `PerformSend`, `SendThen`, `Runtime.Send` |
 | `perform recv(conn)` | `PerformRecv`, `RecvBind`, runtime data event |
 | `perform close(conn)` | `PerformClose`, `CloseThen`, `Runtime.Close` |
+| `perform throwProtocol(conn, err)` | `ThrowProtocol` (`kont.Throw[ProtocolError]`); aborts and closes `conn` in `EffHandler` / `EffMiddleware` |
 | `perform dial(network, address)` | `PerformDial`, `DialBind`, `DialWith`; rejected by connection-scoped `EffHandler` / `EffMiddleware` |
 | `perform accept(listener)` | `PerformAccept`, `AcceptBind`, `AcceptWith`; rejected by connection-scoped `EffHandler` / `EffMiddleware` |
 | `handleShallow Event` | Per-event middleware proven affine, no-escape, and terminally discharging on every zero-call branch |
@@ -26,7 +27,7 @@ Choose a handler for connection events, middleware for a wrapper, and a policy f
 
 ## Effect Recipe
 
-`EffHandler` uses `kont.Reify` and `kont.StepExpr` to reach the next operation. A send, receive, or close must target the ambient `ConnContext.Conn`. A receive that leaves a suspended successor needs owned data after `HandleData` returns. [Effect bridge](code-rules.md#effect-bridge)
+On accept, `EffHandler` and `EffMiddleware` lower the protocol with `kont.Reify` and `kont.StepExpr` to reach the next operation; outbound `Connect` connections do not start one. `SendDataOp`, `RecvDataOp`, `CloseConnOp`, and `ThrowProtocol` must target the ambient `ConnContext.Conn`. A receive that leaves a suspended successor needs owned data after `HandleData` returns. [Effect bridge](code-rules.md#effect-bridge)
 
 ## Session Recipe
 

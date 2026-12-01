@@ -66,6 +66,14 @@ Gamma | Theta(fd, closing(fd)) |- close(fd) @ Runtime : Unit
 Gamma | Theta(conn,suspension) |- ConnectionOp(Conn = conn) @ EffHandler : Result
   | {SendDataOp | RecvDataOp | CloseConnOp} -> Theta'
   where conn = ambient_ConnContext.Conn
+
+Gamma | Theta(conn,suspension)
+  |- kont.Throw[ProtocolError](ProtocolError{Conn = target, Err = err}) @ EffHandler : Unit
+  | {kont.Throw[ProtocolError]} -> Theta(conn, closing(conn))
+  where conn = ambient_ConnContext.Conn
+        /\ discard(suspension)
+        /\ (target = conn => report(ProtocolError{Conn = conn, Err = err}))
+        /\ (target != conn => report(ErrConnectionAffinity))
 ```
 
 ```text

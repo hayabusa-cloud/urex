@@ -657,6 +657,56 @@ func TestEffHandlerRejectsCrossConnectionAcquisition(t *testing.T) {
 	}
 }
 
+type unsupportedTestOp struct {
+	kont.Phantom[struct{}]
+}
+
+func TestEffHandlerUnsupportedEffectAbortsAndClosesAmbientConn(t *testing.T) {
+	const conn = Conn(404)
+	eff := kont.Perform[unsupportedTestOp, struct{}](unsupportedTestOp{})
+
+	for _, entry := range []string{"stepEffects", "accept", "data"} {
+		t.Run(entry, func(t *testing.T) {
+			rec := &sessionErrorRecorder{}
+			rt := withTestSendStorage(&Runtime{
+				handler:      rec,
+				connBufs:     map[Conn][]byte{conn: nil},
+				closing:      make(map[Conn]struct{}),
+				sends:        make(map[Conn]*connSendState),
+				closeStarter: func(Conn) error { return nil },
+			})
+			h := NewEffHandler(rt, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+				if entry == "data" {
+					return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return eff })
+				}
+				return eff
+			})
+			switch entry {
+			case "stepEffects":
+				cc := &connCont{sv: newEffSuspensionView(t, conn, 7, eff), admission: connAdmission(rt, conn)}
+				h.stepEffects(context.Background(), cc)
+				if cc.sv.Suspension != nil {
+					t.Fatal("unsupported effect retained the suspended continuation")
+				}
+			case "accept":
+				h.HandleAccept(context.Background(), conn, 7)
+			case "data":
+				h.HandleAccept(context.Background(), conn, 7)
+				h.HandleData(context.Background(), conn, []byte("x"))
+			}
+			if len(h.conns) != 0 {
+				t.Fatalf("active continuations = %d, want 0", len(h.conns))
+			}
+			if len(rec.errors) != 1 || !errors.Is(rec.errors[0], ErrUnsupportedEffect) {
+				t.Fatalf("errors = %v, want ErrUnsupportedEffect", rec.errors)
+			}
+			if _, ok := rt.closing[conn]; !ok {
+				t.Fatal("unsupported effect did not close the ambient connection")
+			}
+		})
+	}
+}
+
 func TestEffHandlerRejectsRuntimeDependentEffectsWithoutRuntime(t *testing.T) {
 	tests := []struct {
 		name     string

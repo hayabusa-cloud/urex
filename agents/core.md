@@ -39,10 +39,7 @@ Stop admission, then cancel or drain the operations using a connection, listener
 
 ## Bounds and Waiting
 
-For every pending frame, identify the retained handle, what can unblock its
-next operation, and how the owner will revisit it. A coalescing wake needs
-enough saved information to find every frame due for service.
-[Finite workflow service](../spec/service.md#resuming-a-finite-workflow)
+For every pending frame, identify the retained handle, what can unblock its next operation, and how the owner will revisit it. A coalescing wake needs enough saved information to find every frame due for service. [Finite workflow service](../spec/service.md#resuming-a-finite-workflow)
 
 Bound payload bytes, queued items, routes and deferred input. Define how each queue rejects or defers excess work and how the owner can still submit cleanup and reap completions under saturation. Progress also depends on kernel completion and return of outstanding loans. Service both poll surfaces serially when one-shot and stream work share a ring.
 

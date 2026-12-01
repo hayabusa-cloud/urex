@@ -2,9 +2,7 @@
 
 Start from the [core retirement contract](../core.md#identity-and-retirement) and the card for the resource owner. Cancellation intent, target completion and resource release are distinct.
 
-The [runner witness](../../examples/runner/README.md) retains target identities
-through outstanding cancel observations and owns unclaimed accept results after
-logical drain. It uses an exclusive ring; shared-ring service is a separate contract.
+The [runner witness](../../examples/runner/README.md) retains target identities through outstanding cancel observations and owns unclaimed accept results after logical drain. It uses an exclusive ring; shared-ring service is a separate contract.
 
 | Owner | Procedure | Unresolved state |
 |-------|-----------|------------------|
@@ -21,8 +19,6 @@ Backend and StreamBackend callers must assign an owner or close every successful
 
 Do not reuse raw fds or release live request backing after a deadline. External goroutines may cancel the lifecycle context; the owner performs retirement. Middleware finalizers release their own state without running handlers or freeing kernel backing. HandleDisconnect, HandleClose and HandleStop have distinct notification boundaries.
 
-An outstanding cancellation also retains its target's numeric request identity.
-Runtime returns a completed target context to its pool only after the matching
-cancel CQE has settled; target payload release can precede this identity release.
+An outstanding cancellation also retains its target's numeric request identity. Runtime returns a completed target context to its pool only after the matching cancel CQE has settled; target payload release can precede this identity release.
 
 Check both cancel/target completion orders, live listener accept and timer read cancellation, timeout followed by successful retry, callback reentry, stale tokens, descriptor reuse and exact-once finalization. Source and contract evidence: [Runtime](../../runtime.go), [StreamBackend](../../stream_backend.go), [resource ownership](../refs/resource-ownership.md), [liburing cancellation](https://man7.org/linux/man-pages/man3/io_uring_prep_cancel.3.html). Complete [verification](../verify.md) for the changed surface.

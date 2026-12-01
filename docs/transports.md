@@ -11,7 +11,7 @@ Choose the transport by what the peer sees on the wire. One runtime owner drives
 
 ## Raw streams
 
-Bind `RuntimeOptions.Stream` to a `ByteStream` and supply a policy with the same resident capacity. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes read-only until `Return`. Reads may split or combine application messages.
+Bind `RuntimeOptions.Stream` to a `ByteStream` and supply a policy with the same resident capacity; `Stream` and `Framed` are mutually exclusive. `OnData` and `OnReceipt` replace `HandleData` and `HandleWritten` while lifecycle handlers still run, `Runtime.Send` returns `ErrFramedOnly`, and the profile supports one listener and rejects application timers. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes read-only until `Return`. Reads may split or combine application messages.
 
 `OnOpen(endpoint, admission)` receives the actual connection once transport setup succeeds. It runs after the accept or connect handler returns, even if middleware suppressed downstream notification, and before input delivery. If the handler closes the connection, stops the runtime or the admission expires, activation is skipped. Initialize provisioned state or wake a driver here. Perform guarded protocol startup and sends in `Driver.Step`. Keep `OnOpen` free of runtime or policy calls and application callbacks. Receive retries do not repeat it. A finalizer may see a connection that never opened, and a handler that ends input during accept or connect can trigger `OnEnd` before `OnOpen`. [Guarded two-byte reply](../examples/guarded-runtime/README.md)
 

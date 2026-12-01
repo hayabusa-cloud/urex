@@ -62,11 +62,14 @@ type RuntimeOptions struct {
 	// Handler middleware remains ordered independently of mandatory policy.
 	Policy RuntimePolicy
 	// Framed selects native bounded BinaryStream I/O. It requires Policy with
-	// matching resident capacity; raw Send and HandleData are replaced by the
-	// typed Framed output and chunk capabilities.
+	// matching resident capacity, replaces raw Send, HandleData, and
+	// HandleWritten with typed Framed output and chunk capabilities, and
+	// rejects RegisterTimer and a second listener.
 	Framed *Framed
 	// Stream selects bounded raw byte I/O. It requires Policy with matching
-	// resident capacity and is mutually exclusive with Framed.
+	// resident capacity, is mutually exclusive with Framed, replaces raw Send,
+	// HandleData, and HandleWritten with ByteStream capabilities, and rejects
+	// RegisterTimer and a second listener.
 	Stream *ByteStream
 
 	// MaxCompletions is the maximum CQEs polled per iteration.
@@ -194,11 +197,13 @@ type Runtime struct {
 // underlying ring. NewRuntime returns [ErrInvalidHandlerGraph] before creating
 // the ring when a handler node is a typed nil value or a custom child
 // container lacks stable typed pointer identity. [ErrHandlerBound] rejects a
-// node already bound to another runtime, even after that runtime stops. The
-// entire graph is checked before any binding changes. Custom [RuntimeBinder]
-// implementations must expose their owner through BoundRuntime. Reachable
-// [ConnFinalizer] instances are registered for mandatory connection cleanup.
-// A nil Handler uses [NoopHandler].
+// handler node, Policy, Framed, or ByteStream already bound to another
+// runtime, even after that runtime stops. [ErrInvalidParam] rejects
+// conflicting, uninitialized, mismatched, or under-budget Policy, Framed, and
+// Stream options. The entire graph is checked before any binding changes.
+// Custom [RuntimeBinder] implementations must expose their owner through
+// BoundRuntime. Reachable [ConnFinalizer] instances are registered for
+// mandatory connection cleanup. A nil Handler uses [NoopHandler].
 func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 	if handler == nil {
 		handler = NoopHandler{}
@@ -337,10 +342,11 @@ func (r *Runtime) Ring() *uring.Uring { return r.ring }
 // Host and service names are resolved synchronously before socket setup. To
 // avoid hostname and service lookup on the event loop, pass a numeric IP and port.
 //
-// Returns ErrClosed if the Runtime is stopping or stopped. May be called
-// before [Runtime.Start]; in that case multishot accept is armed under
-// context.Background and HandleListen also fires under context.Background
-// (see [Runtime.ListenFD]).
+// Returns ErrClosed if the Runtime is stopping or stopped, or ErrInvalidParam
+// when a Framed or ByteStream runtime already has a listener or address cannot
+// be converted to a TCP sockaddr. May be called before [Runtime.Start]; in
+// that case multishot accept is armed under context.Background and
+// HandleListen also fires under context.Background (see [Runtime.ListenFD]).
 func (r *Runtime) Listen(network, address string) error {
 	if r.opts.Framed != nil && len(r.listeners) != 0 {
 		return ErrInvalidParam
@@ -415,7 +421,9 @@ func normalizeListenTCPAddr(network string, addr *net.TCPAddr) bool {
 // Callback shutdown is deferred until the outer runtime dispatch returns.
 // Once setup succeeds, ListenFD returns nil even if deferred shutdown fails;
 // HandleError receives shutdown errors. An incomplete drain retains ownership
-// and requires a later Shutdown retry.
+// and requires a later Shutdown retry. Returns ErrInvalidParam when a Framed or
+// ByteStream runtime already has a listener, or ErrClosed if the Runtime is
+// stopping or stopped.
 func (r *Runtime) ListenFD(fd int32) error {
 	if r.opts.Framed != nil && len(r.listeners) != 0 {
 		return ErrInvalidParam
@@ -468,9 +476,10 @@ func (r *Runtime) ListenFD(fd int32) error {
 // after that terminal completion.
 //
 // Returns ErrClosed if the Runtime is stopping or stopped, or ErrInvalidParam if
-// interval is not positive. May be called before [Runtime.Start]. Timer ids
-// are not reused within the same Runtime instance, so calling
-// [Runtime.RemoveTimer] does not free its id for a later RegisterTimer.
+// interval is not positive or the Runtime uses Framed or ByteStream. May be
+// called before [Runtime.Start]. Timer ids are not reused within the same
+// Runtime instance, so calling [Runtime.RemoveTimer] does not free its id for
+// a later RegisterTimer.
 func (r *Runtime) RegisterTimer(interval time.Duration) (int, error) {
 	if r.opts.Framed != nil {
 		return 0, ErrInvalidParam
@@ -525,8 +534,8 @@ func (r *Runtime) removeTimer(id int) {
 // two ordered segments and still produces one logical HandleWritten event.
 //
 // Returns:
-//   - ErrFramedOnly when the runtime uses framed I/O. Use [Framed.TrySend]
-//     to submit a record on that profile.
+//   - ErrFramedOnly when the runtime uses Framed or ByteStream. Use
+//     [Framed.TrySend] or [ByteStream.TrySend] on those profiles.
 //   - ErrInvalidParam if data is empty.
 //   - ErrClosed if the Runtime is stopping or stopped, or the connection is
 //     unknown or already closing.
@@ -759,10 +768,12 @@ func (r *Runtime) Start(ctx context.Context) error {
 // when integrating the Runtime into an external event loop instead of calling
 // [Runtime.Run]. Must be called from the same goroutine as Start, Stop, and
 // Shutdown.
-// Admitting a cancel, retiring a connection or timer, or stopping an endpoint
-// after a native submission failure advances the poll even when no CQE is
-// ready. Poll returns [ErrWouldBlock] when no completion,
-// submission, cleanup, or eligible driver step made progress, or on reentry.
+// Even when no CQE is reaped, Poll returns nil if it advances a closing
+// connection or timer, admits or retires deferred work, expires a policy
+// deadline, advances native stream or datagram work, steps a ready or due
+// driver, or accepts a callback stop request whose initial drain round has no
+// error. Poll returns [ErrWouldBlock] when no completion or owner work made
+// progress, or on reentry.
 // If a callback requests shutdown, Poll begins retirement after callback exit.
 // Each Poll performs at most one drain round and leaves idle backoff to the
 // caller. Return held resources or wake drivers between polls. Terminal

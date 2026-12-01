@@ -28,6 +28,8 @@ Keep buffers, iovecs, registered-buffer tables and referenced storage valid unti
 
 Native completion values avoid result boxing. Ring, slabs and queue construction are setup costs. Operand escapes, operation-interface conversion, mixed queues and the complete caller loop need their own measurements; the typed result is not a whole-path zero-cost proof.
 
+Offset zero passes no `uring` option, avoiding option-record allocation, though `Backend.Submit` still boxes the larger operation value. A nonzero `ReadOp` offset uses `uring.WithOffset` and incurs one option-record allocation inside `uring` on the measured backend path. [File positions](../refs/operation-surface.md#file-positions)
+
 The first built-in cancellation or poll removal provisions one private request context. Further concurrent controls can use ordinary contexts. A full submission queue can still refuse either kind. The first token-targeted control allocates a table shared by both poll surfaces. Each distinct target has one entry while controls naming it are outstanding.
 
 ## Sources

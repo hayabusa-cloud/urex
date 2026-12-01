@@ -6,7 +6,7 @@ Use the model to relate an operation to the resources it consumes, the observati
 
 The model states what a correct implementation must do. Check implementation claims against the Go source. A runtime claim also needs execution of the relevant cases on the target it names. [Source checks](../notes/verification-boundary.md#current-source-correspondence) · [Native regression tests](../notes/verification-boundary.md#native-regression-tests)
 
-The model covers one-shot and multishot I/O, connection effects, `ReadPool` borrows and participant state. It relates the raw completion (`CQEResult`) to what the owner can observe. In particular, the kernel’s `MORE` flag, `StreamCompletion.More` and the control outcome `errMore` each have a distinct meaning. `HasValue` can be true on a final event. `Value` carries the result and `EventErr` carries an event error independently of poll failure. Permission to retry a logical operation says nothing about the lifetime of its previous token.
+The model covers one-shot and multishot I/O, connection effects, `ReadPool` borrows, participant state, bounded `Policy` admission and deadlines, native `Framed`/`ByteStream`/`Inbox` streams, `Datagrams`/`PacketAttempt`, `Driver` service and finite workflows; parameterized state-space and mechanized proof obligations live in `spec/` and `proofs/`. It relates the raw completion (`CQEResult`) to what the owner can observe. In particular, the kernel’s `MORE` flag, `StreamCompletion.More` and the control outcome `errMore` each have a distinct meaning. `HasValue` can be true on a final event. `Value` carries the result and `EventErr` carries an event error independently of poll failure. Permission to retry a logical operation says nothing about the lifetime of its previous token. [Parameterized specs](../../spec/README.md) · [Lean proofs](../../proofs/README.md)
 
 ## Dependency-Directed Reading
 
@@ -19,6 +19,7 @@ Start with the guide for the API you use. For a change in meaning, follow the ro
 | Middleware order or affine correspondence | [middleware](middleware.md), [typing](typing.md), [reduction](reduction.md) |
 | Effects and Go specialization | [two worlds](two-world.md), [compilation](compilation.md), [abstraction](abstraction.md) |
 | Session or client projection | [sessions/outcomes](sessions-outcomes.md), [guardedness](guardedness-contractivity.md), [cross-target parity](cross-target-parity.md) |
+| Policy, native streams, datagrams, drivers or finite workflows | [overview](overview.md#state-retained-across-owner-turns), [reduction](reduction.md#resource-retirement-reduction), [metatheory](metatheory.md#runtime-laws), [service](../../spec/service.md), [workflow](../../spec/workflow.md), [proofs](../../proofs/README.md) |
 | General correctness or cost claim | [properties](formal-properties.md), [metatheory](metatheory.md), [guardrails](formal-guardrails.md), [verification](../verify.md) |
 
 ## Reading Order
