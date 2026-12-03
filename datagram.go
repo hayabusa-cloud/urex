@@ -18,9 +18,9 @@ import (
 // DatagramPath identifies a UDP peer and optional local source/interface.
 // Peer must have an IP address and nonzero port. Local may be unspecified;
 // Interface selects an interface or IPv6 scope by index. Address zones must be
-// empty. An IPv4 peer received on a dual-stack socket has a mapped IPv6
-// address. Its reply uses IPv4 packet metadata and accepts an IPv4 or mapped
-// local address. ECN contains the two ECN bits (0 through 3), without DSCP bits.
+// empty. A socket that supports IPv4 accepts plain and IPv4-mapped addresses
+// for an IPv4 peer or local source. An IPv4 peer received on a dual-stack
+// socket retains its mapped address. ECN contains the two ECN bits (0 through 3).
 type DatagramPath struct {
 	Peer      netip.AddrPort
 	Local     netip.Addr
@@ -28,10 +28,12 @@ type DatagramPath struct {
 	ECN       uint8
 }
 
-// DatagramInfo preserves receive metadata. ObservedAt is the local CQE
-// observation time, not a kernel receive timestamp. LocalKnown and ECNKnown
+// DatagramInfo preserves receive metadata. Local is the incoming packet's
+// destination. For a unicast reply to a broadcast or multicast packet, keep
+// Peer and Interface and leave the outgoing Local unset to select a source.
+// ObservedAt records when the owner observed the CQE. LocalKnown and ECNKnown
 // distinguish absent control data from zero-valued facts. Truncated means
-// payload bytes were discarded; ControlTruncated means ancillary data was lost.
+// payload bytes were discarded. ControlTruncated means ancillary data was lost.
 type DatagramInfo struct {
 	DatagramPath
 	ObservedAt                  time.Time
@@ -65,7 +67,7 @@ type Datagrams struct {
 	inputs                               []packetInput
 	records                              []packetRecord
 	fd                                   int32
-	family                               int
+	ipv4, ipv6                           bool
 	local                                netip.AddrPort
 	bound, closing                       bool
 	freeInput, freeRecord                int

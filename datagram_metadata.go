@@ -106,7 +106,8 @@ func (p *Datagrams) BindFD(fd int32) error {
 			return err
 		}
 	}
-	p.fd, p.family, p.local, p.bound = fd, family, local, true
+	p.ipv4, p.ipv6 = ipv4, family == sock.AF_INET6
+	p.fd, p.local, p.bound = fd, local, true
 	return nil
 }
 
@@ -141,14 +142,14 @@ func packetAddress(raw *sock.RawSockaddrAny, length uint32) netip.AddrPort {
 }
 
 func (p *Datagrams) validPath(path DatagramPath) bool {
-	a := path.Peer.Addr()
-	if !a.IsValid() || a.IsUnspecified() || path.Peer.Port() == 0 || a.Zone() != "" || path.ECN > 3 {
+	peer := path.Peer.Addr().Unmap()
+	if !peer.IsValid() || peer.IsUnspecified() || path.Peer.Port() == 0 || path.Peer.Addr().Zone() != "" || path.ECN > 3 {
 		return false
 	}
-	if a.Is4() != (p.family == sock.AF_INET) {
+	if peer.Is4() && !p.ipv4 || peer.Is6() && !p.ipv6 {
 		return false
 	}
-	return !path.Local.IsValid() || path.Local.Zone() == "" && path.Local.Unmap().Is4() == a.Unmap().Is4()
+	return !path.Local.IsValid() || path.Local.Zone() == "" && path.Local.Unmap().Is4() == peer.Is4()
 }
 
 func (b *packetBuffer) receive() {
@@ -159,21 +160,22 @@ func (b *packetBuffer) receive() {
 
 func (b *packetBuffer) send(length int, path DatagramPath) {
 	b.address = sock.RawSockaddrAny{}
+	peer := path.Peer.Addr().Unmap()
 	var size uint32
-	if path.Peer.Addr().Is4() {
+	if peer.Is4() {
 		a := (*sock.RawSockaddrInet4)(unsafe.Pointer(&b.address))
-		a.Family, a.Addr = sock.AF_INET, path.Peer.Addr().As4()
+		a.Family, a.Addr = sock.AF_INET, peer.As4()
 		binary.BigEndian.PutUint16(unsafe.Slice((*byte)(unsafe.Pointer(&a.Port)), 2), path.Peer.Port())
 		size = uint32(unsafe.Sizeof(*a))
 	} else {
 		a := (*sock.RawSockaddrInet6)(unsafe.Pointer(&b.address))
-		a.Family, a.Addr, a.ScopeID = sock.AF_INET6, path.Peer.Addr().As16(), path.Interface
+		a.Family, a.Addr, a.ScopeID = sock.AF_INET6, peer.As16(), path.Interface
 		binary.BigEndian.PutUint16(unsafe.Slice((*byte)(unsafe.Pointer(&a.Port)), 2), path.Peer.Port())
 		size = uint32(unsafe.Sizeof(*a))
 	}
 	clear(b.control[:])
 	n := 0
-	if path.Peer.Addr().Unmap().Is4() {
+	if peer.Is4() {
 		if path.Local.IsValid() || path.Interface != 0 {
 			data := b.cmsg(n, zcall.IPPROTO_IP, packetIPInfo, 12)
 			binary.NativeEndian.PutUint32(data, path.Interface)

@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/sock"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
 )
@@ -25,7 +24,7 @@ func packetState(t *testing.T) *Datagrams {
 		t.Fatal(err)
 	}
 	p.bindRuntime(&Runtime{})
-	p.bound, p.family, p.local = true, sock.AF_INET, netip.MustParseAddrPort("127.0.0.1:9000")
+	p.bound, p.ipv4, p.local = true, true, netip.MustParseAddrPort("127.0.0.1:9000")
 	return p
 }
 
@@ -367,9 +366,14 @@ func TestDatagramsAcceptProvisionedBinding(t *testing.T) {
 
 func TestDatagramWirePathAndAbsentControl(t *testing.T) {
 	p := packetState(t)
-	p.family = sock.AF_INET6
+	p.ipv6 = true
 	p.local = netip.MustParseAddrPort("[::]:9000")
 	peer := netip.MustParseAddrPort("[::ffff:127.0.0.1]:80")
+	for _, invalid := range []string{"[::ffff:0.0.0.0]:80", "[::ffff:127.0.0.1%lo]:80"} {
+		if p.validPath(DatagramPath{Peer: netip.MustParseAddrPort(invalid)}) {
+			t.Fatalf("accepted peer %s", invalid)
+		}
+	}
 	for _, c := range []struct {
 		local string
 		ok    bool

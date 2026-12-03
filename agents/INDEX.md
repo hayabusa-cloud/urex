@@ -11,7 +11,7 @@ Choose the API by who will poll it and who will own resources after a call retur
 | Process repeated accept or receive events | [StreamBackend](surfaces/stream.md) · [Stream recipe](recipes/stream.md) | Inspect each value and error, including on the final event. |
 | Serve connections with callbacks | [Runtime](surfaces/runtime.md) · [Service recipe](recipes/service.md) | Track callback borrows, send acceptance, and reentrant close. |
 | Receive or send framed messages | [Native recipe](recipes/native.md) | Reserve input capacity and return retained messages and send receipts. |
-| Host a byte-stream or UDP protocol | [ByteStream](../docs/transports.md#raw-streams) · [Datagrams](../docs/transports.md#addressed-datagrams) · [Driver](../docs/transports.md#bounded-protocol-service) | Choose who owns framing, packet retries, and the next wake. |
+| Host a byte-stream or UDP protocol | [ByteStream](../docs/transports.md#raw-streams) · [Datagrams](recipes/protocol.md#udp-receives-and-replies) · [Driver](../docs/transports.md#bounded-protocol-service) | Choose who owns framing, packet retries, and the next wake. |
 | Compose handlers or implement a peer | [Middleware and effects](compose.md) · [Protocol recipe](recipes/protocol.md) | Preserve handler order, check guards at delivery or resume, and map endpoint actions to wire data. |
 | Observe the owner's activity | [Observations](../docs/observations.md) | Keep retirement working even when exported events are dropped. |
 | Cancel, close, or stop | [Shutdown recipe](recipes/shutdown.md) | Settle target and control completions and any caller-held resources. |

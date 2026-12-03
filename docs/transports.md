@@ -35,7 +35,9 @@ Create the host with `NewDatagrams`, mount its `Middleware()`, construct the run
 
 Each host owns one request context for receiving or waiting for readability. Both send modes can therefore receive while all ordinary request contexts are in use. A receive needs a free input slot and space in the shared submission queue. `DatagramOptions.Receives` sets the number of input slots.
 
-`Borrow(size)` reserves a writable output slot. Fill `PacketDraft.Bytes()` and call `Commit(length, path)` to seal one datagram, including a zero-length one. `DatagramPath.Peer` needs an address and nonzero port. Use `Local` and `Interface` to select the source and interface, and `ECN` for the two ECN bits. Supply an IPv6 scope with the interface index and leave address zones empty.
+`Borrow(size)` reserves a writable output slot. Fill `PacketDraft.Bytes()` and call `Commit(length, path)` to seal one datagram, including a zero-length one. `DatagramPath.Peer` needs a destination address and nonzero port. IPv4 and dual-stack sockets accept plain and IPv4-mapped forms of an IPv4 address. Use `Interface` for the outgoing interface or IPv6 scope, leave address zones empty, and choose `ECN` for the outgoing packet.
+
+On receive, `view.Info().Local` is the packet's destination when `LocalKnown` is true. On send, `Local` selects a source. For a unicast reply to a broadcast or multicast request, use `urex.DatagramPath{Peer: info.Peer, Interface: info.Interface}`, where `info := view.Info()`. Leaving `Local` unset lets the kernel select a source on that interface. Set it explicitly when the protocol requires a particular local unicast address.
 
 In queued mode, `TrySend` takes ownership on success. Each host has a separate request context for its FIFO head and its writability wait. The host preserves FIFO order across `EAGAIN` and waits for writability before retrying. A short send fails the packet as a unit. On rejection the sealed packet stays with the caller. Return the `PacketReceipt` after the outcome and backing release are both observable.
 
