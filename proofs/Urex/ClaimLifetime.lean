@@ -211,6 +211,185 @@ def execute (p : Program) (s : State) : Operation → Option (Event × State)
       some (.returned t, debit p.debit s t.slot.toNat)
     else none
 
+theorem execute_head (head : s.head cls = Int.ofNat i) (ep : Endpoint) (amount : Vector) :
+    execute checked s (.reserve cls ep amount) =
+      if (s.cells i).generation+1 = 0 then some (.exhausted i,quarantine s i)
+      else some (.issued (issuedTicket s i),book s i ep amount) := by
+  have gen : ((book s i ep amount).cells i).generation = (s.cells i).generation+1 := by simp [book,change]
+  have written := stamp_same (book s i ep amount) i
+  rw [gen] at written
+  have nonnegative : ¬ s.head cls < 0 := head ▸ Int.not_lt.mpr (Int.natCast_nonneg i)
+  simp only [execute,nonnegative,↓reduceIte]
+  simp [checked,head,issuedTicket,written]
+
+theorem execute_give (s : State) (t : Reservation) :
+    execute checked s (.give t) =
+      if validTicket s t then some (.returned t,debit .subtract s t.slot.toNat) else none := by
+  simp [execute,checked,validTicket]
+
+def headroom (cap used : Vector) : Vector := fun a => cap a - used a
+
+/-- Eligible callers share one class budget and return each actual ticket
+    before the next booking. Endpoints and resource vectors may vary. -/
+inductive Rounds (p : Program) (gate : Vector → Vector → Prop) (cap : Vector) (cls : Bool) :
+    State → List (Endpoint × Vector) → State → Prop where
+  | nil : Rounds p gate cap cls s [] s
+  | cons (fits : gate amount (headroom cap (s.used cls)))
+      (grant : execute p s (.reserve cls ep amount) = some (.issued t,live))
+      (give : execute p live (.give t) = some (.returned t,back))
+      (tail : Rounds p gate cap cls back xs z) : Rounds p gate cap cls s ((ep,amount)::xs) z
+
+def remaining (g : UInt64) := UInt64.size - 1 - g.toNat
+
+theorem next_remaining (g : UInt64) :
+    (g+1 ≠ 0 ↔ 0 < remaining g) ∧ (g+1 ≠ 0 → remaining (g+1) + 1 = remaining g) := by
+  have step := generation_step g
+  have bound := (g+1).toNat_lt_size
+  unfold remaining
+  constructor
+  · constructor
+    · intro fresh
+      have next := step.1 fresh
+      omega
+    · intro fits wrap
+      have last := step.2 wrap
+      omega
+  · intro fresh
+    have next := step.1 fresh
+    omega
+
+/-- A round restores both free heads, both seven-component totals, and every
+    resident's claim count. The selected cell has one fewer usable generation. -/
+theorem repaid (start : Allocated s) (head : s.head cls = Int.ofNat i)
+    (fresh : (s.cells i).generation+1 ≠ 0) (ep : Endpoint) (amount : Vector) :
+    let back := debit .subtract (book s i ep amount) i
+    Allocated back ∧ back.head = s.head ∧ back.used = s.used ∧ back.claims = s.claims ∧
+      remaining (back.cells i).generation + 1 = remaining (s.cells i).generation := by
+  obtain ⟨back,usage,claims⟩ := refunded_booking start cls i ep amount head fresh
+  have kind := (book_head start cls i ep amount head fresh).2.2
+  refine ⟨back,?_,funext (fun k => funext (usage k)),claims,?_⟩
+  · funext k
+    by_cases eq : k = cls <;> simp [debit,book,change,kind,eq,head]
+  · simpa [debit,book,change] using (next_remaining _).2 fresh
+
+/-- Count against the current head's remaining generations. Check each vector
+    against the original class headroom because each grant is repaid in full. -/
+theorem rounds_iff (gate : Vector → Vector → Prop) (cap : Vector) (start : Allocated s)
+    (head : s.head cls = Int.ofNat i) (xs : List (Endpoint × Vector)) :
+    (∃ z, Rounds checked gate cap cls s xs z) ↔ xs.length ≤ remaining (s.cells i).generation ∧
+      ∀ req ∈ xs, gate req.2 (headroom cap (s.used cls)) := by
+  induction xs generalizing s with
+  | nil => exact ⟨fun _ => by simp,fun _ => ⟨_,.nil⟩⟩
+  | cons req xs ih =>
+    obtain ⟨ep,amount⟩ := req
+    simp only [List.length_cons,List.forall_mem_cons]
+    by_cases wrap : (s.cells i).generation+1 = 0
+    · have empty : ¬ 0 < remaining (s.cells i).generation := fun pos => (next_remaining _).1.mpr pos wrap
+      constructor
+      · rintro ⟨z,h⟩
+        cases h with
+        | cons _ grant => simp [execute_head head,wrap] at grant
+      · intro impossible
+        omega
+    · let t := issuedTicket s i
+      let live := book s i ep amount
+      let back := debit .subtract live i
+      have grant : execute checked s (.reserve cls ep amount) = some (.issued t,live) := by
+        simp [execute_head head,wrap,t,live]
+      have valid : validTicket live t := (held_facts (book_head start cls i ep amount head wrap).2.1).2
+      have give : execute checked live (.give t) = some (.returned t,back) := by
+        rw [execute_give,ite_eq_left valid]
+        rfl
+      obtain ⟨allocated,heads,usage,_,left⟩ := repaid start head wrap ep amount
+      have tail := ih allocated (heads ▸ head)
+      rw [usage] at tail
+      constructor
+      · rintro ⟨z,h⟩
+        cases h with
+        | cons fits booked spent rest =>
+          rw [grant] at booked
+          cases booked
+          rw [give] at spent
+          cases spent
+          obtain ⟨count,smaller⟩ := tail.mp ⟨z,rest⟩
+          exact ⟨by omega,fits,smaller⟩
+      · rintro ⟨count,fits,smaller⟩
+        obtain ⟨z,rest⟩ := tail.mpr ⟨by omega,smaller⟩
+        exact ⟨z,.cons fits grant give rest⟩
+
+/-- Bookings available before the first refusal on immediately repaid calls.
+    Quarantine can reveal a successor to a later, separate call. -/
+def available (s : State) (cls : Bool) : Nat :=
+  match s.head cls with
+  | .ofNat i => remaining (s.cells i).generation
+  | .negSucc _ => 0
+
+theorem available_iff (gate : Vector → Vector → Prop) (cap : Vector) (start : Allocated s)
+    (cls : Bool) (xs : List (Endpoint × Vector)) :
+    (∃ z, Rounds checked gate cap cls s xs z) ↔ xs.length ≤ available s cls ∧
+      ∀ req ∈ xs, gate req.2 (headroom cap (s.used cls)) := by
+  cases head : s.head cls with
+  | ofNat i => simpa only [available,head] using rounds_iff gate cap start head xs
+  | negSucc n =>
+    cases xs with
+    | nil => exact ⟨fun _ => by simp,fun _ => ⟨_,.nil⟩⟩
+    | cons r rs =>
+      constructor
+      · rintro ⟨_,run⟩
+        cases run with
+        | cons _ grant => simp [execute,head] at grant
+      · simp [available,head]
+
+def Fits (amount room : Vector) : Prop := ∀ a, 0 ≤ amount a ∧ amount a ≤ room a
+
+def Admits (count : Nat) (room : Vector) (requests : List (Endpoint × Vector)) : Prop :=
+  requests.length ≤ count ∧ ∀ r ∈ requests, Fits r.2 room
+
+private theorem empty_bookings (ep : Endpoint) (legal : ∀ a, 0 ≤ room a) (n k : Nat) :
+    Admits n room (List.replicate k (ep,fun _ => 0)) ↔ k ≤ n := by
+  constructor
+  · intro h; simpa using h.1
+  · intro fits
+    refine ⟨by simpa using fits,?_⟩
+    intro r member
+    rw [List.eq_of_mem_replicate member]
+    exact fun a => ⟨Int.le_refl _,legal a⟩
+
+private theorem one_unit (ep : Endpoint) (legal : ∀ a, 0 ≤ room a) (n : Nat) (i : Fin 7) (v : Int) :
+    Admits n room [(ep,change (fun _ => 0) i v)] ↔ 0 < n ∧ 0 ≤ v ∧ v ≤ room i := by
+  simp only [Admits,List.length_cons,List.length_nil,List.mem_singleton,forall_eq]
+  constructor
+  · rintro ⟨count,fits⟩
+    exact ⟨count,by simpa [change] using fits i⟩
+  · rintro ⟨count,positive,fits⟩
+    refine ⟨count,fun j => ?_⟩
+    by_cases eq : j = i
+    · simpa [change,eq] using And.intro positive fits
+    · simpa [change,eq] using And.intro (Int.le_refl 0) (legal j)
+
+/-- The observation is success of the entire list, stopping at the first
+    refusal. Zero-cost calls distinguish counts. With a grant available, one
+    request in one resource unit distinguishes unequal headroom in that unit. -/
+theorem admissions_equal_iff (ep : Endpoint) (n m : Nat) (left right : Vector)
+    (leftValid : ∀ a, 0 ≤ left a) (rightValid : ∀ a, 0 ≤ right a) :
+    (∀ requests, Admits n left requests ↔ Admits m right requests) ↔
+      n = m ∧ (0 < n → left = right) := by
+  constructor
+  · intro same
+    have counts k := (empty_bookings ep leftValid n k).symm.trans
+      ((same _).trans (empty_bookings ep rightValid m k))
+    have eq := Nat.le_antisymm ((counts n).mp (Nat.le_refl _)) ((counts m).mpr (Nat.le_refl _))
+    subst m
+    refine ⟨rfl,fun positive => funext fun i => ?_⟩
+    have coordinate v := (one_unit ep leftValid n i v).symm.trans
+      ((same _).trans (one_unit ep rightValid n i v))
+    exact Int.le_antisymm ((coordinate _).mp ⟨positive,leftValid i,Int.le_refl _⟩).2.2
+      ((coordinate _).mpr ⟨positive,rightValid i,Int.le_refl _⟩).2.2
+  · rintro ⟨rfl,agree⟩ requests
+    cases n with
+    | zero => cases requests <;> simp [Admits]
+    | succ n => rw [agree (Nat.zero_lt_succ n)]
+
 def replay (p : Program) (s : State) : List Operation → List Event × State
   | [] => ([],s)
   | op::ops =>
@@ -230,33 +409,24 @@ private theorem execute_changed {s op event z} (start : Allocated s)
     · simp [execute,empty] at ran
     let i := (s.head cls).toNat
     have head : s.head cls = Int.ofNat i := by dsimp [i]; omega
+    rw [execute_head head] at ran
     by_cases wrap : (s.cells i).generation+1 = 0
-    · simp [execute,checked,empty,← show i = (s.head cls).toNat from rfl,wrap] at ran
+    · simp [wrap] at ran
       obtain ⟨rfl,rfl⟩ := ran
       exact ⟨.wrap cls i head wrap,by simp⟩
-    · have written : stamp (book s i ep amount) i ((s.cells i).generation+1) = book s i ep amount := by
-        have gen : ((book s i ep amount).cells i).generation = (s.cells i).generation+1 := by simp [book,change]
-        simpa only [gen] using stamp_same (book s i ep amount) i
-      simp only [execute,empty,↓reduceIte,checked]
-        at ran
-      change (if (s.cells i).generation+1 = 0 then some (.exhausted i,quarantine s i)
-        else some (.issued (issuedTicket s i),stamp (book s i ep amount) i ((s.cells i).generation+1))) =
-        some (event,z) at ran
-      simp only [wrap,↓reduceIte,written,Option.some.injEq,Prod.mk.injEq] at ran
+    · simp only [wrap,↓reduceIte,Option.some.injEq,Prod.mk.injEq] at ran
       obtain ⟨rfl,rfl⟩ := ran
       refine ⟨.grant cls i ep amount head wrap,?_⟩
       intro t eq
       cases eq
       exact (held_facts (book_head start cls i ep amount head wrap).2.1).2
   | give t =>
+    rw [execute_give] at ran
     by_cases valid : validTicket s t
-    · obtain ⟨owner,signed,bound,live,gen⟩ := valid
-      simp [execute,checked,owner,signed,bound,live,gen] at ran
+    · simp [valid] at ran
       obtain ⟨rfl,rfl⟩ := ran
-      exact ⟨.spend t ⟨owner,signed,bound,live,gen⟩,by simp⟩
-    · simp only [execute,checked,Bool.and_eq_true,beq_iff_eq] at ran
-      change (if validTicket s t then some (Event.returned t,debit .subtract s t.slot.toNat) else none) = _ at ran
-      simp [valid] at ran
+      exact ⟨.spend t valid,by simp⟩
+    · simp [valid] at ran
 
 inductive Execution : State → List Event → State → Prop where
   | nil : Execution s [] s

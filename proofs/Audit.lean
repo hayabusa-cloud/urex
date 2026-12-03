@@ -162,7 +162,10 @@ run_cmd do
     `Urex.WirePrefix.routed_image, `Urex.WirePrefix.framed_prefix_iff,
     `Urex.WirePrefix.same_receipt_iff, `Urex.WirePrefix.zero_offsets,
     `Urex.DescriptorBinding.install_iff, `Urex.DescriptorBinding.Attached.siblings,
-    `Urex.DescriptorBinding.publish, `Urex.DescriptorBinding.head_lifetime, `Urex.WirePrefix.Siblings.preserved, `Urex.WirePrefix.borrowed_prefix]
+    `Urex.DescriptorBinding.publish, `Urex.DescriptorBinding.head_lifetime,
+    `Urex.Receipt.Ledger.Lifetime.repaid, `Urex.Receipt.Ledger.Lifetime.available_iff,
+    `Urex.Receipt.Ledger.Lifetime.admissions_equal_iff,
+    `Urex.WirePrefix.Siblings.preserved, `Urex.WirePrefix.borrowed_prefix]
   for theoremName in required do
     unless (environment.find? theoremName).any (·.isTheorem) do
       throwError "Missing theorem: {theoremName}"

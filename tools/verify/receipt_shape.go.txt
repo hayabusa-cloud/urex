@@ -218,6 +218,20 @@ type Resources struct {
 	Bytes, Blocks, Records, Spans, Requests, Receipts, Waiters int
 }
 
+func (r Resources) values() [7]int {
+	return [7]int{r.Bytes, r.Blocks, r.Records, r.Spans, r.Requests, r.Receipts, r.Waiters}
+}
+
+func (r Resources) fits(limit Resources) bool {
+	a, b := r.values(), limit.values()
+	for i, n := range a {
+		if n < 0 || n > b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type policyClaim struct {
 	generation    uint64
 	endpoint      Endpoint
@@ -234,6 +248,14 @@ func (r Resources) add(s Resources) Resources {
 func (r Resources) sub(s Resources) Resources {
 	return Resources{r.Bytes - s.Bytes, r.Blocks - s.Blocks, r.Records - s.Records,
 		r.Spans - s.Spans, r.Requests - s.Requests, r.Receipts - s.Receipts, r.Waiters - s.Waiters}
+}
+
+func (p *Policy[S]) Reserve(e Endpoint, amount Resources) (Reservation, error) {
+	return p.state.reserve(e, amount, false)
+}
+
+func (p *Policy[S]) ReserveControl(e Endpoint, amount Resources) (Reservation, error) {
+	return p.state.reserve(e, amount, true)
 }
 
 func (p *policyState) reserve(e Endpoint, amount Resources, control bool) (Reservation, error) {

@@ -5,7 +5,14 @@ def advance (g : UInt64) := %s
 def restoreFreeHead : Bool := %t
 def accepts (live _matches : Bool) := %s
 def allocator : Program := ⟨advance,restoreFreeHead,accepts,Receipt.Source.reservationDebit⟩
+def fitsComponent (n limit : Int) : Prop := 0 ≤ n ∧ %s ≤ limit
+def fitsBudget (amount limit : Vector) : Prop := ∀ a, fitsComponent (amount a) (limit a)
 
+instance (amount limit : Vector) : Decidable (fitsBudget amount limit) := by
+  unfold fitsBudget fitsComponent
+  infer_instance
+
+theorem claim_budget_component (n limit : Int) : fitsComponent n limit ↔ 0 ≤ n ∧ n ≤ limit := by rfl
 theorem claim_generation (g : UInt64) : advance g = g+1 := by rfl
 theorem overflow_removes_head : restoreFreeHead = false := by decide
 theorem claim_return_guard (live same : Bool) : accepts live same = (live && same) := by
@@ -15,6 +22,23 @@ theorem allocator_correct : allocator = checked := by
   unfold allocator checked
   rw [funext claim_generation,overflow_removes_head,
     funext (fun live => funext (claim_return_guard live)),Receipt.Source.debit_certified]
+
+theorem budget_correct : fitsBudget = Fits := by
+  funext amount limit
+  simp only [fitsBudget,Fits,claim_budget_component]
+
+/-- Compare states by success of each eligible list on a single class.
+    Observing tickets or continuing after refusal is a different experiment. -/
+theorem public_bookings (ep : Endpoint) (cls : Bool) (x y : State) (capX capY : Vector)
+    (ax : Allocated x) (ay : Allocated y)
+    (hx : ∀ a, 0 ≤ headroom capX (x.used cls) a) (hy : ∀ a, 0 ≤ headroom capY (y.used cls) a) :
+    (∀ requests, (∃ z, Rounds allocator fitsBudget capX cls x requests z) ↔
+      (∃ z, Rounds allocator fitsBudget capY cls y requests z)) ↔
+      available x cls = available y cls ∧
+        (0 < available x cls → headroom capX (x.used cls) = headroom capY (y.used cls)) := by
+  rw [allocator_correct,budget_correct]
+  simp only [available_iff Fits capX ax cls,available_iff Fits capY ay cls]
+  exact admissions_equal_iff ep _ _ _ _ hx hy
 
 theorem slot_history (s : State) (start : Allocated s) (ops : List Operation) :
     let (events,z) := replay allocator s ops
@@ -26,4 +50,5 @@ theorem slot_history (s : State) (start : Allocated s) (ops : List Operation) :
   exact ⟨distinct_grants start run,rank_trace run.trace start,fun _ => valid_through run.trace start⟩
 
 #print axioms slot_history
+#print axioms public_bookings
 end Urex.Receipt.Ledger.Lifetime.Source

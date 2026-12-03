@@ -16,12 +16,20 @@ var claimLifetimeProof string
 
 type claimProgram struct {
 	decrement, relinkOverflow, ignoreGeneration bool
+	allowOverdraw                               bool
 }
 
-// Extract three choices whose effect can survive a later booking. The
-// reviewed receipt syntax separately fixes their order, operands and exits.
-func claimLifetime(reserve, give *ast.FuncDecl) (claimProgram, error) {
+// Select the operands of the resource and generation checks. The surrounding
+// syntax fixes the class, all seven coordinates, and the exits before booking.
+func claimLifetime(reserve, give, fits *ast.FuncDecl) (claimProgram, error) {
 	var program claimProgram
+	for node := range ast.Preorder(fits.Body) {
+		comparison, ok := node.(*ast.BinaryExpr)
+		if ok && comparison.Op == token.GTR && syntax(comparison.Y) == "b[i]" && syntax(comparison.X) == "n - 1" {
+			program.allowOverdraw = true
+			comparison.X = ast.NewIdent("n")
+		}
+	}
 	var advanced, exhausted, guarded bool
 	for _, stmt := range reserve.Body.List {
 		switch s := stmt.(type) {
@@ -71,5 +79,9 @@ func (p claimProgram) lean() string {
 	if p.ignoreGeneration {
 		accepts = "live"
 	}
-	return fmt.Sprintf(claimLifetimeProof, advance, p.relinkOverflow, accepts)
+	amount := "n"
+	if p.allowOverdraw {
+		amount = "n - 1"
+	}
+	return fmt.Sprintf(claimLifetimeProof, advance, p.relinkOverflow, accepts, amount)
 }

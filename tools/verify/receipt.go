@@ -260,7 +260,11 @@ func receiptSource(root string, hashes map[string]string) (receiptProgram, error
 	if !ok || reserve.Body == nil {
 		return p, fmt.Errorf("missing policyState.reserve")
 	}
-	p.claims, err = claimLifetime(reserve, returnTicket)
+	fits, ok := actual["Resources.fits"].(*ast.FuncDecl)
+	if !ok || fits.Body == nil {
+		return p, fmt.Errorf("missing Resources.fits")
+	}
+	p.claims, err = claimLifetime(reserve, returnTicket, fits)
 	if err != nil {
 		return p, err
 	}

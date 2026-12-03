@@ -330,8 +330,10 @@ func (p *Policy[S]) progress(e Endpoint, now time.Time) {
 // the ticket once after the corresponding use ends. A failed call issues no
 // ticket and makes no charge for the requested amount. Deadline expiry stops
 // the endpoint and can run callbacks that return earlier reservations before
-// Reserve returns. Amounts must be nonnegative. On ErrWouldBlock, the caller
-// may retry after resources are returned.
+// Reserve returns. Amounts must be nonnegative. A caller refused for lack of
+// capacity can retry after resources are returned. Even a zero-resource request
+// needs a ticket. If a free slot exhausts its generation, Reserve reports
+// ErrWouldBlock and a retry can use the next free slot.
 func (p *Policy[S]) Reserve(e Endpoint, amount Resources) (Reservation, error) {
 	return p.state.reserve(e, amount, false)
 }

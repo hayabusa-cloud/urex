@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/framer"
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
 )
@@ -361,6 +362,142 @@ func TestReceiptReturnsItsBookedReservation(t *testing.T) {
 	if reused.Abort() != nil || other.Abort() != nil || p.state.used != base ||
 		p.state.controlUsed != control || p.state.slots[e.slot].claims != baseClaims {
 		t.Fatal("remaining reservations failed to reconcile")
+	}
+}
+
+func newReceiptRuntime(t *testing.T, residents int) (*Runtime, *Framed, *Policy[int]) {
+	t.Helper()
+	p, err := NewPolicy(PolicyOptions[int]{
+		Residents: residents, Inbound: residents, Outbound: residents,
+		Reservations: 6 * residents, ControlReservations: 2 * residents,
+		Budget: Resources{Bytes: 1 << 18, Blocks: 4 * residents, Records: 2 * residents,
+			Spans: 4 * residents, Requests: 4 * residents, Receipts: 2 * residents, Waiters: 2},
+		ControlReserve: Resources{Requests: 2 * residents, Waiters: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFramed(FramedOptions{Residents: residents, Blocks: 1, Records: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultRuntimeOptions()
+	opts.Policy, opts.Framed = p, f
+	opts.Options = []func(*uring.Options){func(o *uring.Options) {
+		o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18
+	}}
+	rt, err := NewRuntime(NoopHandler{}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return rt, f, p
+}
+
+func acceptReceiptPeer(t *testing.T, rt *Runtime) Endpoint {
+	t.Helper()
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pair[1].Close() })
+	fd := pair[0].FD().Raw()
+	rt.onAccept(context.Background(), &uring.CQEView{Res: fd, Flags: uring.IORING_CQE_F_MORE}, -1)
+	e, ok := rt.Endpoint(Conn(fd))
+	if !ok {
+		t.Fatal("accepted connection has no policy endpoint")
+	}
+	return e
+}
+
+func TestPostedReceiptSharesPolicyLedger(t *testing.T) {
+	for _, class := range []string{"ordinary", "control"} {
+		t.Run(class, func(t *testing.T) {
+			rt, f, p := newReceiptRuntime(t, 2)
+			var receipt Receipt
+			var survivor Reservation
+			t.Cleanup(func() {
+				f.options.OnReceipt = nil
+				_ = survivor.Return()
+				_ = receipt.Return()
+			})
+			a, b := acceptReceiptPeer(t, rt), acceptReceiptPeer(t, rt)
+			var err error
+			receipt = queueNativeByte(t, f, a)
+			r := &f.conns[a.slot].records[receipt.slot]
+			pollNativeUntil(t, rt, func() bool { return r.host })
+			paid := r.charge
+			s := &p.state
+			charge := s.claims[paid.slot]
+			reserve, free := p.Reserve, &s.ordinaryFree
+			if class == "control" {
+				reserve, free = p.ReserveControl, &s.controlFree
+			}
+			notices := 0
+			f.options.OnReceipt = func(got Receipt) {
+				state, alive := got.Observe()
+				if got != receipt || !alive || !state.Done || state.Err != ErrClosed {
+					t.Fatalf("stop notification = %+v, live %t", state, alive)
+				}
+				notices++
+				if state.Released {
+					return
+				}
+				if !r.host || got.Return() != ErrWouldBlock {
+					t.Fatal("posted receipt lost its host loan")
+				}
+				i := *free
+				if i < 0 || s.claims[i].live || s.claims[i].next < 0 {
+					t.Fatal("expected two free claim cells")
+				}
+				// Start two grants from exhaustion on this otherwise idle cell.
+				s.claims[i].generation = ^uint64(0) - 2
+				next := s.claims[i].next
+				before, count := p.Stats().Used, s.slots[b.slot].claims
+				var copyOfFirst Reservation
+				for n := 0; n < 2; n++ {
+					ticket, err := reserve(b, Resources{Waiters: 1})
+					if err != nil || ticket.slot != i || ticket.generation != ^uint64(0)-1+uint64(n) {
+						t.Fatalf("grant %d = %+v, %v", n+1, ticket, err)
+					}
+					if n == 0 {
+						copyOfFirst = ticket
+					} else if copyOfFirst.Return() != ErrClosed {
+						t.Fatal("a copied ticket spent the next generation")
+					}
+					if _, err := reserve(b, Resources{Waiters: 1}); err != ErrWouldBlock || *free != next {
+						t.Fatalf("quota pressure changed the next free cell: %v", err)
+					}
+					if err := ticket.Return(); err != nil || *free != i || p.Stats().Used != before || s.slots[b.slot].claims != count {
+						t.Fatalf("repaid grant %d changed occupancy: %v", n+1, err)
+					}
+				}
+				if _, err := reserve(b, Resources{}); err != ErrWouldBlock || *free != next || s.claims[i].generation != 0 {
+					t.Fatalf("exhausted head admitted an empty request or retained its slot: %v", err)
+				}
+				survivor, err = reserve(b, Resources{Waiters: 1})
+				if err != nil || survivor.slot != next || r.charge != paid || s.claims[paid.slot] != charge {
+					t.Fatalf("successor booking disturbed the pending receipt: %v", err)
+				}
+			}
+			if err := f.Abort(a); err != nil {
+				t.Fatal(err)
+			}
+			pollNativeUntil(t, rt, func() bool { state, _ := receipt.Observe(); return state.Released })
+			if notices != 2 || receipt.Return() != nil || receipt.Return() != ErrClosed {
+				t.Fatalf("receipt did not settle exactly once after %d notifications", notices)
+			}
+			if survivor.Return() != nil || survivor.Return() != ErrClosed {
+				t.Fatal("settlement spent the other resident's reservation")
+			}
+		})
 	}
 }
 

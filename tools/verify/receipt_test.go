@@ -25,6 +25,7 @@ func TestReceiptSource(t *testing.T) {
 		{name: "dropped debit", file: "policy_budget.go", before: "*used = used.sub(c.amount)", after: "*used = used.add(Resources{})",
 			want: receiptProgram{valid.observeFrom, valid.returnPhase, valid.refusal, true, ".keep", claimProgram{}}},
 		{name: "wrong class", file: "policy_budget.go", before: "free, used = &p.controlFree, &p.controlUsed", after: "free, used = &p.ordinaryFree, &p.used"},
+		{name: "ordinary booking through control entry", file: "policy.go", before: "return p.state.reserve(e, amount, true)", after: "return p.state.reserve(e, amount, false)"},
 		{name: "wrong coordinate", file: "policy_budget.go", before: "r.Spans - s.Spans", after: "r.Spans - s.Requests"},
 		{name: "wrong resident debit", file: "policy_budget.go", before: "p.slots[e.slot].claims--", after: "p.slots[0].claims--"},
 		{name: "early guard", file: "native.go", before: "!x.result.Done || !x.result.Released", after: "!x.result.Done",
