@@ -135,9 +135,9 @@ theorem progress_on_write {off header payload bytes : Nat} (pos : 0 < bytes) (re
 
 /-- Observe and attempt Return before the outstanding target is settled. -/
 theorem early_reuse_wrong (p : Program) (cert : Certified p) (x : Slots) (t : Reservation)
-    (h off reason : Nat) (a : Span) :
+    (h n off reason : Nat) (a : Span) :
     let f : Flight := ⟨off,.stopped a reason⟩
-    let r := recordAt x h t f
+    let r := recordAt x h n t f
     (observeWith p.step x.handle (matching (x.heap r) x.handle)).returned = .pending ∧
     (observeWith p.step x.handle (matching (x.heap r) x.handle)).reclaim = none := by
   simp only [selected_cell,observeWith]
@@ -166,8 +166,8 @@ theorem finalizer_after_debit {s : State} (i : Nat) :
     simp only [true_and]
     constructor <;> rintro ⟨number,idle⟩ <;> exact ⟨by omega,idle⟩
 
-def Retires (p : Program) (x : Slots) (header : Nat) (t : Reservation) (f : Flight) (s : State) : Prop :=
-  let r := recordAt x header t f
+def Retires (p : Program) (x : Slots) (header length : Nat) (t : Reservation) (f : Flight) (s : State) : Prop :=
+  let r := recordAt x header length t f
   let w := x.heap r
   ∃ c cut next, (w.providers x.provider).connections[x.index.val]? = some c ∧ Published p x.handle c r cut ∧
       cut.ticket = t ∧ returnTicket .subtract s t = some next ∧ Balanced next ∧ returnTicket .subtract next t = none ∧
@@ -179,7 +179,7 @@ def Retires (p : Program) (x : Slots) (header : Nat) (t : Reservation) (f : Flig
 def RoutedReturns (p : Program) : Prop :=
   ∀ (x : Slots) (h n closed : Nat) (t : Reservation) (s : State) (word : List Event) (f : Flight) (route : Identity),
     Held t s → Routed 8192 h n closed word f route → Safe 8192 h n f ∧
-      (∀ why, f.stage = .finished why → Retires p x h t f s)
+      (∀ why, f.stage = .finished why → Retires p x h n t f s)
 
 theorem routed_returns (p : Program) (cert : Certified p) : RoutedReturns p := by
   intro x h n closed t s word f route held path

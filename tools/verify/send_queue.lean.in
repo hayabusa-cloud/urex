@@ -7,9 +7,13 @@ def newHead (_slot _head _tail : Int) : Int := %s
 def appendLink (_slot _head _tail : Int) : Int := %s
 def newTail (_slot _head _tail : Int) : Int := %s
 def nextHead (_head _tail _next : Int) : Int := %s
+def savedSlot (_head _tail : Int) : Int := %s
+def popRecord (_saved _head _tail : Int) : Int := %s
+def noticeSlot (_saved _head _tail : Int) : Int := %s
 def heldBranch (_host : Bool) : Bool := %s
 def announce (_done : Bool) : Bool := %s
 def takeSuffix (_next : Int) : Int := %s
+def recordPhase : Phase := %s
 
 theorem empty_ends : preparedEnds = ⟨-1,-1⟩ := by rfl
 theorem prepared (s : State) (clear : ∀ i < bound, (s.record i).phase ≠ .queued) :
@@ -18,9 +22,12 @@ theorem first_slot (i h t : Int) : newHead i h t = i := by rfl
 theorem linked_slot (i h t : Int) : appendLink i h t = i := by rfl
 theorem last_slot (i h t : Int) : newTail i h t = i := by rfl
 theorem popped_head (h t n : Int) : nextHead h t n = n := by rfl
+theorem completed_slot (h t : Int) : popRecord (savedSlot h t) h t = h := by rfl
+theorem completion_notice (h t h' t' : Int) : noticeSlot (savedSlot h t) h' t' = h := by rfl
 theorem host_branch (h : Bool) : heldBranch h = h := by rfl
 theorem first_notice : announce = Bool.not := by funext b; cases b <;> decide
 theorem saved_head_link : takeSuffix = id := by rfl
+theorem accepted_phase : recordPhase = .sealed := by decide
 
 def pushEnds (e : Ends) (i : Nat) : Ends :=
   let head := if e.tail < 0 then newHead i e.head e.tail else e.head
@@ -34,9 +41,9 @@ theorem accepted (prior : History bound e s xs) (x : Entry) (inside : x.slot < b
   simpa only [pushEnds,first_slot,last_slot,linked_slot,Ends.push] using prior.accept x inside sealed generation field charge
 
 theorem completed (prior : History bound e s (x :: xs)) (result : SendResult) :
-    History bound (e.pop (nextHead e.head e.tail (s.record e.head.toNat).next))
-      (finishHead s e.head.toNat result) xs := by
-  rw [popped_head]; exact prior.complete result
+    let i := (popRecord (savedSlot e.head e.tail) e.head e.tail).toNat
+    History bound (e.pop (nextHead e.head e.tail (s.record i).next)) (finishHead s i result) xs := by
+  simpa only [popped_head,completed_slot] using prior.complete result
 
 /-- The Go stop chooses the outstanding-head branch before walking the
     detached suffix. The negative head is checked before indexing records. -/
@@ -76,7 +83,7 @@ theorem matched_target {observe : HostQueue.Observer α}
     let finished := HostQueue.settle o observe closed x.slot header offset reply stopped
     let unsentRun := stopQueue o observe closed written (x::xs).length ends false client s
     let hs := (x :: xs).map (fun y => handle o y.slot y.generation)
-    let visible := publish stopped.state x.slot closed (Int.ofNat (offset + Framed.countBytes reply - header))
+    let visible := publish (markHost stopped.state x.slot false) x.slot closed (Int.ofNat (offset + Framed.countBytes reply - header))
     let next := Framed.written (header+size) closed ⟨offset,.stopped target closed⟩ reply
     let a := s.backing.restrict keep
     Framed.Routed 8192 header size closed (.target target.token reply :: events) next (Framed.consumeTarget route) ∧

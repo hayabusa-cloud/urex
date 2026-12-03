@@ -74,6 +74,108 @@ func TestFramedZeroWrittenHeader(t *testing.T) {
 	}
 }
 
+func TestFramedDelayedOffer(t *testing.T) {
+	connected, ended := false, false
+	var frames *urex.Framed
+	var e urex.Endpoint
+	var first, waiting, replacement urex.Receipt
+	h := new(urex.ServeMux)
+	h.OnConnect(func(context.Context, urex.Conn) { connected = true })
+	rt, frames, _ := nativeFixture(t, urex.FramedOptions{
+		Residents: 1, Records: 3, Blocks: 4,
+		OnReceipt: func(r urex.Receipt) {
+			if r != first {
+				return
+			}
+			if got, ok := waiting.Observe(); !ok || got.Done || got.Released {
+				t.Fatalf("waiting receipt at predecessor completion = %+v (present %t)", got, ok)
+			}
+			if got, ok := r.Observe(); !ok || got != (urex.SendResult{Done: true, Released: true, Written: 1}) {
+				t.Fatalf("predecessor receipt = %+v (present %t)", got, ok)
+			}
+			if err := r.Return(); err != nil {
+				t.Fatal(err)
+			}
+			// All three rows and four blocks were occupied. Only this predecessor's
+			// row and block can supply the new frame while the original still waits.
+			next := nativeRecord(t, frames, e, []byte("rr"))
+			var err error
+			if replacement, err = frames.TrySend(e, next); err != nil {
+				t.Fatal(err)
+			}
+		},
+		OnEnd: func(_ urex.Endpoint, dir urex.Direction) { ended = ended || dir == urex.Output },
+	}, h)
+	listener := lifetimePeer(t)
+	conn, err := rt.Connect("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, ok := rt.Endpoint(conn)
+	if !ok {
+		t.Fatal("missing pending endpoint")
+	}
+	payload := append(bytes.Repeat([]byte{0x51}, 8192), 0xa7)
+	original := nativeRecord(t, frames, e, payload)
+	if r, err := frames.TrySend(e, original); err != urex.ErrNotConnected || r != (urex.Receipt{}) {
+		t.Fatalf("pending offer returned receipt %v and error %v", r, err)
+	}
+	stale := nativeRecord(t, frames, e, []byte{'x'})
+	if err := stale.Return(); err != nil {
+		t.Fatal(err)
+	}
+	// Borrow takes the head of the free record list, just returned by stale.
+	sibling := nativeRecord(t, frames, e, []byte{'s'})
+	middle := nativeRecord(t, frames, e, []byte{'m'})
+	pollLifetimeUntil(t, rt, func() bool { return connected })
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	if r, err := frames.TrySend(e, stale); err != urex.ErrClosed || r != (urex.Receipt{}) {
+		t.Fatalf("returned handle offered its replacement, receipt %v and error %v", r, err)
+	}
+	first, err = frames.TrySend(e, sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := frames.TrySend(e, middle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, err = frames.TrySend(e, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollLifetimeUntil(t, rt, func() bool { return replacement != (urex.Receipt{}) })
+	if err := frames.End(e, urex.Output); err != nil {
+		t.Fatal(err)
+	}
+	pollLifetimeUntil(t, rt, func() bool { return ended })
+	for i, frame := range []struct {
+		receipt urex.Receipt
+		written int
+	}{{second, 1}, {waiting, len(payload)}, {replacement, 2}} {
+		want := urex.SendResult{Done: true, Released: true, Written: frame.written}
+		if got, ok := frame.receipt.Observe(); !ok || got != want {
+			t.Fatalf("receipt %d = %+v (present %t), want %+v", i, got, ok, want)
+		}
+		if err := frame.receipt.Return(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := io.ReadAll(peer)
+	want := append([]byte{1, 's', 1, 'm', 254, 0x20, 0x01}, payload...)
+	want = append(want, 2, 'r', 'r')
+	if err != nil || !bytes.Equal(wire, want) {
+		t.Fatalf("delayed wire differs, got %d bytes, want %d, error %v", len(wire), len(want), err)
+	}
+}
+
 func TestFramedSiblingWritePreservesPrefix(t *testing.T) {
 	var rt *urex.Runtime
 	var e urex.Endpoint
@@ -87,6 +189,29 @@ func TestFramedSiblingWritePreservesPrefix(t *testing.T) {
 	peer := lifetimeClient(t, rt)
 	pollLifetimeUntil(t, rt, func() bool { return e != (urex.Endpoint{}) })
 
+	for _, size := range []int{0, 1, 8191, 8192, 8193, 16384} {
+		draft, err := frames.Borrow(e, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for segment := -1; segment <= 2; segment++ {
+			view := draft.Bytes(segment)
+			want := 0
+			if segment >= 0 && segment < 2 {
+				want = min(8192, max(0, size-segment*8192))
+			}
+			if len(view) != want || cap(view) != want || (view == nil) != (want == 0) {
+				t.Fatalf("borrow %d segment %d: length %d capacity %d nil %t, want %d", size, segment, len(view), cap(view), view == nil, want)
+			}
+		}
+		if err := draft.Abort(); err != nil {
+			t.Fatal(err)
+		}
+		if draft.Bytes(0) != nil {
+			t.Fatal("aborted draft still exposes a segment")
+		}
+	}
+
 	const size = 9000
 	const committed = 8201
 	source := make([]byte, size)
@@ -97,11 +222,28 @@ func TestFramedSiblingWritePreservesPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := copy(d.Bytes(0), source)
-	copy(d.Bytes(1), source[first:])
+	for segment := range 2 {
+		view := d.Bytes(segment)
+		start := segment * 8192
+		mid := len(view) / 2
+		copy(view[:mid], source[start:start+mid])
+		// Appending within the returned capacity fills the same backing.
+		filled := append(view[:mid], source[start+mid:start+len(view)]...)
+		if &filled[0] != &view[0] {
+			t.Fatalf("segment %d append allocated new backing", segment)
+		}
+		// Both segments contribute these four overwritten bytes to the short commit.
+		copy(filled[1:5], view[:4])
+		for j := 4; j > 0; j-- {
+			source[start+j] = source[start+j-1]
+		}
+	}
 	record, err := d.Commit(committed)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if d.Bytes(0) != nil || d.Bytes(1) != nil {
+		t.Fatal("committed draft still exposes a segment")
 	}
 	receipt, err := frames.TrySend(e, record)
 	if err != nil {

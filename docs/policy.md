@@ -61,4 +61,6 @@ Policy failures reach `HandleError`. Inside a notification, recursive `Poll` ret
 
 `Reserve` books resource units and a ticket before the caller acquires storage. Even a zero-resource booking needs an available ticket. When a free slot exhausts its generation, that call reports `ErrWouldBlock` and a retry can use the next free slot. `ControlReserve` and `ControlReservations` set aside part of the totals for `ReserveControl`, including termination work after stop. The policy preallocates its own accounting. Callers provision their backing storage separately. The native transport charges its backing and sends against this budget. [Native capacity](native.md#capacity)
 
+Framed admission books input before control. If control is unavailable, the runtime returns the input ticket and restores its resource units. The ticket slot has spent one generation, so a later `Reserve` can encounter generation exhaustion at the same occupancy.
+
 Return each ticket once its last use ends. `Shutdown` can return `ErrDrainTimeout` while a ticket keeps a resident alive. Return the ticket and retry on the same owner. A finalizer runs only after those returns, so arrange their release earlier. [Owner observations](observations.md)

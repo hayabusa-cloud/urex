@@ -8,9 +8,11 @@ package urex
 
 import (
 	"context"
+	"io"
 	"net"
 	"slices"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/sock"
@@ -617,6 +619,134 @@ func TestPostedReceiptAdmissionAtCallbackReturn(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPostedSendAcrossFramedPreparation(t *testing.T) {
+	for _, cut := range []string{"ordinary-budget", "control-budget", "prepared"} {
+		t.Run(cut, func(t *testing.T) {
+			rt, f, p := newReceiptRuntime(t, 3)
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			address := listener.Addr().String()
+			conn, err := rt.Connect("tcp4", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pollNativeUntil(t, rt, func() bool { _, pending := rt.pendingConns[conn]; return !pending })
+			a, ok := rt.Endpoint(conn)
+			if !ok {
+				t.Fatal("outbound endpoint failed to open")
+			}
+			if err := listener.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			peer, err := listener.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = peer.Close() })
+			b := acceptReceiptPeer(t, rt)
+
+			send := queueNativeByte(t, f, a)
+			record := &f.conns[a.slot].records[send.slot]
+			pollNativeUntil(t, rt, func() bool { return record.host && record.offset == record.headerLen })
+			posted, claim := *record, p.state.claims[record.charge.slot]
+			var token takt.Token
+			rt.routes.ForEach(func(tok takt.Token, route runtimeCompletionRoute) bool {
+				if route.kind == runtimeRouteSend && route.fd == int32(conn) {
+					token = tok
+				}
+				return true
+			})
+			if token == 0 {
+				t.Fatal("payload SEND has no route")
+			}
+			sibling := queueNativeByte(t, f, b)
+			t.Cleanup(func() {
+				f.options.OnReceipt = nil
+				_ = send.Return()
+				_ = sibling.Return()
+			})
+			if cut != "prepared" {
+				reserve := p.Reserve
+				if cut == "control-budget" {
+					reserve = p.ReserveControl
+				}
+				// Either class has two spare request units. Leave only one.
+				pressure, err := reserve(a, Resources{Requests: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = pressure.Return() })
+			}
+			candidate := p.state.free
+			head := p.state.ordinaryFree
+			// Place an idle ordinary ticket one successful issue from exhaustion.
+			p.state.claims[head].generation = ^uint64(0) - 1
+			called := false
+			f.options.OnReceipt = func(got Receipt) {
+				if got != sibling {
+					t.Fatal("unexpected callback during sibling retirement")
+				}
+				called = true
+				before := p.Stats()
+				next, err := rt.Connect("tcp4", address)
+				if cut == "prepared" {
+					e, live := rt.Endpoint(next)
+					c := &f.conns[candidate]
+					if err != nil || !live || e.slot != candidate || e != c.endpoint ||
+						c.inputCharge.slot != head || c.inputCharge.generation != ^uint64(0) ||
+						p.state.slots[candidate].claims != 2 || !p.state.claims[c.controlCharge.slot].control {
+						t.Fatalf("replacement preparation = %+v, %v", e, err)
+					}
+				} else {
+					after := p.Stats()
+					if err != ErrWouldBlock || after.Used != before.Used || after.Outbound != before.Outbound ||
+						after.Residents != before.Residents+1 || !p.state.slots[candidate].queued ||
+						p.state.slots[candidate].claims != 0 || f.conns[candidate].endpoint.owner != nil {
+						t.Fatalf("replacement refusal = %v, occupancy before %+v after %+v", err, before, after)
+					}
+					probe, err := p.Reserve(a, Resources{})
+					if cut == "control-budget" {
+						if err != ErrWouldBlock || p.state.ordinaryFree == head {
+							t.Fatalf("ordinary probe after refunded input = %v", err)
+						}
+					} else if err != nil || probe.slot != head || probe.generation != ^uint64(0) || probe.Return() != nil {
+						t.Fatalf("ordinary probe after immediate refusal = %+v, %v", probe, err)
+					}
+				}
+				route, live := rt.routes.Load(token)
+				if !live || route.kind != runtimeRouteSend || route.fd != int32(conn) || *record != posted ||
+					p.state.claims[posted.charge.slot] != claim || send.Return() != ErrWouldBlock {
+					t.Fatal("replacement preparation disturbed the original payload SEND")
+				}
+			}
+			if err := f.Abort(b); err != nil || !called {
+				t.Fatalf("sibling retirement = %v, callback ran %t", err, called)
+			}
+			f.options.OnReceipt = nil
+			if cut != "prepared" && p.state.free != candidate {
+				t.Fatal("outer return did not release the refused resident")
+			}
+			pollNativeUntil(t, rt, func() bool { state, _ := send.Observe(); return state.Released })
+			if state, live := send.Observe(); !live || !state.Done || state.Err != nil || state.Written != 1 {
+				t.Fatalf("payload receipt = %+v, live %t", state, live)
+			}
+			if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var wire [2]byte
+			if _, err := io.ReadFull(peer, wire[:]); err != nil || wire != [2]byte{1, 'x'} {
+				t.Fatalf("peer received %x, %v", wire, err)
+			}
+			if send.Return() != nil || send.Return() != ErrClosed || sibling.Return() != nil {
+				t.Fatal("original receipts failed to retire independently")
+			}
+		})
 	}
 }
 

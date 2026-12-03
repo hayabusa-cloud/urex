@@ -86,8 +86,9 @@ structure Slots where
 def Slots.endpoint (x : Slots) : Endpoint := ⟨some x.owner,x.index,x.endpointGeneration⟩
 def Slots.handle (x : Slots) : Handle := ⟨some x.provider,x.endpoint,x.slot,x.recordGeneration⟩
 
-def recordAt (x : Slots) (h : Nat) (t : Reservation) (f : Flight) : Record :=
-  ⟨x.recordGeneration, match f.stage with | .finished _ => .receipt | _ => .queued, result h f, -1, t⟩
+def recordAt (x : Slots) (h n : Nat) (t : Reservation) (f : Flight) : Record :=
+  ⟨x.recordGeneration, match f.stage with | .finished _ => .receipt | _ => .queued, result h f, -1, t,
+   (match f.stage with | .running _ | .stopped .. => true | _ => false), ⟨n,f.offset⟩⟩
 
 def Slots.heap (x : Slots) (r : Record) : Heap :=
   let c := x.connections[x.index]
@@ -95,23 +96,23 @@ def Slots.heap (x : Slots) (r : Record) : Heap :=
   ⟨change x.outside.providers x.provider ⟨some x.owner, x.connections.set x.index updated⟩,
    change x.outside.residents x.owner (x.residents.set x.index ⟨x.endpointGeneration,true⟩ x.residentIndex)⟩
 
-theorem selected_cell (x : Slots) (h : Nat) (t : Reservation) (f : Flight) :
-    matching (x.heap (recordAt x h t f)) x.handle = some (recordAt x h t f) := by
+theorem selected_cell (x : Slots) (h n : Nat) (t : Reservation) (f : Flight) :
+    matching (x.heap (recordAt x h n t f)) x.handle = some (recordAt x h n t f) := by
   simp [matching,Slots.heap,Slots.handle,Slots.endpoint,recordAt,x.endpointFresh,x.residentIndex,change]
 
 /-- Storage in other providers has no observable role in this one-provider
     profile. The returned reservation is the one carried at admission. -/
 theorem completed_prefix (p : Program) (cert : Certified p) (x : Slots) {h n closed t f s}
     (run : Prefix 8192 h n closed t f s) (done : f.stage = .finished why) :
-    let r := recordAt x h t f
+    let r := recordAt x h n t f
     let w := x.heap r
     ∃ c cut next, (w.providers x.provider).connections[x.index.val]? = some c ∧ Published p x.handle c r cut ∧
       cut.ticket = t ∧ returnTicket .subtract s t = some next ∧ Balanced next ∧ returnTicket .subtract next t = none ∧
       (∀ j, j ≠ t.slot.toNat → next.cells j = s.cells j) ∧
       (∀ axis, next.used (s.cells t.slot.toNat).control axis = s.used (s.cells t.slot.toNat).control axis - (s.cells t.slot.toNat).amount axis) := by
-  let r := recordAt x h t f
+  let r := recordAt x h n t f
   obtain ⟨provider,c,cut,next,owner,conn,pub,debitResult,balanced,once,others,used⟩ := prefix_returns
-    (by decide : 0 < 8192) p cert (x.heap r) x.handle r run (selected_cell x h t f)
+    (by decide : 0 < 8192) p cert (x.heap r) x.handle r run (selected_cell x h n t f)
     (by simp [r,recordAt,done]) rfl done
   have same : provider = x.provider := (Option.some.inj owner).symm
   have ticket : cut.ticket = t := pub.ticket

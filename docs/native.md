@@ -6,7 +6,7 @@ The profile supports one listener, big-endian BinaryStream headers and payloads 
 
 ## Output
 
-Borrow a draft, write up to two segments, and commit the payload length. Finish using writable views before committing. This helper returns a receipt on acceptance and releases its storage on rejection.
+`Borrow` lends up to two segments of reusable storage. Initialize every byte in the prefix you commit and finish using all writable views before `Commit` or `Abort`. This helper returns a receipt on acceptance and releases its storage on rejection.
 
 ```go
 func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (urex.Receipt, error) {
@@ -29,7 +29,9 @@ func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (ure
 }
 ```
 
-`Borrow` returning `ErrWouldBlock` acquires nothing. A failed `TrySend` leaves the sealed record with the caller, who can also keep it for a retry. A pending outbound connect returns `ErrNotConnected`. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`. On acceptance the owner queues the entire record, including an empty message, and handles submission pressure and partial writes.
+`Borrow` returning `ErrWouldBlock` acquires nothing. `TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+
+The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
 
 | `receipt.Observe()` | What the caller can do |
 |---|---|
@@ -37,7 +39,7 @@ func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (ure
 | `Released` | The host has finished using the backing. A target completion after stop can increase `Written` up to this point. |
 | `Done && Released` | Call `receipt.Return()` once to free the record slot and its original reservation. |
 
-`OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return a receipt or a previously taken message. `HandleError` receives the initiating error even if the callback calls `Abort`. Peer acknowledgment requires an application protocol.
+`OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return other completed receipts and previously taken messages. A draft borrowed before stop stays writable until `draft.Abort()` or `draft.Commit(n)` succeeds. If you commit it after stop, return the sealed record. `HandleError` receives the initiating error even if the callback calls `Framed.Abort`. Peer acknowledgment requires an application protocol.
 
 ## Input and termination
 

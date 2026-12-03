@@ -184,7 +184,8 @@ func compiledCodec(root string, roots, hashes map[string]string, modfile string)
 		}
 		phases[phase] = true
 	}
-	if err := owner.outputBlockStorage(); err != nil {
+	blockBytes, err := owner.outputBlockBytes(conf.Sizes)
+	if err != nil {
 		return codecInput{}, err
 	}
 	method, err := codec.declaration("decoder.go", "(*"+framerPath+".Decoder).Decode")
@@ -234,7 +235,8 @@ func compiledCodec(root string, roots, hashes map[string]string, modfile string)
 		return codecInput{}, err
 	}
 	for _, site := range []struct{ file, name string }{
-		{"native.go", urexPath + ".NewFramed"}, {"assembly.go", urexPath + ".inputEnvelope"},
+		{"native.go", urexPath + ".NewFramed"}, {"native.go", "(" + urexPath + ".Draft).Bytes"},
+		{"assembly.go", urexPath + ".inputEnvelope"},
 		{"assembly.go", "(*" + urexPath + ".Framed).assemble"}, {"runtime.go", "(*" + urexPath + ".Runtime).onRecv"},
 	} {
 		fn, err := owner.declaration(site.file, site.name)
@@ -276,7 +278,7 @@ func compiledCodec(root string, roots, hashes map[string]string, modfile string)
 	if err := codec.layout(); err != nil {
 		return codecInput{}, err
 	}
-	header, err := outputHeader(owner, codec)
+	header, err := outputHeader(owner, codec, conf.Sizes, blockBytes)
 	if err != nil {
 		return codecInput{}, err
 	}

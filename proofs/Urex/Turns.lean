@@ -24,37 +24,40 @@ theorem claim_stable (ok : Stable w) (p : Place) : Stable (claim w p e v cls fre
 
 /-- The provider books input first. If the second call refuses, the first
     booking is returned at its original generation. -/
-def prepare (w : Heap) (e : Endpoint) (blocks : Nat) (controlFits : Bool) : Heap :=
-  if (w.fields .input).isSome || (w.fields .control).isSome then w
+def prepare (w : Heap) (e : Endpoint) (blocks : Nat) (controlFits : Bool)
+    (inputKey : Field := .input) (controlKey : Field := .control) : Heap :=
+  if (w.fields inputKey).isSome || (w.fields controlKey).isSome then w
   else
-    let a := acquire w .input e (Framed.inputAmount blocks) false
-    if !(a.fields .input).isSome then a
+    let a := acquire w inputKey e (Framed.inputAmount blocks) false
+    if !(a.fields inputKey).isSome then a
     else
-      let b := if controlFits then acquire a .control e Framed.controlAmount true else a
-      if (b.fields .control).isSome then b else refund b .input
+      let b := if controlFits then acquire a controlKey e Framed.controlAmount true else a
+      if (b.fields controlKey).isSome then b else refund b inputKey
 
-theorem prepare_stable (ok : Stable w) (e : Endpoint) (blocks : Nat) (fits : Bool) :
-    Stable (prepare w e blocks fits) := by
-  let a := acquire w .input e (Framed.inputAmount blocks) false
-  let b := if fits then acquire a .control e Framed.controlAmount true else a
-  have ha : Stable a := reserve_stable ok .input
+theorem prepare_stable (ok : Stable w) (e : Endpoint) (blocks : Nat) (fits : Bool)
+    (inputKey : Field := .input) (controlKey : Field := .control)
+    (keepInput : temporary inputKey = false := by decide) (keepControl : temporary controlKey = false := by decide) :
+    Stable (prepare w e blocks fits inputKey controlKey) := by
+  let a := acquire w inputKey e (Framed.inputAmount blocks) false
+  let b := if fits then acquire a controlKey e Framed.controlAmount true else a
+  have ha : Stable a := acquire_stable ok _ keepInput
   have hb : Stable b := by
     unfold b
     split
-    · exact reserve_stable ha .control
+    · exact acquire_stable ha _ keepControl
     · exact ha
-  change Stable (if (w.fields .input).isSome || (w.fields .control).isSome then w else
-    if !(a.fields .input).isSome then a else if (b.fields .control).isSome then b else refund b .input)
+  change Stable (if (w.fields inputKey).isSome || (w.fields controlKey).isSome then w else
+    if !(a.fields inputKey).isSome then a else if (b.fields controlKey).isSome then b else refund b inputKey)
   split
   · exact ok
   · split
     · exact ha
     · split
       · exact hb
-      · exact give_stable hb .input
+      · exact refund_stable hb inputKey
 
 /-- An inbox discard can return any finite batch of messages. Each count is
-    the number of outstanding spans at the inner input-release call. -/
+    the number of outstanding spans at the inner inputKey-release call. -/
 def discard (p : Reads) (w : Heap) (ended : Bool) (batch : List (Nat × Nat)) : Heap :=
   batch.foldl (fun s m => returnMessage p m.1 ended m.2 s) w
 
@@ -106,25 +109,26 @@ theorem initialized_schedule (o n ctl : Nat) (schedule : List Turn) :
     Stable (schedule.foldl (advance proper Close.checked) (initial o n ctl)) :=
   stable_schedule (initially_stable o n ctl) schedule
 
-private theorem prepare_output (w : Heap) (e : Endpoint) (n i : Nat) (fit : Bool) :
-    (prepare w e n fit).fields (.output i) = w.fields (.output i) := by
-  let a := acquire w .input e (Framed.inputAmount n) false
-  let b := if fit then acquire a .control e Framed.controlAmount true else a
-  have ha : a.fields (.output i) = w.fields (.output i) := acquire_other w (by simp)
-  have hb : b.fields (.output i) = w.fields (.output i) := by
+theorem prepare_other (w : Heap) (e : Endpoint) (n : Nat) (fit : Bool)
+    (inputKey controlKey : Field) (offInput : key ≠ inputKey) (offControl : key ≠ controlKey) :
+    (prepare w e n fit inputKey controlKey).fields key = w.fields key := by
+  let a := acquire w inputKey e (Framed.inputAmount n) false
+  let b := if fit then acquire a controlKey e Framed.controlAmount true else a
+  have ha : a.fields key = w.fields key := acquire_other w offInput
+  have hb : b.fields key = w.fields key := by
     unfold b
     split
-    · exact (acquire_other a (by simp)).trans ha
+    · exact (acquire_other a offControl).trans ha
     · exact ha
-  change (if (w.fields .input).isSome || (w.fields .control).isSome then w else
-    if !(a.fields .input).isSome then a else if (b.fields .control).isSome then b else refund b .input).fields _ = _
+  change (if (w.fields inputKey).isSome || (w.fields controlKey).isSome then w else
+    if !(a.fields inputKey).isSome then a else if (b.fields controlKey).isSome then b else refund b inputKey).fields _ = _
   split
   · rfl
   · split
     · exact ha
     · split
       · exact hb
-      · simpa only [refund_fields,reduceCtorEq,ite_false] using hb
+      · simpa [refund_fields,offInput] using hb
 
 private theorem existing_output (w : Heap) (p : Place) (stored : w.fields (.output i) = some b) :
     (claim w p e v cls fresh).fields (.output i) = some b := by
@@ -156,7 +160,7 @@ def Turn.returns (i : Nat) : Turn → Bool
 theorem preserves_output (stored : w.fields (.output i) = some b) (t : Turn) (keep : t.returns i = false) :
     (advance proper Close.checked w t).fields (.output i) = some b := by
   cases t with
-  | prepare e n fit => exact (prepare_output w e n i fit).trans stored
+  | prepare e n fit => exact (prepare_other w e n fit .input .control (by simp) (by simp)).trans stored
   | arm | borrow => exact existing_output w _ stored
   | returnMessage j ended loans => exact (message_preserves_output w j i ended loans).trans stored
   | stop batch => exact (discard_output w batch).trans stored

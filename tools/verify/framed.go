@@ -163,7 +163,15 @@ func framedSource(root string, hashes map[string]string) (framedProgram, error) 
 		v.Value = "1"
 	}
 	p.block = n
-	p.wire, err = wirePrefixSource(decls)
+	borrow, ok := decls["*Framed.Borrow"].(*ast.FuncDecl)
+	if !ok {
+		return p, fmt.Errorf("missing Framed.Borrow")
+	}
+	draft, ok := decls["Draft.Bytes"].(*ast.FuncDecl)
+	if !ok {
+		return p, fmt.Errorf("missing Draft.Bytes")
+	}
+	p.wire, err = wirePrefixSource(borrow, draft, send)
 	if err != nil {
 		return p, err
 	}
@@ -185,10 +193,6 @@ func framedSource(root string, hashes map[string]string) (framedProgram, error) 
 	})
 	if guards != 1 {
 		return p, fmt.Errorf("unrecognized deferred finalizer claim test")
-	}
-	borrow, ok := decls["*Framed.Borrow"].(*ast.FuncDecl)
-	if !ok {
-		return p, fmt.Errorf("missing Framed.Borrow")
 	}
 	p.borrowGuard, err = borrowRefusal(borrow)
 	if err != nil {
@@ -329,5 +333,5 @@ theorem routed_refines : Framed.RoutedReturns program := Framed.routed_returns p
 #print axioms borrow_guard_refines
 #print axioms borrow_refusal_stutters
 end Urex.Receipt.Source
-`, p.block, p.recheck, strings.Join(charge, ", "), p.borrowGuard) + p.owner.lean() + p.receive + p.packing + p.loans + p.callback + p.connect + p.backing + p.messages + p.queue + p.preparation + p.commit + p.residency + p.routes
+`, p.block, p.recheck, strings.Join(charge, ", "), p.borrowGuard)
 }

@@ -11,6 +11,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 //go:embed output_header.lean.in
@@ -59,26 +60,55 @@ end Urex.OutputIssue.Source
 // The encoder writes the complete compact header without reading old bytes.
 // The reviewed declarations fix its branches, nil byte order, array stores
 // and conversions. Read the thresholds and actual destination from this build.
-func outputHeader(owner, codec *checkedPackage) (string, error) {
+func outputHeader(owner, codec *checkedPackage, sizes types.Sizes, blockBytes int64) (string, error) {
 	record := owner.pkg.Scope().Lookup("frameRecord")
-	if record == nil {
-		return "", fmt.Errorf("missing frameRecord")
+	conn := owner.pkg.Scope().Lookup("framedConn")
+	if record == nil || conn == nil {
+		return "", fmt.Errorf("missing framed record storage")
+	}
+	rows, path, _ := types.LookupFieldOrMethod(conn.Type(), false, owner.pkg, "records")
+	if rows == nil || len(path) != 1 {
+		return "", fmt.Errorf("missing direct framedConn.records")
+	}
+	array, ok := rows.Type().Underlying().(*types.Slice)
+	if !ok || !types.Identical(array.Elem(), record.Type()) {
+		return "", fmt.Errorf("framedConn.records must store frameRecord values")
 	}
 	field, index, _ := types.LookupFieldOrMethod(record.Type(), false, owner.pkg, "header")
-	if field == nil || len(index) != 1 {
+	structure, ok := record.Type().Underlying().(*types.Struct)
+	if !ok || field == nil || len(index) != 1 {
 		return "", fmt.Errorf("missing direct frameRecord.header")
 	}
 	header, ok := field.Type().Underlying().(*types.Array)
 	if !ok || !types.Identical(header.Elem(), types.Typ[types.Byte]) {
 		return "", fmt.Errorf("frameRecord.header must own its byte array")
 	}
+	fields := make([]*types.Var, structure.NumFields())
+	for i := range fields {
+		fields[i] = structure.Field(i)
+	}
+	offsets := sizes.Offsetsof(fields)
+	var metadata []string
+	for i, f := range fields {
+		if i != index[0] {
+			metadata = append(metadata, fmt.Sprintf("(%d,%d)", offsets[i], sizes.Sizeof(f.Type())))
+		}
+	}
 	commit, err := owner.declaration("native.go", "("+urexPath+".Draft).Commit")
 	if err != nil {
 		return "", err
 	}
-	call, err := receiveSite(commit, func(s *ast.SelectorExpr) bool { return syntax(s) == "framer.EncodeHeader" })
-	if err != nil || !named(owner.info.Uses[call.Sel], framerPath, "EncodeHeader") {
+	call, err := receiveCall(commit, "framer.EncodeHeader", 3)
+	if err != nil || !named(owner.info.Uses[call.Fun.(*ast.SelectorExpr).Sel], framerPath, "EncodeHeader") {
 		return "", fmt.Errorf("Draft.Commit must call framer.EncodeHeader directly")
+	}
+	dst, ok := call.Args[0].(*ast.SliceExpr)
+	if !ok || syntax(dst) != "r.header[:]" {
+		return "", fmt.Errorf("Draft.Commit must encode into the full inline header")
+	}
+	selection := owner.info.Selections[dst.X.(*ast.SelectorExpr)]
+	if selection == nil || selection.Obj() != field {
+		return "", fmt.Errorf("Draft.Commit must select frameRecord.header")
 	}
 	for _, shape := range []struct{ name, digest string }{
 		{"EncodeHeader", "b9bfc5239c05277559f47e064737c6e85071d33c9582b50273f93df8019f88cf"},
@@ -133,5 +163,6 @@ func outputHeader(owner, codec *checkedPackage) (string, error) {
 		}
 		limits = append(limits, n)
 	}
-	return fmt.Sprintf(outputHeaderProof, append(limits, header.Len())...), nil
+	return fmt.Sprintf(outputHeaderProof, append(limits, header.Len(), sizes.Sizeof(record.Type()),
+		offsets[index[0]], strings.Join(metadata, ","), blockBytes)...), nil
 }

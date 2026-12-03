@@ -12,13 +12,80 @@ import (
 
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
 )
+
+func TestFramedSendKeepsIssuedReceipt(t *testing.T) {
+	for _, order := range []string{"queue before submit", "queue after submit"} {
+		t.Run(order, func(t *testing.T) {
+			h := newNativeWireHarness(t, false)
+			rt, f := h.rt, h.rt.opts.Framed
+			c := &f.conns[0]
+			f.options.OnReceipt = nil
+			head := queueNativeByte(t, f, c.endpoint)
+			charge := c.records[head.slot].charge
+			var sibling Receipt
+			if order == "queue before submit" {
+				sibling = queueNativeByte(t, f, c.endpoint)
+			}
+			if err := rt.Poll(); err != nil {
+				t.Fatal(err)
+			}
+			if !c.records[head.slot].host {
+				t.Fatal("the submitted SEND must hold the first receipt")
+			}
+			if order == "queue after submit" {
+				sibling = queueNativeByte(t, f, c.endpoint)
+			}
+			r := &c.records[c.head]
+			if c.head != head.slot || r.next != sibling.slot || r.charge != charge ||
+				r.generation != head.generation || !r.host || c.records[sibling.slot].host {
+				t.Fatal("appending a sibling changed ownership of the submitted SEND")
+			}
+			if err := head.Return(); err != ErrWouldBlock {
+				t.Fatalf("return while posted = %v", err)
+			}
+			f.options.OnReceipt = func(got Receipt) {
+				if got != head && got != sibling {
+					t.Fatal("unknown receipt")
+				}
+				if got == sibling {
+					if _, alive := head.Observe(); alive {
+						t.Fatal("sibling completed before the head was returned")
+					}
+				}
+				if result, ok := got.Observe(); !ok || !result.Done || !result.Released || result.Err != nil || result.Written != 1 {
+					t.Fatalf("completed receipt = %+v, live = %t", result, ok)
+				}
+				if err := got.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pollNativeUntil(t, rt, func() bool { _, alive := sibling.Observe(); return !alive })
+			if err := head.Return(); err != ErrClosed {
+				t.Fatalf("second return = %v", err)
+			}
+		})
+	}
+}
 
 // Inspect the retained SQE only while its route still owns the extension.
 // The expected payload addresses come from the producer before it seals.
 func TestFramedPublishedSend(t *testing.T) {
-	for _, mode := range []string{"complete", "stop during payload"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		prefix     []int32
+		stop       bool
+		stopOffset int
+	}{
+		{name: "complete"},
+		{name: "stop during header", stop: true},
+		{name: "stop during payload", stop: true, stopOffset: 3},
+		{name: "short header then retry", prefix: []int32{1, -int32(zcall.EAGAIN)}},
+		{name: "short payload then retry", prefix: []int32{3, 4091, -int32(zcall.EAGAIN)}},
+		{name: "retry before final byte", prefix: []int32{3, 8192, 8, -int32(zcall.EAGAIN)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newNativeWireHarness(t, false)
 			rt, f := h.rt, h.rt.opts.Framed
 			c := &f.conns[0]
@@ -50,6 +117,22 @@ func TestFramedPublishedSend(t *testing.T) {
 			}
 			r := &c.records[receipt.slot]
 			header := []byte{254, 0x20, 0x09}
+			// Script host outcomes before the first real submission. The peer
+			// will receive exactly the suffix sent by the actual kernel SQEs.
+			credited := 0
+			for _, res := range tc.prefix {
+				if r.host || c.head != receipt.slot {
+					t.Fatal("scripted completion needs an idle queue head")
+				}
+				r.host = true
+				f.written(c, &uring.CQEView{Res: res})
+				if res > 0 {
+					credited += int(res)
+				}
+				if result, ok := receipt.Observe(); !ok || result.Done || r.host || r.offset != credited {
+					t.Fatalf("completion %d left receipt %+v at offset %d, want %d", res, result, r.offset, credited)
+				}
+			}
 			var seen [3]bool
 			check := func() takt.Token {
 				t.Helper()
@@ -91,11 +174,23 @@ func TestFramedPublishedSend(t *testing.T) {
 				return found
 			}
 			pollNativeUntil(t, rt, func() bool {
-				check()
-				return r.result.Released || mode == "stop during payload" && seen[1]
+				posted := check() != 0
+				return r.result.Released || tc.stop && posted && r.offset >= tc.stopOffset
 			})
-			if mode == "stop during payload" {
+			if tc.stop {
 				target := check()
+				spare, err := f.Borrow(e, 8193)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkBytes := func() {
+					t.Helper()
+					if !bytes.Equal(r.header[:r.headerLen], header) ||
+						!bytes.Equal(c.blocks[r.blocks[0]][:], payload[:head]) ||
+						!bytes.Equal(c.blocks[r.blocks[1]][:committed-head], payload[head:]) {
+						t.Fatal("sibling write changed the stopped frame before target completion")
+					}
+				}
 				var held, released bool
 				f.options.OnReceipt = func(got Receipt) {
 					s, ok := got.Observe()
@@ -110,9 +205,28 @@ func TestFramedPublishedSend(t *testing.T) {
 						t.Fatal("target lost before its terminal completion")
 					}
 					held = true
+					for segment, length := range [2]int{8192, 1} {
+						view := spare.Bytes(segment)
+						if len(view) != length {
+							t.Fatalf("sibling segment %d has length %d, want %d", segment, len(view), length)
+						}
+						for i := range view {
+							view[i] = 0xcc
+						}
+					}
+					checkBytes()
+					sealed, err := spare.Commit(8193)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checkBytes()
+					if err := sealed.Return(); err != nil {
+						t.Fatal(err)
+					}
 					if err := sibling.Return(); err != nil {
 						t.Fatal(err)
 					}
+					checkBytes()
 					if check() != target || rt.Poll() != ErrWouldBlock {
 						t.Fatal("sibling return or reentry disturbed the stopped target")
 					}
@@ -125,16 +239,23 @@ func TestFramedPublishedSend(t *testing.T) {
 				if err := sibling.Return(); err != nil {
 					t.Fatal(err)
 				}
-				if seen != [3]bool{true, true, true} || r.result.Err != nil || r.result.Written != committed {
-					t.Fatalf("observed slices %v, result %+v", seen, r.result)
+				if r.result.Err != nil || r.result.Written != committed {
+					t.Fatalf("unexpected completed receipt %+v", r.result)
 				}
 			}
-			if check() != 0 || !seen[0] || !seen[1] {
-				t.Fatal("missing header, payload or terminal route removal")
+			if check() != 0 {
+				t.Fatal("terminal receipt still has a SEND route")
+			}
+			wantSlices := [3]bool{credited < len(header), credited < len(header)+head && (!tc.stop || tc.stopOffset >= len(header)), !tc.stop}
+			if seen != wantSlices {
+				t.Fatalf("after %d credited bytes observed slices %v, want %v", credited, seen, wantSlices)
 			}
 			// The first record contributed the two bytes 01 78.
-			want := append([]byte{1, 'x'}, header...)
-			want = append(want, payload[:r.result.Written]...)
+			wire := append(header, payload...)
+			if r.offset < credited || r.offset > len(wire) || r.result.Written != max(0, r.offset-len(header)) {
+				t.Fatalf("invalid credited wire offset %d with receipt %+v", r.offset, r.result)
+			}
+			want := append([]byte{1, 'x'}, wire[credited:r.offset]...)
 			got := make([]byte, len(want))
 			read := 0
 			pollNativeUntil(t, rt, func() bool {

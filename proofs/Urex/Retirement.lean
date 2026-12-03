@@ -1,7 +1,7 @@
 /- ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
    Use of this source code is governed by a MIT-style license in LICENSE. -/
 import Urex.Callback
-import Urex.Owner
+import Urex.CallerClaims
 import Urex.OutputBacking
 import Urex.MessagePins
 
@@ -59,6 +59,21 @@ structure Accounted (o : Owner) (s : State) : Prop where
     s.backing.held i = []
 
 theorem Accounted.allocator (ok : Accounted o s) : Consistent s.custody := ok.heap.toConsistent
+
+/-- A successful SEND and its CQE write the host field of one physical record. -/
+def markHost (s : State) (i : Nat) (value : Bool) : State :=
+  {s with record := fun j => {s.record j with host := change (fun k => (s.record k).host) i value j}}
+
+theorem markHost_accounted (ok : Accounted o s) (i : Nat) (value : Bool) :
+    Accounted o (markHost s i value) := {ok with}
+
+def setOffset (s : State) (i off : Nat) : State :=
+  {s with record := fun j =>
+    let r := s.record j
+    {r with cursor := {r.cursor with offset := change (fun k => (s.record k).cursor.offset) i off j}}}
+
+theorem setOffset_accounted (ok : Accounted o s) (i off : Nat) :
+    Accounted o (setOffset s i off) := {ok with}
 
 def handle (o : Owner) (i : Nat) (generation : UInt64) : Handle :=
   ⟨some o.provider, o.endpoint, i, generation⟩
@@ -345,15 +360,62 @@ theorem message_backing (ok : Accounted o s) (held : s.messages = before ++ m ::
 
 def CallerOwned (r : Record) : Prop := r.phase = .draft ∨ r.phase = .sealed
 
-/-- Successful returns select issued capabilities on this stopped resident.
-    Read-only observations and rejected operations leave this state unchanged. -/
+def sealRecord (s : State) (i length : Nat) : State :=
+  let r := s.record i
+  {s with record := change s.record i {r with phase := .sealed, cursor := {r.cursor with length := length}}}
+
+theorem seal_accounted (ok : Accounted o s) (draft : (s.record i).phase = .draft) (length : Nat) :
+    Accounted o (sealRecord s i length) := by
+  refine {ok with outputs := ?_, empty := ?_}
+  · intro j active
+    by_cases eq : j = i
+    · subst j
+      simpa [sealRecord,change] using ok.outputs i (by simp [draft])
+    · simpa [sealRecord,change,eq] using ok.outputs j (by simpa [sealRecord,change,eq] using active)
+  · intro j released
+    apply ok.empty
+    by_cases eq : j = i
+    · subst j
+      exact .inr (.inr (by simpa [sealRecord,change] using released))
+    · simpa [sealRecord,change,eq] using released
+
+/-- Changing other ticket fields on the shared ledger leaves the resident's
+    records, input loans and taken messages accounted for. -/
+theorem Accounted.withCustody (ok : Accounted o s) (stable : Stable w)
+    (outputs : ∀ i, w.fields (.output i) = s.custody.fields (.output i))
+    (loans : ∀ i, w.fields (.chunkLoan i) = s.custody.fields (.chunkLoan i))
+    (messages : ∀ i, w.fields (.message i) = s.custody.fields (.message i)) :
+    Accounted o {s with custody := w} where
+  heap := stable
+  outputs := by simpa only [outputs] using ok.outputs
+  inputs := by simpa only [loans] using ok.inputs
+  taken := by simpa only [messages] using ok.taken
+  messageFields := by simpa only [messages] using ok.messageFields
+  unique := ok.unique
+  counts := ok.counts
+  slots := ok.slots
+  mode := ok.mode
+  arena := ok.arena
+  empty := ok.empty
+
+theorem caller_accounted (call : CallerClaims.Call s.custody op result w) (ok : Accounted o s) :
+    Accounted o {s with custody := w} :=
+  ok.withCustody (call.stable ok.heap) (fun i => call.field (f := .output i) (by simp))
+    (fun i => call.field (f := .chunkLoan i) (by simp)) (fun i => call.field (f := .message i) (by simp))
+
+/-- A callback can commit a borrowed draft, return resident capabilities or
+    use a caller-owned reservation. A refused call can leave the heap unchanged. -/
 inductive Calls (p : Program) (o : Owner) : State → State → Prop where
   | done (s) : Calls p o s s
+  | policy (call : CallerClaims.Call s.custody op result w) :
+      Calls p o {s with custody := w} t → Calls p o s t
   | receipt (h : Handle) (issued : h.provider = some o.provider → h.endpoint = o.endpoint → h.slot < o.records) :
       Calls p o (returnReceipt p o s h) t → Calls p o s t
   | loan (held : s.loans = before ++ l :: after) :
       Calls p o (returnLoan s l (before ++ after)) t → Calls p o s t
   | message (h : Handle) : Calls p o (tryMessage o s h).2 t → Calls p o s t
+  | commit (draft : (s.record i).phase = .draft) (length : Nat) :
+      Calls p o (sealRecord s i length) t → Calls p o s t
   | discard (h : Handle) (inside : h.slot < o.records)
       (issued : h = handle o h.slot (s.record h.slot).generation) (owned : CallerOwned (s.record h.slot)) :
       Calls p o (returnOutput s h.slot) t → Calls p o s t
@@ -361,6 +423,7 @@ inductive Calls (p : Program) (o : Owner) : State → State → Prop where
 theorem Calls.accounted (calls : Calls p o s t) (ok : Accounted o s) : Accounted o t := by
   induction calls with
   | done => exact ok
+  | policy call _ ih => exact ih (caller_accounted call ok)
   | receipt h _ _ ih =>
     apply ih
     unfold returnReceipt
@@ -371,6 +434,47 @@ theorem Calls.accounted (calls : Calls p o s t) (ok : Accounted o s) : Accounted
     · rw [refused] at ih; exact ih ok
     · rw [result] at ih; exact ih (returnTaken_accounted ok held)
   | discard _ _ _ _ _ ih => exact ih (returnOutput_accounted ok _)
+  | commit draft length _ ih => exact ih (seal_accounted ok draft length)
+
+/-- Lift each grant and its matching return into the same heap as the resident.
+    The caller can use the same storage name on the next round. -/
+theorem caller_rounds (p : Program) (o : Owner)
+    (run : Lifetime.Rounds Lifetime.checked gate cap cls ledger requests finalLedger) :
+    ∀ (s : State), s.custody.ledger = ledger → Stable s.custody → s.custody.fields (.caller name) = none →
+      ∃ w, w.ledger = finalLedger ∧ w.fields = s.custody.fields ∧ Calls p o s {s with custody := w} := by
+  induction run with
+  | nil =>
+    intro s base _ _
+    exact ⟨s.custody,base,rfl,.done _⟩
+  | @cons amount ledger ep t live back xs z _ grant give _ ih =>
+    intro s base ok empty
+    subst ledger
+    cases head : s.custody.ledger.head cls with
+    | negSucc n => simp [Lifetime.execute,head] at grant
+    | ofNat i =>
+      rw [Lifetime.execute_head head] at grant
+      split at grant
+      · simp at grant
+      next fresh =>
+        cases grant
+        let b : Binding := ⟨issuedTicket s.custody.ledger i,ep,amount,cls⟩
+        let booked := attach s.custody (.caller name) i ep amount cls
+        let repaid := detach booked (.caller name) b
+        have first : CallerClaims.Call s.custody (.reserve cls ep amount) (some (.issued b.ticket)) booked :=
+          .grant name empty head fresh
+        have stored : booked.fields (.caller name) = some b := by simp [booked,attach,b,change]
+        have last : CallerClaims.Call booked (.give b.ticket) (some (.returned b.ticket)) repaid := .give name stored
+        have paid := first.stable ok
+        have physical := last.physical paid.toConsistent
+        change Lifetime.execute Lifetime.checked (book s.custody.ledger i ep amount) (.give b.ticket) =
+          some (.returned b.ticket,repaid.ledger) at physical
+        rw [physical] at give
+        cases give
+        have fields : repaid.fields = s.custody.fields := by
+          funext f
+          by_cases eq : f = .caller name <;> simp [repaid,booked,detach,attach,change,eq,empty]
+        obtain ⟨w,final,rest,tail⟩ := ih {s with custody := repaid} rfl (last.stable paid) (fields ▸ empty)
+        exact ⟨w,final,rest.trans fields,.policy first (.policy last tail)⟩
 
 /-- Realize any chosen subset of issued message slots by calls with their
     original handles. Slots in the scanned prefix have already been kept. -/
@@ -427,6 +531,7 @@ theorem Calls.backing (calls : Calls p o s t) (cert : Certified p) (ok : Account
     HiddenDiscards keep t ∧ t.backing.restrict keep = s.backing.restrict keep := by
   induction calls with
   | done => exact ⟨hidden,rfl⟩
+  | policy call _ ih => exact ih (caller_accounted call ok) hidden
   | @receipt a b h _ _ ih =>
     obtain ⟨after,blocks⟩ := ih (by unfold returnReceipt; split <;> first | exact returnOutput_accounted ok _ | exact ok)
       (by unfold returnReceipt; split <;> first | exact return_hidden hidden ok _ | exact hidden)
@@ -441,6 +546,13 @@ theorem Calls.backing (calls : Calls p o s t) (cert : Certified p) (ok : Account
     rw [returned_backing ok,OutputBacking.restrict_release] at blocks
     have empty := (OutputBacking.restrict_held a.backing h.slot keep).trans (hidden h.slot owned)
     exact ⟨after,blocks.trans (OutputBacking.release_empty _ empty)⟩
+  | @commit a i _ draft length _ ih =>
+    apply ih (seal_accounted ok draft length)
+    intro j owned
+    by_cases same : j = i
+    · subst j
+      exact hidden i (Or.inl draft)
+    · exact hidden j (by simpa [sealRecord,change,same] using owned)
 
 /-- With every issued caller-owned handle available, these are exactly the
     block observations that every terminating return history preserves. -/
@@ -463,10 +575,66 @@ theorem callbacks_agree_iff (ok : Accounted o s) (cert : Certified p) (keep : Na
 def Preserves (s t : State) (i : Nat) : Prop :=
   t.record i = s.record i ∧ t.custody.fields (.output i) = s.custody.fields (.output i)
 
+/-- Returning ownership can vacate an output record. Only send admission
+    can introduce a queued record. -/
+theorem Calls.was_queued (calls : Calls p o s t) (queued : (t.record i).phase = .queued) :
+    (s.record i).phase = .queued := by
+  have returned (w : State) (j : Nat) (h : ((returnOutput w j).record i).phase = .queued) :
+      (w.record i).phase = .queued := by
+    by_cases same : i = j <;> simp_all [returnOutput,change,vacateRecord]
+  induction calls with
+  | done => exact queued
+  | policy _ _ ih => exact ih queued
+  | receipt h _ _ ih =>
+    have pending := ih queued
+    unfold returnReceipt at pending
+    split at pending
+    · exact returned _ _ pending
+    · exact pending
+  | loan _ _ ih => exact ih queued
+  | @message a _ h _ ih =>
+    rcases tryMessage_cases o a h with refused | ⟨_,_,_,_,_,result⟩
+    · rw [refused] at ih; exact ih queued
+    · rw [result] at ih; exact ih queued
+  | discard _ _ _ _ _ ih => exact returned _ _ (ih queued)
+  | @commit _ j _ _ length _ ih =>
+    have was := ih queued
+    by_cases eq : i = j <;> simp_all [sealRecord,change]
+
+/-- Any record still queued after caller returns kept its ordered list of blocks. -/
+theorem Calls.queued_blocks (calls : Calls p o s t) (live : (t.record i).phase = .queued) :
+    t.backing.held i = s.backing.held i := by
+  have returned (w : State) (j : Nat) (stays : ((returnOutput w j).record i).phase = .queued) :
+      (returnOutput w j).backing.held i = w.backing.held i := by
+    have away : i ≠ j := fun eq => by simp [returnOutput,change,eq,vacateRecord] at stays
+    unfold returnOutput
+    split <;> first | rfl | exact OutputBacking.other_slot _ away
+  induction calls with
+  | done => rfl
+  | policy _ _ ih => exact ih live
+  | receipt h _ tail ih =>
+    apply (ih live).trans
+    have stays := tail.was_queued live
+    unfold returnReceipt at stays ⊢
+    split
+    next yes => exact returned _ _ (by simpa only [ite_eq_left yes] using stays)
+    next => rfl
+  | loan _ _ ih => exact ih live
+  | @message a _ h tail ih =>
+    apply (ih live).trans
+    rcases tryMessage_cases o a h with refused | ⟨_,_,_,_,_,accepted⟩
+    · rw [refused]
+    · rw [accepted]; rfl
+  | discard _ _ _ _ tail ih => exact (ih live).trans (returned _ _ (tail.was_queued live))
+  | commit _ _ _ ih => exact ih live
+
 theorem Calls.queued (calls : Calls p o s t) (cert : Certified p)
     (pending : (s.record i).phase = .queued) : Preserves s t i := by
   induction calls with
   | done => exact ⟨rfl,rfl⟩
+  | policy call _ ih =>
+    obtain ⟨node,field⟩ := ih pending
+    exact ⟨node,field.trans (call.field (by simp))⟩
   | @receipt a b h issued tail ih =>
     have same : Preserves a (returnReceipt p o a h) i := by
       by_cases eq : h.slot = i
@@ -492,6 +660,10 @@ theorem Calls.queued (calls : Calls p o s t) (cert : Certified p)
     obtain ⟨node,field⟩ := ih (by simpa [returnOutput,change,other] using pending)
     exact ⟨by simpa [returnOutput,change,other] using node,
       by simpa [returnOutput,refund_fields,other] using field⟩
+  | @commit a j _ draft length _ ih =>
+    have other : i ≠ j := fun eq => by simp [eq,draft] at pending
+    obtain ⟨node,field⟩ := ih (by simpa [sealRecord,change,other] using pending)
+    exact ⟨by simpa [sealRecord,change,other] using node,field⟩
 
 structure Entry where
   slot : Nat
@@ -542,21 +714,29 @@ def publish (s : State) (i : Nat) (closed : Nat) (written : Int) : State :=
   let visible := {r with phase := .receipt, next := -1, result := ⟨true,true,written,some closed⟩}
   {s with record := change s.record i visible, backing := s.backing.release i}
 
-theorem publish_accounted (ok : Accounted o s) (live : (s.record i).phase = .queued) :
-    Accounted o (publish s i closed written) := by
+/-- Releasing a queue head returns its blocks while its receipt still owns the ticket. -/
+theorem released_accounted (ok : Accounted o s) (live : (s.record i).phase = .queued) (host : Bool)
+    {result : SendResult} (released : result.released = true) :
+    Accounted o {s with
+      record := change s.record i {s.record i with phase := .receipt, next := -1, host, result}
+      backing := s.backing.release i} := by
   refine {ok with outputs := ?_, arena := .release ok.arena i, empty := ?_}
   · intro j active
     by_cases eq : j = i
     · subst j
       obtain ⟨b,field,ticket,ep,cls,_⟩ := ok.outputs i (by simp [live])
-      exact ⟨b,field,by simpa [publish,change] using ticket,ep,cls,by simp [publish,change]⟩
-    · simpa [publish,change,eq,OutputBacking.Arena.release,OutputBacking.other_slot _ eq] using
-        ok.outputs j (by simpa [publish,change,eq] using active)
+      exact ⟨b,field,by simpa [change] using ticket,ep,cls,by simp [change,released]⟩
+    · simpa [change,eq,OutputBacking.Arena.release,OutputBacking.other_slot _ eq] using
+        ok.outputs j (by simpa [change,eq] using active)
   · intro j done
     by_cases eq : j = i
-    · simp [publish,eq]
-    · simpa [publish,OutputBacking.Arena.release,OutputBacking.other_slot _ eq] using
-        ok.empty j (by simpa [publish,change,eq] using done)
+    · simp [eq]
+    · simpa [OutputBacking.Arena.release,OutputBacking.other_slot _ eq] using
+        ok.empty j (by simpa [change,eq] using done)
+
+theorem publish_accounted (ok : Accounted o s) (live : (s.record i).phase = .queued) :
+    Accounted o (publish s i closed written) :=
+  released_accounted ok live _ rfl
 
 theorem publish_hidden (hidden : HiddenDiscards keep s) (slot : Nat) :
     HiddenDiscards keep (publish s slot closed written) := by
@@ -666,9 +846,9 @@ theorem drain_with_frame {observe : Handle → α → State → α × State}
     result.cursor = -1 ∧ result.notices = xs.map (fun x => handle o x.slot x.generation) ∧
       Accounted o result.state ∧ result.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs ∧
       HiddenDiscards keep result.state ∧ (∀ i, (s.record i).phase = .queued →
-        (∀ y ∈ xs, i ≠ y.slot) → Preserves s result.state i) := by
+        (∀ y ∈ xs, i ≠ y.slot) → Preserves s result.state i ∧ result.state.backing.held i = s.backing.held i) := by
   induction xs generalizing s client with
-  | nil => exact ⟨rfl,rfl,ok,rfl,hidden,fun _ _ _ => ⟨rfl,rfl⟩⟩
+  | nil => exact ⟨rfl,rfl,ok,rfl,hidden,fun _ _ _ => ⟨⟨rfl,rfl⟩,rfl⟩⟩
   | cons x xs ih =>
     cases q with
     | cons inside phase gen next field charge different tail =>
@@ -692,7 +872,9 @@ theorem drain_with_frame {observe : Handle → α → State → α × State}
       have prior : Preserves s visible i := ⟨change_other _ _ _ _ (away x List.mem_cons_self),rfl⟩
       have held := calls.queued cert (i := i) (prior.1 ▸ pending)
       have kept := frame i (held.1 ▸ prior.1 ▸ pending) (fun y hy => away y (List.mem_cons_of_mem _ hy))
-      exact ⟨kept.1.trans (held.1.trans prior.1),kept.2.trans (held.2.trans prior.2)⟩
+      exact ⟨⟨kept.1.1.trans (held.1.trans prior.1),kept.1.2.trans (held.2.trans prior.2)⟩,
+        kept.2.trans ((calls.queued_blocks (held.1 ▸ prior.1 ▸ pending)).trans
+          (OutputBacking.other_slot _ (away x List.mem_cons_self)))⟩
 
 theorem drain_all {observe : Handle → α → State → α × State}
     (q : Queue o.records s xs) (ok : Accounted o s) (cert : Certified p)

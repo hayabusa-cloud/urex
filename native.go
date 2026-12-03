@@ -109,8 +109,9 @@ const (
 
 // NewFramed cold-provisions all payload and metadata storage. Bind it through
 // RuntimeOptions.Framed together with a Policy of the same resident capacity.
-// Budget must cover every selected input, output, receipt and retained loan;
-// capacity failure rejects before acquiring storage or publishing an endpoint.
+// Budget must cover every selected input, output, receipt and retained loan.
+// Runtime attaches the framed connection after both input and control reservations
+// succeed. If control is unavailable, it returns the input reservation.
 func NewFramed(o FramedOptions) (*Framed, error) {
 	if o.Residents == 0 {
 		o.Residents = 128

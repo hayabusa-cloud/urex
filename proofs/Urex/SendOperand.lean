@@ -238,6 +238,38 @@ theorem frame_count (l ids fd token b h n off) (positive : 0 < b) (more : off < 
     rw [← extent]
     omega
 
+/-- Bytes selected by this one SEND. A payload attempt stays in one block,
+    even when the committed frame spans two blocks. -/
+def sliceAgrees (mem : Nat → UInt8) (l : Layout) (s : WirePrefix.Backing)
+    (b : Nat) (header : List UInt8) (n off : Nat) : Prop :=
+  ∀ j < Receipt.Framed.sliceEnd b header.length n off - off,
+    if off < header.length then mem (l.header + off + j) = header[off+j]?.getD 0
+    else
+      let pos := off - header.length
+      let id := s.blockID (pos/b)
+      mem (l.block id + pos%b + j) = s.cell id (pos%b+j)
+
+/-- Every allowed timed copy returns its committed prefix exactly when the
+    selected bytes agree at each instant when this attempt is live. -/
+theorem frame_reads_iff (m : Memory) (live : Nat → Prop) (l : Layout) (s : WirePrefix.Backing)
+    (fd : Int32) (token : UInt64) (b : Nat) (header : List UInt8) (n off : Nat)
+    (positive : 0 < b) (more : off < header.length+n) :
+    delivers m (fun _ : Unit => frame l s.blockID fd token b header.length n off)
+      (fun t _ => live t) (fun _ j => WirePrefix.byteAt s b header (off+j)) ↔
+      ∀ t, live t → sliceAgrees (m t) l s b header n off := by
+  rw [delivers_iff]
+  have atByte (j : Nat) (inside : j < Receipt.Framed.sliceEnd b header.length n off - off) :=
+    WirePrefix.submitted_byte s header b n off j positive more (by omega)
+  constructor
+  · intro reads t active j inside
+    have eq := reads t () j active inside
+    rw [← atByte j inside] at eq
+    split <;> rename_i branch <;> simpa [frame, WirePrefix.submitted, branch] using eq
+  · intro agree t _ j active inside
+    have eq := agree t active j inside
+    rw [← atByte j inside]
+    by_cases branch : off < header.length <;> simpa [frame, WirePrefix.submitted, branch] using eq
+
 def represents (mem : Nat → UInt8) (l : Layout) (s : WirePrefix.Backing)
     (b : Nat) (header : List UInt8) : Prop :=
   (∀ i, i < header.length → mem (l.header+i) = header[i]?.getD 0) ∧

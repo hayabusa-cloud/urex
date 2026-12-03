@@ -45,6 +45,10 @@ def enqueue (tail : Int) (i : Nat) (s : State) (link : Int := i) : State :=
     let r := if j = i then {s.record i with phase := .queued, next := -1} else s.record j
     if (j : Int) = tail then {r with next := link} else r}
 
+theorem enqueue_host (s : State) (tail : Int) (i j : Nat) :
+    ((enqueue tail i s).record j).host = (s.record j).host := by
+  by_cases same : j = i <;> by_cases last : (j : Int) = tail <;> simp_all [enqueue]
+
 theorem enqueue_accounted (ok : Accounted o s) (sealed : (s.record i).phase = .sealed) (tail : Int) :
     Accounted o (enqueue tail i s) := by
   let t := enqueue tail i s
@@ -71,8 +75,12 @@ theorem enqueue_accounted (ok : Accounted o s) (sealed : (s.record i).phase = .s
 
 def finishHead (s : State) (i : Nat) (result : SendResult) : State :=
   {s with
-    record := change s.record i {s.record i with next := -1, phase := .receipt, result := result}
+    record := change s.record i {s.record i with next := -1, phase := .receipt, result := result, host := false}
     backing := s.backing.release i}
+
+theorem finishHead_accounted (ok : Accounted o s) (live : (s.record i).phase = .queued)
+    (released : result.released = true) : Accounted o (finishHead s i result) :=
+  released_accounted ok live false released
 
 structure Represents (bound : Nat) (ends : Ends) (s : State) (xs : List Entry) : Prop where
   chain : Queue bound s xs
@@ -187,9 +195,8 @@ theorem Represents.complete (r : Represents bound ends s (x :: xs)) (result : Se
       · have prior := r.covers j inRange (by simpa [finishHead,change,eq] using pending)
         simpa [eq] using prior
 
-/-- Queue ownership starts empty at prepare. Successful admission attaches
-    the sealed incarnation and its charge. Work between queue operations
-    may change all cells except the queued records and their ticket fields. -/
+/-- The FIFO starts empty. Admission links a sealed incarnation and its ticket.
+    A SEND can update the host mark and byte cursor without moving the head. -/
 inductive History (bound : Nat) : Ends → State → List Entry → Prop where
   | prepared (s) (clear : ∀ i < bound, (s.record i).phase ≠ .queued) : History bound ⟨-1,-1⟩ s []
   | accept (prior : History bound e s xs) (x : Entry) (inside : x.slot < bound)
@@ -199,6 +206,10 @@ inductive History (bound : Nat) : Ends → State → List Entry → Prop where
       History bound (e.push x.slot) (enqueue e.tail x.slot s) (xs ++ [x])
   | complete (prior : History bound e s (x :: xs)) (result : SendResult) :
       History bound (e.pop (s.record e.head.toNat).next) (finishHead s e.head.toNat result) xs
+  | mark (prior : History bound e s (x :: xs)) (value : Bool) :
+      History bound e (markHost s e.head.toNat value) (x :: xs)
+  | offset (prior : History bound e s (x :: xs)) (off : Nat) :
+      History bound e (setOffset s e.head.toNat off) (x :: xs)
   | other (prior : History bound e s xs) (frame : ∀ x ∈ xs, Preserves s t x.slot)
       (noNew : ∀ i < bound, (t.record i).phase = .queued → (s.record i).phase = .queued) :
       History bound e t xs
@@ -208,6 +219,13 @@ theorem History.represents (history : History bound e s xs) : Represents bound e
   | prepared _ clear => exact ⟨.nil,rfl,rfl,fun i hi ph => (clear i hi ph).elim⟩
   | accept _ x hi ph gen field charge ih => exact ih.enqueue x hi ph gen field charge
   | complete _ result ih => exact ih.complete result
+  | mark _ _ ih | offset _ _ ih =>
+    refine ⟨?_,ih.head,ih.tail,ih.covers⟩
+    have chain := ih.chain
+    generalize _ :: _ = ys at chain ⊢
+    induction chain with
+    | nil => exact .nil
+    | cons hi ph gen link field paid apart _ tail => exact .cons hi ph gen link field paid apart tail
   | other _ frame noNew ih =>
     exact ⟨ih.chain.transport frame,ih.head,ih.tail,fun i hi ph => ih.covers i hi (noNew i hi ph)⟩
 

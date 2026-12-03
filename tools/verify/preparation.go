@@ -15,7 +15,8 @@ var preparationProof string
 
 // The declaration digest fixes the success and refusal branches, the other
 // resource axes and the cold array writes. Extract both class choices, request
-// counts and the local tickets used for rollback and publication.
+// counts, the local tickets used for rollback and publication, and the resident
+// where the two successful bookings are stored.
 func preparationSource(decls map[string]ast.Node) (string, error) {
 	fn, ok := decls["*Framed.prepare"].(*ast.FuncDecl)
 	if !ok {
@@ -78,5 +79,18 @@ func preparationSource(decls map[string]ast.Node) (string, error) {
 		}
 		terms = append(terms, field)
 	}
+	resident, err := localDefinition(fn, "c")
+	if err != nil {
+		return "", err
+	}
+	index, err := addressedIndex(resident.Rhs[0], "f.conns")
+	if err != nil {
+		return "", err
+	}
+	slot, err := queueOperand(index, "e.slot", map[string]string{"e.slot": "_slot"})
+	if err != nil {
+		return "", err
+	}
+	terms = append(terms, slot)
 	return fmt.Sprintf(preparationProof, terms...), nil
 }

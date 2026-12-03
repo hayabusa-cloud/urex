@@ -13,29 +13,45 @@ import (
 	"testing"
 )
 
+func TestControlProgram(t *testing.T) {
+	imports := "import Init\n"
+	target := "\nnamespace Control\ntheorem held : True := by\n  exact\n\n    True.intro\ndef unused : Nat := 0\nend Control\n"
+	later := "\nnamespace Later\ntheorem last : True := by trivial\nend Later\n"
+	sections := []string{imports, target, later}
+	program, first, last := controlProgram(sections, "held")
+	if program != imports+target || first != 4 || last != 7 {
+		t.Fatalf("expected the complete Control section and theorem lines 4–7, got %q, %d–%d", program, first, last)
+	}
+	program, first, last = controlProgram(sections, "last")
+	if program != imports+target+later || first != 12 || last != 12 {
+		t.Fatalf("expected the complete Later section and theorem line 12, got %q, %d–%d", program, first, last)
+	}
+}
+
 func TestReceiptSource(t *testing.T) {
 	const guard = "if !x.result.Done || !x.result.Released {\n\t\treturn ErrWouldBlock\n\t}"
 	const reclaim = guard + "\n\td.owner.returnRecord(c, d.slot)"
-	valid := receiptProgram{".queued", ".receipt", "(.either (.neg .done) (.neg .released))", true, ".subtract", claimProgram{}}
+	const recordCheck = "!_generation || !_phase"
+	valid := receiptProgram{".queued", ".receipt", "(.either (.neg .done) (.neg .released))", true, ".subtract", claimProgram{}, recordCheck}
 	tests := []struct {
 		name, file, before, after string
 		want                      receiptProgram // A zero value expects rejection by the recognizer.
 	}{
 		{name: "current", want: valid},
 		{name: "dropped debit", file: "policy_budget.go", before: "*used = used.sub(c.amount)", after: "*used = used.add(Resources{})",
-			want: receiptProgram{valid.observeFrom, valid.returnPhase, valid.refusal, true, ".keep", claimProgram{}}},
+			want: receiptProgram{valid.observeFrom, valid.returnPhase, valid.refusal, true, ".keep", claimProgram{}, recordCheck}},
 		{name: "wrong class", file: "policy_budget.go", before: "free, used = &p.controlFree, &p.controlUsed", after: "free, used = &p.ordinaryFree, &p.used"},
 		{name: "ordinary booking through control entry", file: "policy.go", before: "return p.state.reserve(e, amount, true)", after: "return p.state.reserve(e, amount, false)"},
 		{name: "wrong coordinate", file: "policy_budget.go", before: "r.Spans - s.Spans", after: "r.Spans - s.Requests"},
 		{name: "wrong resident debit", file: "policy_budget.go", before: "p.slots[e.slot].claims--", after: "p.slots[0].claims--"},
 		{name: "early guard", file: "native.go", before: "!x.result.Done || !x.result.Released", after: "!x.result.Done",
-			want: receiptProgram{".queued", ".receipt", "(.neg .done)", true, ".subtract", claimProgram{}}},
+			want: receiptProgram{".queued", ".receipt", "(.neg .done)", true, ".subtract", claimProgram{}, recordCheck}},
 		{name: "missing return", file: "native.go", before: reclaim, after: guard,
-			want: receiptProgram{".queued", ".receipt", valid.refusal, false, ".subtract", claimProgram{}}},
+			want: receiptProgram{".queued", ".receipt", valid.refusal, false, ".subtract", claimProgram{}, recordCheck}},
 		{name: "early observation", file: "native.go", before: "x.phase < frameQueued", after: "x.phase < frameSealed",
-			want: receiptProgram{".sealed", ".receipt", valid.refusal, true, ".subtract", claimProgram{}}},
+			want: receiptProgram{".sealed", ".receipt", valid.refusal, true, ".subtract", claimProgram{}, recordCheck}},
 		{name: "return phase", file: "native.go", before: "c, x := d.lookup(frameReceipt)", after: "c, x := d.lookup(frameQueued)",
-			want: receiptProgram{".queued", ".queued", valid.refusal, true, ".subtract", claimProgram{}}},
+			want: receiptProgram{".queued", ".queued", valid.refusal, true, ".subtract", claimProgram{}, recordCheck}},
 		{name: "wrong slot", file: "native.go", before: reclaim, after: guard + "\n\td.owner.returnRecord(c, 0)"},
 		{name: "stale generation", file: "policy_state.go", before: "s.generation != e.generation || !s.life.reserved()", after: "!s.life.reserved()"},
 		{name: "returned ticket", file: "native.go", before: "_ = charge.Return()\n}", after: "_ = r.charge.Return()\n}"},

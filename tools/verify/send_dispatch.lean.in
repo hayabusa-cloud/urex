@@ -4,12 +4,14 @@ open Receipt DescriptorBinding Retirement RouteTable.Admission
 
 def dispatchFD (_fd : Int) : Int := %s
 def residentSlot (_slot : Nat) : Nat := %s
+def issueSlot (_head _tail : Int) : Int := %s
 def receiptSlot (_head _tail : Int) : Int := %s
 def issueMark : Bool := %s
 def returnMark : Bool := %s
 
 theorem matching_send_fd (fd : Int) : dispatchFD fd = fd := by rfl
 theorem matching_send_resident (i : Nat) : residentSlot i = i := by rfl
+theorem submitted_queue_head (h tail : Int) : issueSlot h tail = h := by rfl
 theorem matching_send_head (h tail : Int) : receiptSlot h tail = h := by rfl
 theorem issued_head_held : issueMark = true := by decide
 theorem completed_head_free : returnMark = false := by decide
@@ -87,6 +89,1007 @@ theorem physical_delivery (width : Nat) (fits : k ≤ width)
       simp [selected,matching_send_fd,bound.resolve,matching_send_resident,matching_send_head,
         head,bound.endpoint,gen,charge,handle]
 
+private abbrev put {k : Nat} (home : Nat → Slot k) (table : Table k Payload) (t : Nat) (v : Payload) :=
+  store RouteTable.Source.skip RouteTable.Source.incrementRoute RouteTable.Source.publishRoute table home t v
+
+private abbrev remove {k : Nat} (width : Nat) (home : Nat → Slot k) (table : Table k Payload) (t : Nat) :=
+  RouteTable.Deletion.erase width RouteTable.Source.skip RouteTable.Source.distanceOrder
+    RouteTable.Source.advanceSlot RouteTable.Source.debitRoute table home t
+
+/-- Only a retry or a positive in-range CQE leaving a wire suffix can rearm a live head. -/
+def continues (f : IssuedSend.Frame) (reply : Framed.Reply) : Prop :=
+  let c := f.cursor
+  let h := (OutputIssue.header c.length).length
+  f.done = false ∧ match reply with
+    | .retry => True
+    | .bytes (n+1) =>
+      n+1 ≤ Framed.sliceEnd 8192 h c.length (DescriptorBinding.Source.sendOffset c.offset) -
+        DescriptorBinding.Source.sendOffset c.offset ∧
+      DescriptorBinding.Source.advance c.offset (n+1) ≠ DescriptorBinding.Source.frameEnd h c.length
+    | _ => False
+
+private def afterReply (q : SendQueue.Ends) (s : State) (reply : Framed.Reply) : State :=
+  let i := (receiptSlot q.head q.tail).toNat
+  let cleared := markHost s i returnMark
+  match reply with
+  | .bytes (n+1) => setOffset cleared i (DescriptorBinding.Source.advance (s.record i).cursor.offset (n+1))
+  | _ => cleared
+
+private theorem afterReply_held (held : IssuedSend.Held o x (some xs) q s) (reply : Framed.Reply) :
+    IssuedSend.Held o x (some xs) q (markHost (afterReply q s reply) (issueSlot q.head q.tail).toNat issueMark) := by
+  have fifo := held.queue
+  have addr := held.head.address
+  simp only [afterReply,matching_send_head,submitted_queue_head,issued_head_held,completed_head_free]
+  have base := fifo.mark false
+  have ok := markHost_accounted held.account q.head.toNat false
+  cases reply with
+  | bytes n =>
+    cases n with
+    | zero => exact ⟨markHost_accounted ok _ _,by simp [markHost,Ledger.change,addr],base.mark true⟩
+    | succ n => exact ⟨markHost_accounted (setOffset_accounted ok _ _) _ _,by simp [markHost,Ledger.change,addr],
+        (base.offset _).mark true⟩
+  | retry | failed => exact ⟨markHost_accounted ok _ _,by simp [markHost,Ledger.change,addr],base.mark true⟩
+
+private theorem afterReply_frame {q : SendQueue.Ends} {i : Nat} (addr : q.head = (i : Int)) (reply : Framed.Reply) :
+    IssuedSend.frameAt (afterReply q s reply) i = (IssuedSend.frameAt s i).credit (Framed.countBytes reply) := by
+  cases reply with
+  | bytes n =>
+    cases n <;> simp [afterReply,matching_send_head,addr,IssuedSend.frameAt,IssuedSend.Frame.credit,
+      Framed.countBytes,setOffset,Ledger.change,DescriptorBinding.Source.acknowledged_offset,markHost]
+  | retry | failed => rfl
+
+private theorem continues_less {f : IssuedSend.Frame} (again : continues f reply)
+    (more : f.cursor.offset < (OutputIssue.header f.cursor.length).length + f.cursor.length) :
+    f.cursor.offset + Framed.countBytes reply < (OutputIssue.header f.cursor.length).length + f.cursor.length := by
+  cases reply with
+  | retry => exact more
+  | failed => exact again.2.elim
+  | bytes n =>
+    cases n with
+    | zero => exact again.2.elim
+    | succ n =>
+      obtain ⟨bounded,unfinished⟩ := again.2
+      rw [DescriptorBinding.Source.submitted_offset] at bounded
+      rw [DescriptorBinding.Source.acknowledged_offset,DescriptorBinding.Source.complete_frame] at unfinished
+      have ends := Framed.slice_bounds 8192 _ _ _ (by decide) more
+      change f.cursor.offset + (n+1) < _
+      omega
+
+/-- With one wire byte left, any legal positive reply finishes the frame.
+    With at least two left, crediting one byte always leaves a live suffix,
+    including when that byte ends the current submitted slice. -/
+theorem positive_reissue_iff (f : IssuedSend.Frame)
+    (more : f.cursor.offset < (OutputIssue.header f.cursor.length).length + f.cursor.length) :
+    (∃ n, continues f (.bytes (n+1))) ↔
+      f.done = false ∧ f.cursor.offset + 1 < (OutputIssue.header f.cursor.length).length + f.cursor.length := by
+  constructor
+  · rintro ⟨n,again⟩
+    have rest := continues_less again more
+    simp only [Framed.countBytes] at rest
+    exact ⟨again.1,by omega⟩
+  · rintro ⟨live,rest⟩
+    refine ⟨0,live,?_,?_⟩
+    · simp only [DescriptorBinding.Source.submitted_offset]
+      exact Nat.sub_pos_of_lt (Framed.slice_bounds 8192 _ _ _ (by decide) more).1
+    · simp only [DescriptorBinding.Source.acknowledged_offset,DescriptorBinding.Source.complete_frame]
+      exact Nat.ne_of_lt rest
+
+/-- A single receipt may own many successive kernel attempts. Credits are in
+    reverse completion order. Only the current token has to be live in the table. -/
+inductive Outstanding (width : Nat) (home : Nat → Slot k) (fd : Int32) (o : Owner) (x : Entry) :
+    IssuedSend.Frame → List Nat → Nat → Table k Payload → DescriptorBinding.Heap → Option (List Entry) → SendQueue.Ends → State → Prop where
+  | issue (attached : Attached h fd.toInt o.endpoint) (good : Good table home) (room : table.count < 2^k)
+      (fresh : lookup table.cells home t = none) (account : Accounted o s)
+      (fifo : SendQueue.History o.records q s (x :: xs))
+      (idle : (s.record (issueSlot q.head q.tail).toNat).host = false)
+      (stored : put home table t (send (DescriptorBinding.Source.routeFD (Int32.ofInt (h.descriptor o.endpoint.slot))).toInt) = some post) :
+      Outstanding width home fd o x (IssuedSend.frameAt s (issueSlot q.head q.tail).toNat) [] t post h (some xs) q (markHost s (issueSlot q.head q.tail).toNat issueMark)
+  | owner (prior : Outstanding width home fd o x sent credits t table h phase q s)
+      (step : IssuedSend.OwnerStep Receipt.Source.program o phase q s next z after) :
+      Outstanding width home fd o x sent credits t table h next z after
+  | sibling (prior : Outstanding width home fd o x sent credits t table h phase q s)
+      (step : Siblings fd.toInt o.endpoint.slot h z) : Outstanding width home fd o x sent credits t table z phase q s
+  | storeOther (prior : Outstanding width home fd o x sent credits t table h phase q s) (other : t ≠ u)
+      (room : table.count < 2^k ∨ Present table.cells u) (stored : put home table u v = some post) :
+      Outstanding width home fd o x sent credits t post h phase q s
+  | deleteOther (prior : Outstanding width home fd o x sent credits t table h phase q s) (other : t ≠ u)
+      (room : table.count < 2^k) (removed : remove width home table u = some post) :
+      Outstanding width home fd o x sent credits t post h phase q s
+  | reissue (prior : Outstanding width home fd o x sent credits t table h (some xs) q s)
+      (reply : Framed.Reply) (again : continues (IssuedSend.frameAt s (receiptSlot q.head q.tail).toNat) reply)
+      (room : table.count < 2^k) (removed : remove width home table t = some erased)
+      (fresh : lookup erased.cells home u = none)
+      (stored : put home erased u (send (DescriptorBinding.Source.routeFD (Int32.ofInt (h.descriptor o.endpoint.slot))).toInt) = some post) :
+      Outstanding width home fd o x sent (Framed.countBytes reply :: credits) u post h (some xs) q
+        (markHost (afterReply q s reply) (issueSlot q.head q.tail).toNat issueMark)
+
+theorem Outstanding.retains (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s) (fits : k ≤ width) :
+    Good table home ∧ lookup table.cells home t = some (send fd.toInt) ∧
+      Attached h fd.toInt o.endpoint ∧ IssuedSend.Held o x phase q s := by
+  induction run with
+  | issue bound good room _ account fifo _ stored =>
+    rw [DescriptorBinding.Source.route_descriptor,bound.descriptor,Int32.ofInt_toInt] at stored
+    obtain ⟨post,same,valid,effect⟩ := RouteTable.Source.publication good _ (send fd.toInt) (Or.inl room)
+    cases Option.some.inj (same.symm.trans stored)
+    rw [submitted_queue_head,issued_head_held]
+    have addr := (IssuedSend.Head.ofQueue fifo).address
+    exact ⟨valid,by simp [effect],bound,markHost_accounted account _ _,by simp [markHost,Ledger.change,addr],fifo.mark true⟩
+  | owner _ step ih => exact ⟨ih.1,ih.2.1,ih.2.2.1,step.preserves Receipt.Source.certified ih.2.2.2⟩
+  | sibling _ step ih => exact ⟨ih.1,ih.2.1,ih.2.2.1.siblings step,ih.2.2.2⟩
+  | storeOther _ other room stored ih =>
+    obtain ⟨post,same,valid,effect⟩ := RouteTable.Source.publication ih.1 _ _ room
+    cases Option.some.inj (same.symm.trans stored)
+    exact ⟨valid,by simpa [effect,other] using ih.2.1,ih.2.2⟩
+  | deleteOther _ other room removed ih =>
+    obtain ⟨post,same,valid,effect,_⟩ := RouteTable.Source.deletion width fits _ home _ ih.1 room
+    cases Option.some.inj (same.symm.trans removed)
+    exact ⟨valid,by simpa [effect,other] using ih.2.1,ih.2.2⟩
+  | reissue _ reply _ room removed _ stored ih =>
+    obtain ⟨good,hit,bound,held⟩ := ih
+    obtain ⟨erased,same,valid,_,count⟩ := RouteTable.Source.deletion width fits _ home _ good room
+    rw [hit] at count
+    have vacancy : erased.count < 2^k := by simp only [Option.isSome_some,ite_true] at count; omega
+    cases Option.some.inj (same.symm.trans removed)
+    rw [DescriptorBinding.Source.route_descriptor,bound.descriptor,Int32.ofInt_toInt] at stored
+    obtain ⟨post,published,ok,effect⟩ := RouteTable.Source.publication valid _ (send fd.toInt) (Or.inl vacancy)
+    cases Option.some.inj (published.symm.trans stored)
+    exact ⟨ok,by simp [effect],bound,afterReply_held held reply⟩
+
+theorem Outstanding.issued_frame (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) : IssuedSend.frameAt s x.slot = (sent.credit credits.sum).atStop phase.isNone := by
+  induction run with
+  | issue _ _ _ _ _ fifo _ _ =>
+    simp only [submitted_queue_head,(IssuedSend.Head.ofQueue fifo).address,Int.toNat_natCast]
+    simp [IssuedSend.Frame.atStop,IssuedSend.Frame.credit,IssuedSend.frameAt,markHost,Ledger.change]
+  | owner prior step ih =>
+    exact step.frame Receipt.Source.certified (prior.retains fits).2.2.2 _ ih
+  | sibling _ _ ih | storeOther _ _ _ _ ih | deleteOther _ _ _ _ ih => exact ih
+  | reissue prior reply _ _ _ _ _ ih =>
+    have head := (prior.retains fits).2.2.2.head
+    change IssuedSend.frameAt (afterReply _ _ _) x.slot = _
+    rw [afterReply_frame head.address,ih]
+    simp [IssuedSend.Frame.credit,IssuedSend.Frame.atStop,Nat.add_assoc,Nat.add_comm]
+
+theorem Outstanding.live_frame (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (live : phase.isSome = true) : IssuedSend.frameAt s x.slot = sent.credit credits.sum := by
+  cases phase with
+  | none => contradiction
+  | some => simpa [IssuedSend.Frame.atStop] using run.issued_frame fits
+
+theorem Outstanding.remaining (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (more : sent.cursor.offset < (OutputIssue.header sent.cursor.length).length + sent.cursor.length) :
+    sent.cursor.offset + credits.sum < (OutputIssue.header sent.cursor.length).length + sent.cursor.length := by
+  induction run with
+  | issue => exact more
+  | owner _ _ ih | sibling _ _ ih | storeOther _ _ _ _ ih | deleteOther _ _ _ _ ih => exact ih more
+  | reissue prior reply again _ _ _ _ ih =>
+    have head := (prior.retains fits).2.2.2.head
+    rw [matching_send_head,head.address,Int.toNat_natCast,prior.live_frame fits rfl] at again
+    have inside := continues_less again (ih more)
+    simpa [IssuedSend.Frame.credit,Nat.add_assoc,Nat.add_comm,Nat.add_left_comm] using inside
+
+/-- These are the physical removal and publication in order. If the backend
+    supplies the same unpaired token, the removal itself supplies its vacancy. -/
+theorem Outstanding.next_attempt (run : Outstanding (k := k) width home fd o x sent credits t table h (some xs) q s)
+    (fits : k ≤ width) (room : table.count < 2^k) (reply : Framed.Reply)
+    (again : continues (sent.credit credits.sum) reply)
+    (available : u = t ∨ lookup table.cells home u = none) :
+    ∃ erased post, remove width home table t = some erased ∧ lookup erased.cells home u = none ∧
+      put home erased u (send fd.toInt) = some post ∧
+      (∀ v, lookup post.cells home v = if v = u then some (send fd.toInt) else
+        if v = t then none else lookup table.cells home v) ∧
+      Outstanding width home fd o x sent (Framed.countBytes reply :: credits) u post h (some xs) q
+        (markHost (afterReply q s reply) (issueSlot q.head q.tail).toNat issueMark) := by
+  obtain ⟨good,hit,bound,held⟩ := run.retains fits
+  obtain ⟨erased,removed,valid,effect,count⟩ := RouteTable.Source.deletion width fits table home t good room
+  rw [hit] at count
+  have vacancy : erased.count < 2^k := by simp only [Option.isSome_some,ite_true] at count; omega
+  have fresh : lookup erased.cells home u = none := by
+    rw [effect]
+    rcases available with rfl | absent <;> simp [*]
+  obtain ⟨post,stored,_,published⟩ := RouteTable.Source.publication valid u (send fd.toInt) (Or.inl vacancy)
+  refine ⟨erased,post,removed,fresh,stored,fun v => by rw [published,effect],run.reissue reply ?_ room removed fresh ?_⟩
+  · simpa only [matching_send_head,held.head.address,Int.toNat_natCast,run.live_frame fits rfl] using again
+  · simpa only [DescriptorBinding.Source.route_descriptor,bound.descriptor,Int32.ofInt_toInt] using stored
+
+/-- A booking at head selection or a caller's ticket return acts on the same
+    ledger that funds the pending receipt. -/
+theorem Outstanding.reservation (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (op : Ledger.Lifetime.Operation) (owns : Custody.CallerClaims.Permitted s.custody name op) :
+    ∃ (result : Option Ledger.Lifetime.Event) (w : Custody.Heap),
+      Ledger.Lifetime.execute Ledger.Lifetime.Source.allocator s.custody.ledger op =
+        result.map (fun event => (event,w.ledger)) ∧
+      Custody.CallerClaims.Call s.custody op result w ∧
+      Outstanding width home fd o x sent credits t table h phase q {s with custody := w} := by
+  obtain ⟨result,w,call⟩ := Custody.CallerClaims.realizes op owns
+  rw [Ledger.Lifetime.Source.allocator_correct]
+  exact ⟨result,w,call.physical (run.retains fits).2.2.2.account.allocator,call,
+    run.owner (.returns (.policy call (.done _)))⟩
+
+/-- Provider setup uses the sibling's indexed fields on the ledger already
+    funding the SEND. The ordinary budget check has passed. -/
+theorem Outstanding.prepare_sibling (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (e : Endpoint) (blocks : Nat) (fit : Bool) (owner : e.owner = some s.custody.ledger.owner)
+    (apart : e.slot ≠ o.endpoint.slot) (vacant : ∀ cls, s.custody.fields (.provider e.slot cls) = none) :
+    Outstanding width home fd o x sent credits t table h phase q (Preparation.Source.sibling s e blocks fit) := by
+  rw [Preparation.Source.sibling_prepare]
+  exact run.owner (.prepare e blocks fit owner apart vacant)
+
+/-- After control-budget refusal every field, balance and free head agrees
+    with immediate refusal. Eligible probes by the original endpoint first
+    distinguish the two histories at the last remaining ordinary generation. -/
+theorem Outstanding.refused_sibling (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (e : Endpoint) (blocks i : Nat) (owner : e.owner = some s.custody.ledger.owner)
+    (apart : e.slot ≠ o.endpoint.slot) (vacant : ∀ cls, s.custody.fields (.provider e.slot cls) = none)
+    (head : s.custody.ledger.head false = Int.ofNat i) (fresh : (s.custody.ledger.cells i).generation+1 ≠ 0)
+    (request : Ledger.Vector) :
+    let z := Preparation.Source.sibling s e blocks false
+    let l := s.custody.ledger
+    let limit := Preparation.remaining (l.cells i).generation
+    Outstanding width home fd o x sent credits t table h phase q z ∧ z.custody.fields = s.custody.fields ∧
+      z.custody.ledger.head = l.head ∧ z.custody.ledger.used = l.used ∧ z.custody.ledger.claims = l.claims ∧
+      (∀ n < limit, Preparation.Repeat false i o.endpoint request l n ↔
+        Preparation.Repeat false i o.endpoint request z.custody.ledger n) ∧
+      Preparation.Repeat false i o.endpoint request l limit ∧
+        ¬ Preparation.Repeat false i o.endpoint request z.custody.ledger limit := by
+  refine ⟨run.prepare_sibling e blocks false owner apart vacant,?_⟩
+  rw [Preparation.Source.sibling_prepare]
+  exact Preparation.refusal_observations_at _ (run.retains fits).2.2.2.account.heap e o.endpoint blocks i
+    _ _ (by simp) (vacant false) (vacant true) head fresh request
+
+/-- Successful preparation retains three distinct live cells, even when the
+    SEND and the replacement use the same claim pool. -/
+theorem Outstanding.funded_sibling (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (e : Endpoint) (blocks i j : Nat) (owner : e.owner = some s.custody.ledger.owner)
+    (apart : e.slot ≠ o.endpoint.slot) (vacant : ∀ cls, s.custody.fields (.provider e.slot cls) = none)
+    (inputHead : s.custody.ledger.head false = Int.ofNat i) (inputFresh : (s.custody.ledger.cells i).generation+1 ≠ 0)
+    (controlHead : (Ledger.book s.custody.ledger i e (Framed.inputAmount blocks)).head true = Int.ofNat j)
+    (controlFresh : ((Ledger.book s.custody.ledger i e (Framed.inputAmount blocks)).cells j).generation+1 ≠ 0) :
+    let z := Preparation.Source.sibling s e blocks true
+    let a := Custody.attach s.custody (.provider e.slot false) i e (Framed.inputAmount blocks) false
+    Outstanding width home fd o x sent credits t table h phase q z ∧
+      z.custody = Custody.attach a (.provider e.slot true) j e Framed.controlAmount true ∧
+      i ≠ j ∧ x.binding.ticket.slot.toNat ≠ i ∧ x.binding.ticket.slot.toNat ≠ j := by
+  let z := Preparation.Source.sibling s e blocks true
+  let a := Custody.attach s.custody (.provider e.slot false) i e (Framed.inputAmount blocks) false
+  have next := run.prepare_sibling e blocks true owner apart vacant
+  have paid : z.custody = Custody.attach a (.provider e.slot true) j e Framed.controlAmount true := by
+    dsimp only [z]
+    rw [Preparation.Source.sibling_prepare]
+    exact Preparation.booked_pair _ e _ _ _ _ _ (by simp) (vacant false) (vacant true) inputHead inputFresh controlHead controlFresh
+  have held := (next.retains fits).2.2.2
+  have distinct (cls : Bool) (binding : Custody.Binding)
+      (field : z.custody.fields (.provider e.slot cls) = some binding) :
+      x.binding.ticket.slot.toNat ≠ binding.ticket.slot.toNat := fun eq =>
+    by cases held.account.allocator.separate _ _ _ _ held.head.booking field eq
+  have ordinary := distinct false ⟨Ledger.issuedTicket s.custody.ledger i,e,Framed.inputAmount blocks,false⟩
+    (by rw [paid]; simp [a,Custody.attach,Ledger.change])
+  have control := distinct true ⟨Ledger.issuedTicket a.ledger j,e,Framed.controlAmount,true⟩
+    (by rw [paid]; simp [Custody.attach,Ledger.change])
+  have heads := Framed.prepare_charges (run.retains fits).2.2.2.account.allocator.allocated i j e blocks
+    inputHead inputFresh controlHead controlFresh
+  exact ⟨next,paid,heads.2.2.2,by simpa [Ledger.issuedTicket] using ordinary,by simpa [Ledger.issuedTicket] using control⟩
+
+/-- Eligible calls share one class budget and immediately repay each grant.
+    Every demand must fit the original headroom, and the request count must fit
+    the generations remaining at the head. The original SEND stays posted. -/
+theorem Outstanding.repaid_reservations (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s)
+    (fits : k ≤ width) (empty : s.custody.fields (.caller name) = none)
+    (cls : Bool) (cap : Ledger.Vector) (requests : List (Endpoint × Ledger.Vector)) :
+    (∃ w : Custody.Heap, Ledger.Lifetime.Rounds Ledger.Lifetime.Source.allocator Ledger.Lifetime.Source.fitsBudget
+        cap cls s.custody.ledger requests w.ledger ∧
+      w.fields = s.custody.fields ∧ Outstanding width home fd o x sent credits t table h phase q {s with custody := w})
+      ↔ requests.length ≤ Ledger.Lifetime.available s.custody.ledger cls ∧
+        ∀ req ∈ requests, ∀ a, 0 ≤ req.2 a ∧ req.2 a ≤ cap a - s.custody.ledger.used cls a := by
+  rw [Ledger.Lifetime.Source.allocator_correct]
+  have ok := (run.retains fits).2.2.2.account.heap
+  have limit := Ledger.Lifetime.available_iff Ledger.Lifetime.Source.fitsBudget cap ok.allocated cls requests
+  simp only [Ledger.Lifetime.Source.fitsBudget,Ledger.Lifetime.Source.claim_budget_component,Ledger.Lifetime.headroom] at limit
+  constructor
+  · rintro ⟨w,rounds,_,_⟩
+    exact limit.mp ⟨w.ledger,rounds⟩
+  · intro within
+    obtain ⟨z,rounds⟩ := limit.mpr within
+    obtain ⟨w,atEnd,fields,calls⟩ := caller_rounds Receipt.Source.program o rounds s rfl ok empty
+    exact ⟨w,atEnd ▸ rounds,fields,run.owner (.returns calls)⟩
+
+/-- A retry and a short positive CQE can have the very same subsequent
+    physical route table and receipt. Their next byte positions differ. -/
+theorem same_token_distinct_offsets
+    (run : Outstanding (k := k) width home fd o x sent credits t table h (some xs) q s)
+    (fits : k ≤ width) (room : table.count < 2^k)
+    (short : continues (sent.credit credits.sum) (.bytes (n+1))) :
+    let next := fun reply => markHost (afterReply q s reply) (issueSlot q.head q.tail).toNat issueMark
+    ∃ post, (∀ v, lookup post.cells home v = lookup table.cells home v) ∧
+      Outstanding width home fd o x sent (0 :: credits) t post h (some xs) q (next .retry) ∧
+      Outstanding width home fd o x sent ((n+1) :: credits) t post h (some xs) q (next (.bytes (n+1))) ∧
+      ((next (.bytes (n+1))).record x.slot).cursor.offset = ((next .retry).record x.slot).cursor.offset + (n+1) := by
+  obtain ⟨_,hit,bound,held⟩ := run.retains fits
+  obtain ⟨erased,post,removed,fresh,stored,effect,progress⟩ := run.next_attempt fits room _ short (Or.inl rfl)
+  have retry : continues (IssuedSend.frameAt s (receiptSlot q.head q.tail).toNat) .retry := by
+    rw [matching_send_head,held.head.address,Int.toNat_natCast,run.live_frame fits rfl]
+    exact ⟨short.1,trivial⟩
+  have again := run.reissue .retry retry room removed fresh (by
+    simpa only [DescriptorBinding.Source.route_descriptor,bound.descriptor,Int32.ofInt_toInt] using stored)
+  refine ⟨post,?_,again,progress,?_⟩
+  · intro v
+    by_cases same : v = t <;> simp [effect,same,hit]
+  · exact congrArg (fun (f : IssuedSend.Frame) => f.cursor.offset) (afterReply_frame (s := s) held.head.address (.bytes (n+1)))
+
+/-- At the first stop the Go branch reads the mark on the submitted record.
+    Its suffix length comes from the FIFO built by the preceding steps. -/
+theorem Outstanding.stop {observe : HostQueue.Observer α}
+    (run : Outstanding (k := k) width home fd o x sent credits t table h (some xs) q s) (fits : k ≤ width)
+    (first : (s.record q.head.toNat).result.done = false)
+    (legal : ∀ name client w, Accounted o w → Calls Receipt.Source.program o w (observe name client w).2)
+    (code : Nat) (written : Nat → Int) (client : α) :
+    let result := SendQueue.Source.stopQueue o observe code written (x :: xs).length q
+      (s.record q.head.toNat).host client s
+    result.notices = (x :: xs).map (fun y => handle o y.slot y.generation) ∧
+      Outstanding width home fd o x sent credits t table h none ⟨q.head,q.head⟩ result.state := by
+  have held := (run.retains fits).2.2.2
+  have head := held.head.address
+  have kept := run.owner (IssuedSend.OwnerStep.stop xs first Retirement.Source.saved_successor
+    Retirement.Source.notified_slot legal code written client)
+  have cuts := HostQueue.stop_cut held.queue held.account Receipt.Source.certified
+    (keep := fun _ => false) (by simp [HiddenDiscards]) (by simpa [head] using first)
+    Retirement.Source.saved_successor Retirement.Source.notified_slot legal code written client
+  simpa only [SendQueue.Source.stopQueue,head,Int.toNat_natCast,SendQueue.Source.host_branch,held.marked,
+    ite_true,SendQueue.Source.first_notice,SendQueue.Source.saved_head_link,List.length_cons,Nat.add_sub_cancel] using
+    And.intro cuts.2.1 kept
+
+private theorem publish_head {table : Table k Payload} {fd : Int32}
+    (width : Nat) (fifo : SendQueue.History o.records q s (x :: xs)) (paid : Accounted o s)
+    (idle : (s.record x.slot).host = false) (bound : Attached h fd.toInt o.endpoint)
+    (good : Good table home) (room : table.count < 2^k) (fresh : lookup table.cells home t = none) :
+    ∃ post, Outstanding width home fd o x (IssuedSend.frameAt s x.slot) [] t post h (some xs) q
+      (markHost s (issueSlot q.head q.tail).toNat issueMark) := by
+  obtain ⟨post,stored,_,_⟩ := RouteTable.Source.publication (k := k) good t
+    (send (DescriptorBinding.Source.routeFD (Int32.ofInt (h.descriptor o.endpoint.slot))).toInt) (Or.inl room)
+  have head : q.head = (x.slot : Int) := fifo.represents.head
+  have selected : (issueSlot q.head q.tail).toNat = x.slot := by simp [submitted_queue_head,head]
+  refine ⟨post,?_⟩
+  simpa only [selected] using Outstanding.issue (width := width) bound good room fresh paid fifo
+    (by rwa [selected]) stored
+
+/-- Start with a vacant output FIFO. The free record head supplies the next
+    receipt generation and the ordinary claim head supplies its ticket. -/
+theorem borrowed_publication {table : Table k Payload} {fd : Int32}
+    (width : Nat) (a : IssuedSend.Admission o s) (ok : Accounted o s)
+    (empty : SendQueue.History o.records q s []) (bound : Attached h fd.toInt o.endpoint)
+    (good : Good table home) (room : table.count < 2^k) (fresh : lookup table.cells home t = none) :
+    let ends := q.push a.slot
+    let state := a.admit q
+    ∃ post, Outstanding width home fd o a.entry
+      ⟨⟨OutputIssue.Source.payloadSize a.size a.length,DescriptorBinding.Source.initialOffset⟩,
+        s.backing.free.take (OutputIssue.blocks a.size),false⟩ [] t post h (some []) ends
+      (markHost state (issueSlot ends.head ends.tail).toNat issueMark) := by
+  obtain ⟨fifo,paid⟩ := a.funded ok empty
+  have idle : ((a.admit q).record a.entry.slot).host = false := by
+    simp [IssuedSend.Admission.admit,IssuedSend.Admission.entry,SendQueue.enqueue_host,OutputIssue.sealRecord,
+      OutputIssue.issue,Ledger.change]
+  have slot : a.entry.slot = a.slot := rfl
+  simpa only [slot,a.frame ok empty,OutputIssue.Source.committed_payload,DescriptorBinding.Source.borrowed_offset]
+    using publish_head width fifo paid idle bound good room fresh
+
+/-- The owner can lend the next free row and its actual block-stack prefix
+    while the original SEND still has its token, before any sibling commit. -/
+theorem borrowed_sibling (run : Outstanding (k := k) width home fd o x sent credits t table h (some xs) q s)
+    (fits : k ≤ width) (a : IssuedSend.Borrow o s) :
+    Outstanding width home fd o x sent credits t table h (some xs) q a.issue ∧
+    (a.issue.record a.slot).phase = .draft ∧
+    OutputBacking.popLoop OutputBacking.Source.popID (OutputIssue.blocks a.size) 0 s.backing.free =
+      (a.issue.backing.held a.slot,a.issue.backing.free) := by
+  have account := (run.retains fits).2.2.2.account
+  obtain ⟨_,_,blocks,free,_⟩ := OutputIssue.issue_accounted account a.pool a.recordHead a.claimHead
+    a.freshClaim a.freshRecord a.size a.legal a.room
+  refine ⟨run.owner (.borrow a),by simp [IssuedSend.Borrow.issue,OutputIssue.issue,Ledger.change],?_⟩
+  rw [OutputBacking.Source.borrow_loop,IssuedSend.Borrow.issue,blocks,free]
+
+def blockWire (ids : List Nat) (bytes : Nat → Nat → UInt8) : WirePrefix.Backing :=
+  ⟨fun j => (ids[j]?).getD 0,bytes⟩
+
+def recordOperand (h : DescriptorBinding.Heap) (e : Endpoint) (tok : UInt64) (layout : SendOperand.Layout)
+    (q : SendQueue.Ends) (s : State) (bytes : Nat → Nat → UInt8) :=
+  let i := (issueSlot q.head q.tail).toNat
+  let c := (s.record i).cursor
+  DescriptorBinding.Source.operand h e tok layout (blockWire (s.backing.held i) bytes) c.length
+    (DescriptorBinding.Source.sendOffset c.offset)
+
+/-- The route, FIFO and booking determine the issued operand before any
+    assumption about the contents of memory at a host read. -/
+theorem funded_operand (a : IssuedSend.Admission o base) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (layout : SendOperand.Layout) (bytes : Nat → Nat → UInt8) :
+    let ids := base.backing.free.take (OutputIssue.blocks a.size)
+    let wire := blockWire ids bytes
+    let header := OutputIssue.header a.length
+    let raw := recordOperand h o.endpoint tok layout q s bytes
+    raw.addr+raw.length ≤ 2^64 → SendOperand.Source.published raw = raw ∧
+      raw = SendOperand.frame layout wire.blockID fd tok 8192 header.length a.length credits.sum ∧
+      0 < raw.length ∧ credits.sum < header.length + a.length ∧
+      DescriptorBinding.Source.HeadAddress ids layout header.length credits.sum raw.addr := by
+  dsimp only
+  intro addrFits
+  obtain ⟨_,_,bound,held⟩ := run.retains fits
+  let ids := base.backing.free.take (OutputIssue.blocks a.size)
+  let wire := blockWire ids bytes
+  let header := OutputIssue.header a.length
+  let raw := recordOperand h o.endpoint tok layout q s bytes
+  have atHead := run.issued_frame fits
+  have slot : q.head.toNat = a.entry.slot := by simp [held.head.address]
+  have cursor : (s.record q.head.toNat).cursor = ⟨a.length,credits.sum⟩ := by
+    simpa only [slot,IssuedSend.frameAt,IssuedSend.Frame.credit,IssuedSend.Frame.atStop,Nat.zero_add] using congrArg IssuedSend.Frame.cursor atHead
+  have blocks : s.backing.held q.head.toNat = ids := by
+    simpa only [slot,ids,IssuedSend.frameAt,IssuedSend.Frame.credit,IssuedSend.Frame.atStop] using congrArg IssuedSend.Frame.blocks atHead
+  have first : 0 < header.length + a.length := by
+    rw [OutputIssue.header_length]
+    unfold OutputIssue.width
+    split <;> omega
+  have more : credits.sum < header.length + a.length := by simpa using run.remaining fits first
+  have operand : raw = DescriptorBinding.Source.operand h o.endpoint tok layout wire a.length credits.sum := by
+    simp only [raw,recordOperand,submitted_queue_head,cursor,blocks,DescriptorBinding.Source.submitted_offset,wire]
+  have selected : raw = SendOperand.frame layout (WirePrefix.Source.sendID wire.blockID) fd tok
+      8192 header.length a.length credits.sum := by
+    simp only [operand,DescriptorBinding.Source.operand,bound.descriptor,Int32.ofInt_toInt,header]
+  have bounds := SendOperand.frame_count layout (WirePrefix.Source.sendID wire.blockID) fd tok 8192
+    header.length a.length credits.sum (by decide) more
+  rw [← selected] at bounds
+  have headerFits : header.length ≤ 3 := by rw [OutputIssue.header_length]; unfold OutputIssue.width; split <;> decide
+  have abi := SendOperand.Source.published_operand raw (by change raw.addr+raw.length ≤ 2^64 at addrFits; omega) (by omega)
+  have paid := a.capacity
+  change a.length ≤ ids.length * 8192 at paid
+  have pointer := DescriptorBinding.Source.head_address h o.endpoint tok layout s q bytes a.length credits.sum
+    (blocks ▸ paid) more
+  have backing : DescriptorBinding.Source.headWire s q bytes = wire := by
+    simp only [DescriptorBinding.Source.headWire,WirePrefix.Memory.store,blocks,wire,blockWire]
+  rw [blocks,backing,← operand] at pointer
+  exact ⟨abi,by simpa only [WirePrefix.Source.send_block] using selected,bounds.1,more,pointer⟩
+
+/-- Exact memory obligation for the published attempt at the observed cursor.
+    Times when the host may sample it are supplied by the execution. -/
+theorem funded_reads_iff (a : IssuedSend.Admission o base) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (layout : SendOperand.Layout) (bytes : Nat → Nat → UInt8)
+    (m : SendOperand.Memory) (live : Nat → Prop) :
+    let wire := blockWire (base.backing.free.take (OutputIssue.blocks a.size)) bytes
+    let header := OutputIssue.header a.length
+    let raw := recordOperand h o.endpoint tok layout q s bytes
+    raw.addr+raw.length ≤ 2^64 →
+      (SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => live t)
+        (fun _ j => WirePrefix.byteAt wire 8192 header (credits.sum+j)) ↔
+        ∀ t, live t → SendOperand.sliceAgrees (m t) layout wire 8192 header a.length credits.sum) := by
+  dsimp only
+  intro addrFits
+  obtain ⟨abi,selected,_,more,_⟩ := funded_operand a run fits layout bytes addrFits
+  rw [abi,selected]
+  exact SendOperand.frame_reads_iff _ _ _ _ _ _ _ _ _ _ (by decide) more
+
+/-- A write can occur on the owner or inside the stop traversal before it
+    returns. A callback cut grants no authority to consume the target CQE. -/
+inductive WriteCut {k : Nat} (width : Nat) (home : Nat → Slot k) (fd : Int32) (o : Owner) (x : Entry)
+    (sent : IssuedSend.Frame) (credits : List Nat) (t : Nat) : State → Prop where
+  | owner (run : Outstanding width home fd o x sent credits t table h phase q s) :
+      WriteCut width home fd o x sent credits t s
+  | callback (run : Outstanding width home fd o x sent credits t table h (some xs) q s)
+      (cut : IssuedSend.StopPrefix Receipt.Source.program o x xs s closed written rest after) :
+      WriteCut width home fd o x sent credits t after
+
+theorem WriteCut.storage (cut : WriteCut (k := k) width home fd o x sent credits t s) (fits : k ≤ width) :
+    Accounted o s ∧ (s.record x.slot).phase = .queued ∧ s.backing.held x.slot = sent.blocks := by
+  cases cut with
+  | owner run =>
+    have held := (run.retains fits).2.2.2
+    exact ⟨held.account,held.head.queued,congrArg IssuedSend.Frame.blocks (run.issued_frame fits)⟩
+  | callback run visit =>
+    obtain ⟨ok,_,_,queued,blocks⟩ := visit.storage (run.retains fits).2.2.2 Receipt.Source.certified
+    exact ⟨ok,queued,blocks.trans (congrArg IssuedSend.Frame.blocks (run.issued_frame fits))⟩
+
+theorem stop_write_cut {observe : HostQueue.Observer α}
+    (run : Outstanding (k := k) width home fd o x sent credits t table h (some xs) q s)
+    (fits : k ≤ width) (first : (s.record x.slot).result.done = false)
+    (legal : ∀ key client w, Accounted o w → Calls Receipt.Source.program o w (observe key client w).2)
+    (code : Nat) (written : Nat → Int) (client : α) :
+    let result := SendQueue.Source.stopQueue o observe code written (x :: xs).length q
+      (s.record q.head.toNat).host client s
+    WriteCut width home fd o x sent credits t result.state := by
+  have held := (run.retains fits).2.2.2
+  have visits := IssuedSend.stop_visits held Receipt.Source.certified first Retirement.Source.saved_successor legal code written client
+  apply WriteCut.callback run
+  simpa only [SendQueue.Source.stopQueue,held.head.address,Int.toNat_natCast,SendQueue.Source.host_branch,
+    held.marked,ite_true,SendQueue.Source.first_notice,SendQueue.Source.saved_head_link,List.length_cons,Nat.add_sub_cancel] using visits
+
+/-- During one published attempt, legal writes reduce the timed-read condition
+    to the initial contents of just its slice, through logical stop and callbacks. -/
+theorem funded_reads_through_iff (a : IssuedSend.Admission o base) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape)
+    (bytes : Nat → Nat → UInt8) (m : SendOperand.Memory) (limit : Nat)
+    (steps : ∀ t < limit, ∃ state, WriteCut width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat state ∧
+      OutputMemory.Stores (WirePrefix.Source.StoreSpan p state) (m t) (m (t+1))) :
+    let wire := blockWire (base.backing.free.take (OutputIssue.blocks a.size)) bytes
+    let header := OutputIssue.header a.length
+    let layout := p.layout a.slot
+    let raw := recordOperand h o.endpoint tok layout q s bytes
+    raw.addr+raw.length ≤ 2^64 →
+      (SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => t ≤ limit)
+        (fun _ j => WirePrefix.byteAt wire 8192 header (credits.sum+j)) ↔
+        SendOperand.sliceAgrees (m 0) layout wire 8192 header a.length credits.sum) := by
+  dsimp only
+  intro addrFits
+  rw [funded_reads_iff a run fits _ bytes m (· ≤ limit) addrFits]
+  constructor
+  · exact fun samples => samples 0 (Nat.zero_le _)
+  · intro initial t time
+    have more := (funded_operand a run fits (p.layout a.slot) bytes addrFits).2.2.2.1
+    apply OutputMemory.slice_preserved p a.slot _ bytes _ _ _ _ a.capacity more _ initial
+    · exact (OutputIssue.storage_iff _ _).mpr OutputIssue.Source.commit_header_fits _ (Nat.le_trans a.fits a.legal)
+    · intro addr byte
+      apply OutputMemory.sealed_through p a.slot_bound m _ time byte
+      intro tick before
+      obtain ⟨state,cut,write⟩ := steps tick before
+      obtain ⟨ok,queued,blocks⟩ := cut.storage fits
+      exact ⟨state,ok,queued,blocks,write.writes (fun span => span.writable)⟩
+
+/-- A successful framed Commit writes its header into the inline array. During
+    direct enqueue and publication the owner may touch any span writable in
+    the admitted state, including the queue links in the same record. -/
+def commitStores (a : IssuedSend.Admission o base) (q : SendQueue.Ends)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (before now : Nat → UInt8) :=
+  ∃ header, OutputIssue.Source.compact (OutputIssue.Source.framedSize a.size a.length) = some header ∧
+    OutputMemory.Stores (WirePrefix.Source.StoreSpan p (a.admit q))
+      (OutputMemory.overwrite before (p.layout a.slot).header header.length (fun j => header[j]?.getD 0)) now
+
+/-- The same caller handle is offered after finitely many owner operations on
+    its endpoint. The final lookup uses both operands extracted from Go. -/
+structure Delay (a : IssuedSend.Admission o base) (state : Nat → State) (n : Nat) where
+  removed : Nat → Bool
+  first : state 0 = SealedRecord.afterCommit a
+  balance : ∀ j ≤ n, Accounted o (state j)
+  step : ∀ j < n, SealedRecord.Step o a.slot (state j) (removed j) (state (j+1)) (removed (j+1))
+  matchesHandle : Receipt.Source.rejectRecord (decide (((state n).record a.slot).generation = a.entry.generation))
+    (decide (((state n).record a.slot).phase = SendQueue.Source.recordPhase)) = false
+
+theorem Delay.owns {a : IssuedSend.Admission o base} (d : Delay a state n) (ok : Accounted o base)
+    (j : Nat) (within : j ≤ n) :
+    ((state j).record a.slot).phase = .sealed ∧ ((state j).record a.slot).generation = a.entry.generation ∧
+      SealedRecord.contents (state j) a.slot = SealedRecord.original a := by
+  let cut j := SealedRecord.read (state j) a.slot (d.removed j)
+  have first : cut 0 = .sealed a.entry.generation (SealedRecord.original a) := by
+    change SealedRecord.read (state 0) _ _ = _
+    rw [d.first]
+    exact SealedRecord.committed a ok
+  obtain ⟨gen,ph⟩ := (Receipt.Source.record_identity ..).mp d.matchesHandle
+  have last : cut n = .sealed a.entry.generation (SealedRecord.contents (state n) a.slot) := by
+    apply SealedRecord.read_sealed.mpr
+    exact ⟨SendQueue.Source.accepted_phase ▸ of_decide_eq_true ph,of_decide_eq_true gen,rfl⟩
+  exact SealedRecord.read_sealed.mp ((SealedRecord.sealed_interval cut
+    (fun i h => (d.step i h).change (d.balance i (Nat.le_of_lt h))) first last).2 j within)
+
+theorem Delay.enqueued {a : IssuedSend.Admission o base} (d : Delay a state n) (ok : Accounted o base)
+    (fifo : SendQueue.History o.records ends (state n) xs) :
+    SendQueue.History o.records (ends.push a.slot) (SendQueue.enqueue ends.tail a.slot (state n)) (xs ++ [a.entry]) ∧
+      Accounted o (SendQueue.enqueue ends.tail a.slot (state n)) := by
+  obtain ⟨ph,gen,v⟩ := d.owns ok n (Nat.le_refl n)
+  refine ⟨?_,SendQueue.enqueue_accounted (d.balance n (Nat.le_refl n)) ph ends.tail⟩
+  have queue := SendQueue.Source.accepted fifo a.entry a.slot_bound ph gen (congrArg SealedRecord.Contents.booking v)
+    (congrArg SealedRecord.Contents.charge v)
+  rw [SendQueue.Source.linked_slot] at queue
+  exact queue
+
+/-- A queue wait starts at the accepted offer and stops before its first SEND. -/
+structure QueueWait (a : IssuedSend.Admission o base) (ready : State) (ends : SendQueue.Ends) (count : Nat) where
+  cut : Nat → WaitingSend.Cut
+  event : Nat → WaitingSend.Event
+  first : cut 0 = ⟨ends.push a.slot, SendQueue.enqueue ends.tail a.slot ready⟩
+  step : ∀ j < count, WaitingSend.Step o a.slot (cut j) (event j) (cut (j+1))
+
+variable {state : Nat → State}
+
+theorem waiting_accept (x : Entry) (inside : x.slot < o.records) (sealed : (s.record x.slot).phase = SendQueue.Source.recordPhase)
+    (gen : (s.record x.slot).generation = x.generation) (field : s.custody.fields (.output x.slot) = some x.binding)
+    (charge : (s.record x.slot).charge = x.binding.ticket) :
+    WaitingSend.Step o slot ⟨q,s⟩ (.append x) ⟨SendQueue.Source.pushEnds q x.slot,
+      SendQueue.enqueue q.tail x.slot s (SendQueue.Source.appendLink x.slot q.head q.tail)⟩ := by
+  simpa only [SendQueue.Source.pushEnds,SendQueue.Source.first_slot,SendQueue.Source.last_slot,SendQueue.Ends.push,
+    SendQueue.Source.linked_slot] using WaitingSend.Step.accept (slot := slot) (q := q) x inside
+      (sealed.trans SendQueue.Source.accepted_phase) gen field charge
+
+theorem waiting_service (q : SendQueue.Ends) (s : State) (other : q.head.toNat ≠ slot) (n : Nat) :
+    let i := (receiptSlot q.head q.tail).toNat
+    let cleared := markHost s i returnMark
+    WaitingSend.Step o slot ⟨q,s⟩ .service ⟨q,markHost s (issueSlot q.head q.tail).toNat issueMark⟩ ∧
+      WaitingSend.Step o slot ⟨q,s⟩ .service ⟨q,cleared⟩ ∧
+      WaitingSend.Step o slot ⟨q,cleared⟩ .service ⟨q,setOffset cleared i (DescriptorBinding.Source.advance (s.record i).cursor.offset n)⟩ := by
+  simp only [submitted_queue_head,matching_send_head]
+  exact ⟨.mark other _,.mark other _,.offset other _⟩
+
+theorem waiting_complete (q : SendQueue.Ends) (s : State) (other : q.head.toNat ≠ slot) (written : Int) :
+    let saved := SendQueue.Source.savedSlot q.head q.tail
+    let i := (SendQueue.Source.popRecord saved q.head q.tail).toNat
+    let next := q.pop (SendQueue.Source.nextHead q.head q.tail (s.record i).next)
+    let after := SendQueue.finishHead s i ⟨true,true,written,none⟩
+    let arg := (SendQueue.Source.noticeSlot saved next.head next.tail).toNat
+    WaitingSend.Step o slot ⟨q,s⟩ (.retire (Retirement.Source.cursor.notifySlot arg)
+      (Retirement.Source.noticeGeneration arg (fun j => (after.record j).generation))) ⟨next,after⟩ := by
+  simp only [SendQueue.Source.completed_slot,SendQueue.Source.popped_head,SendQueue.Source.completion_notice,
+    Retirement.Source.notified_slot,Retirement.Source.notified_generation]
+  change WaitingSend.Step _ _ _ (.retire _ ((SendQueue.finishHead s q.head.toNat _).record q.head.toNat).generation) _
+  simp only [SendQueue.finishHead,Ledger.change]
+  exact .complete other written
+
+theorem QueueWait.initial {a : IssuedSend.Admission o base} (w : QueueWait a (state n) ends count)
+    (d : Delay a state n) (ok : Accounted o base) (fifo : SendQueue.History o.records ends (state n) ahead) :
+    WaitingSend.Held o a.entry (SealedRecord.original a).frame (w.cut 0) ahead [] := by
+  rw [w.first]
+  obtain ⟨queue,paid⟩ := d.enqueued ok fifo
+  have v := (d.owns ok n (Nat.le_refl n)).2.2
+  exact ⟨paid,queue,(SendQueue.enqueue_host ..).trans (congrArg SealedRecord.Contents.host v),
+    (IssuedSend.frame_enqueue ..).trans (congrArg SealedRecord.Contents.frame v)⟩
+
+/-- Publish the original frame when the observed retirements exhaust the
+    generations ahead of it. Later arrivals are exactly its remaining suffix. -/
+theorem QueueWait.publication {a : IssuedSend.Admission o base} {table : Table k Payload} {fd : Int32}
+    (w : QueueWait a (state n) ends count) (d : Delay a state n) (ok : Accounted o base)
+    (fifo : SendQueue.History o.records ends (state n) ahead)
+    (served : (WaitingSend.observed WaitingSend.Event.departure w.event count).length = ahead.length)
+    (width : Nat) (bound : Attached h fd.toInt o.endpoint) (good : Good table home) (room : table.count < 2^k)
+    (fresh : lookup table.cells home t = none) :
+    let c := w.cut count
+    ∃ post, Outstanding width home fd o a.entry (SealedRecord.original a).frame [] t post h
+      (some (WaitingSend.observed WaitingSend.Event.arrival w.event count)) c.ends
+      (markHost c.state (issueSlot c.ends.head c.ends.tail).toNat issueMark) := by
+  have initial := w.initial d ok fifo
+  obtain ⟨rest,held,_⟩ := WaitingSend.interval initial w.step
+  obtain rfl := held.atHead.mp ((WaitingSend.head_after initial w.step).mpr served)
+  simpa only [List.nil_append,held.original] using publish_head width held.queue held.account held.idle bound good room fresh
+
+theorem Delay.publication {a : IssuedSend.Admission o base} {table : Table k Payload} {fd : Int32}
+    (d : Delay a state n) (ok : Accounted o base) (width : Nat) (empty : SendQueue.History o.records ends (state n) [])
+    (bound : Attached h fd.toInt o.endpoint) (good : Good table home) (room : table.count < 2^k)
+    (fresh : lookup table.cells home t = none) :
+    let q := ends.push a.slot
+    let queued := SendQueue.enqueue ends.tail a.slot (state n)
+    ∃ post, Outstanding width home fd o a.entry (SealedRecord.original a).frame [] t post h (some []) q
+      (markHost queued (issueSlot q.head q.tail).toNat issueMark) := by
+  let w : QueueWait a (state n) ends 0 :=
+    ⟨fun _ => ⟨ends.push a.slot,SendQueue.enqueue ends.tail a.slot (state n)⟩,fun _ => .service,rfl,by simp⟩
+  exact w.publication d ok empty rfl width bound good room fresh
+
+/-- The header store is the commit boundary. Subsequent whole-row clears
+    identify the actual row made vacant by each primitive. -/
+structure DelayedStores (a : IssuedSend.Admission o base) (state : Nat → State) (n : Nat) (tail : Int)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (before now : Nat → UInt8) where
+  memory : SendOperand.Memory
+  header : List UInt8
+  encoded : OutputIssue.Source.compact (OutputIssue.Source.framedSize a.size a.length) = some header
+  committed : memory 0 = OutputMemory.overwrite before (p.layout a.slot).header header.length (fun j => header[j]?.getD 0)
+  writes : ∀ j < n, OutputMemory.Stores
+    (WirePrefix.Source.StoreTo p (state j) (fun i => ((state (j+1)).record i).phase = .vacant)) (memory j) (memory (j+1))
+  queued : OutputMemory.Stores (WirePrefix.Source.StoreSpan p (SendQueue.enqueue tail a.slot (state n))) (memory n) now
+
+theorem delayed_slice (a : IssuedSend.Admission o base) (ok : Accounted o base) (d : Delay a state n)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (stores : DelayedStores a state n tail p before now)
+    (off : Nat) (more : off < (OutputIssue.header a.length).length+a.length) :
+    SendOperand.sliceAgrees now (p.layout a.slot)
+      (blockWire (base.backing.free.take (OutputIssue.blocks a.size)) (p.draftBytes before))
+      8192 (OutputIssue.header a.length) a.length off := by
+  let ids := base.backing.free.take (OutputIssue.blocks a.size)
+  have owns (j : Nat) (within : j ≤ n) :
+      ((state j).record a.slot).phase = .sealed ∧ (state j).backing.held a.slot = ids := by
+    obtain ⟨ph,_,v⟩ := d.owns ok j within
+    exact ⟨ph,congrArg (fun c : SealedRecord.Contents => c.frame.blocks) v⟩
+  obtain ⟨last,blocks⟩ := owns n (Nat.le_refl n)
+  have balance := SendQueue.enqueue_accounted (d.balance n (Nat.le_refl n)) last tail
+  have queued : ((SendQueue.enqueue tail a.slot (state n)).record a.slot).phase = .queued := by
+    by_cases atTail : (a.slot : Int) = tail <;> simp [SendQueue.enqueue,atTail]
+  have header := stores.encoded
+  rw [OutputIssue.Source.framed_length,OutputIssue.Source.committed_header _ (Nat.le_trans a.fits a.legal)] at header
+  have size := (OutputIssue.storage_iff _ _).mpr OutputIssue.Source.commit_header_fits a.length (Nat.le_trans a.fits a.legal)
+  apply OutputMemory.slice_preserved p a.slot ids (p.draftBytes before) _ _ _ size a.capacity more (initial := stores.memory 0)
+  · intro addr sealed
+    have lastWrite := stores.queued.writes (fun span => span.writable)
+    apply (lastWrite.sealed balance a.slot_bound queued (blocks ▸ sealed)).trans
+    apply OutputMemory.sealed_through p a.slot_bound stores.memory (limit := n) _ (Nat.le_refl n) sealed
+    intro j earlier
+    obtain ⟨ph,held⟩ := owns j (Nat.le_of_lt earlier)
+    have still := (owns (j+1) earlier).1
+    refine ⟨SendQueue.enqueue (-1) a.slot (state j),SendQueue.enqueue_accounted (d.balance j (Nat.le_of_lt earlier)) ph _,
+      by simp [SendQueue.enqueue],held,(stores.writes j earlier).writes ?_⟩
+    intro start len span
+    exact (span.retained ph (by simp [still])).writable
+  · rw [stores.committed,← Option.some.inj header]
+    exact OutputMemory.header_store_slice p a.slot a.slot_bound ids (fun _ member =>
+      OutputBacking.held_bound (d.balance n (Nat.le_refl n)).arena.partition (blocks ▸ member)) _ size _ off a.capacity more before
+
+/-- Each store is interpreted in the state at that tick, including draft writes
+    to blocks released by earlier completions. -/
+theorem QueueWait.slice {a : IssuedSend.Admission o base} (w : QueueWait a (state n) ends count)
+    (d : Delay a state n) (ok : Accounted o base) (fifo : SendQueue.History o.records ends (state n) ahead)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (m : SendOperand.Memory)
+    (transfer : DelayedStores a state n ends.tail p before (m 0))
+    (writes : ∀ j < count, OutputMemory.Stores (WirePrefix.Source.StoreSpan p (w.cut j).state) (m j) (m (j+1)))
+    (tick : Nat) (within : tick ≤ count) (last : OutputMemory.Stores (WirePrefix.Source.StoreSpan p (w.cut tick).state) (m tick) now)
+    (off : Nat) (more : off < (OutputIssue.header a.length).length+a.length) :
+    SendOperand.sliceAgrees now (p.layout a.slot)
+      (blockWire (base.backing.free.take (OutputIssue.blocks a.size)) (p.draftBytes before))
+      8192 (OutputIssue.header a.length) a.length off := by
+  have initial := w.initial d ok fifo
+  have owns (j : Nat) (within : j ≤ count) :
+      Accounted o (w.cut j).state ∧ ((w.cut j).state.record a.slot).phase = .queued ∧
+      (w.cut j).state.backing.held a.slot = base.backing.free.take (OutputIssue.blocks a.size) := by
+    obtain ⟨rest,held,_⟩ := WaitingSend.interval initial (n := j) (fun i hi => w.step i (by omega))
+    exact ⟨held.account,held.queue.represents.chain.phase (x := a.entry) (by simp),congrArg IssuedSend.Frame.blocks held.original⟩
+  apply OutputMemory.slice_preserved p a.slot _ (p.draftBytes before) _ _ _ _ a.capacity more _ (delayed_slice a ok d p transfer off more)
+  · exact (OutputIssue.storage_iff _ _).mpr OutputIssue.Source.commit_header_fits _ (Nat.le_trans a.fits a.legal)
+  · intro addr byte
+    obtain ⟨balance,queued,blocks⟩ := owns tick within
+    apply ((last.writes (fun span => span.writable)).sealed balance a.slot_bound queued (blocks ▸ byte)).trans
+    apply OutputMemory.sealed_through p a.slot_bound m _ within byte
+    intro j earlier
+    obtain ⟨balance,queued,blocks⟩ := owns j (Nat.le_of_lt earlier)
+    exact ⟨(w.cut j).state,balance,queued,blocks,(writes j earlier).writes (fun span => span.writable)⟩
+
+/-- The same accepted FIFO history determines both the selected SEND and the bytes
+    read from its first operand. Sampling times after publication may differ by byte. -/
+theorem QueueWait.first_reads {a : IssuedSend.Admission o base} {table : Table k Payload} {fd : Int32} {tok : UInt64}
+    (w : QueueWait a (state n) ends count) (d : Delay a state n) (ok : Accounted o base)
+    (fifo : SendQueue.History o.records ends (state n) ahead)
+    (served : (WaitingSend.observed WaitingSend.Event.departure w.event count).length = ahead.length)
+    (bound : Attached h fd.toInt o.endpoint) (good : Good table home) (room : table.count < 2^k)
+    (fresh : lookup table.cells home tok.toNat = none) (fits : k ≤ width)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (waiting m : SendOperand.Memory)
+    (transfer : DelayedStores a state n ends.tail p before (waiting 0))
+    (writes : ∀ j < count, OutputMemory.Stores (WirePrefix.Source.StoreSpan p (w.cut j).state) (waiting j) (waiting (j+1)))
+    (issue : OutputMemory.Stores (WirePrefix.Source.StoreSpan p (w.cut count).state) (waiting count) (m 0)) (limit : Nat)
+    (steps : ∀ j < limit, ∃ st, WriteCut width home fd o a.entry (SealedRecord.original a).frame [] tok.toNat st ∧
+      OutputMemory.Stores (WirePrefix.Source.StoreSpan p st) (m j) (m (j+1))) :
+    let c := w.cut count
+    let s := markHost c.state (issueSlot c.ends.head c.ends.tail).toNat issueMark
+    let wire := blockWire (base.backing.free.take (OutputIssue.blocks a.size)) (p.draftBytes before)
+    let raw := recordOperand h o.endpoint tok (p.layout a.slot) c.ends s (p.draftBytes before)
+    ∃ post, Outstanding width home fd o a.entry (SealedRecord.original a).frame [] tok.toNat post h
+      (some (WaitingSend.observed WaitingSend.Event.arrival w.event count)) c.ends s ∧
+      (raw.addr+raw.length ≤ 2^64 →
+        SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => t ≤ limit)
+          (fun _ j => WirePrefix.byteAt wire 8192 (OutputIssue.header a.length) j)) := by
+  dsimp only
+  obtain ⟨post,issued⟩ := w.publication d ok fifo served width bound good room fresh
+  refine ⟨post,issued,?_⟩
+  intro addrFits
+  have reads := (funded_reads_through_iff a issued fits p (p.draftBytes before) m limit steps addrFits).mpr
+  have more := (funded_operand a issued fits _ _ addrFits).2.2.2.1
+  simpa only [List.sum_nil,Nat.zero_add] using reads (w.slice d ok fifo p waiting transfer writes count (Nat.le_refl count) issue 0 more)
+
+/-- An offer immediately after commit has zero intervening owner operations. -/
+def Delay.immediate (a : IssuedSend.Admission o base) (ok : Accounted o base) :
+    Delay a (fun _ => SealedRecord.afterCommit a) 0 where
+  removed := fun _ => false
+  first := rfl
+  balance := fun _ _ => seal_accounted (a.toBorrow.storage ok).1
+    (by simp [IssuedSend.Borrow.issue,OutputIssue.issue,Ledger.change]) a.length
+  step := fun i earlier => (Nat.not_lt_zero i earlier).elim
+  matchesHandle := by
+    obtain ⟨phase,generation,_⟩ := SealedRecord.read_sealed.mp (SealedRecord.committed (removed := false) a ok)
+    apply (Receipt.Source.record_identity ..).mpr
+    simp [phase,generation,SendQueue.Source.accepted_phase]
+
+theorem committed_slice (a : IssuedSend.Admission o base) (ok : Accounted o base)
+    (_fifo : SendQueue.History o.records q base xs) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape)
+    (transfer : commitStores a q p before now) (off : Nat)
+    (more : off < (OutputIssue.header a.length).length+a.length) :
+    SendOperand.sliceAgrees now (p.layout a.slot)
+      (blockWire (base.backing.free.take (OutputIssue.blocks a.size)) (p.draftBytes before))
+      8192 (OutputIssue.header a.length) a.length off := by
+  obtain ⟨header,encoded,writes⟩ := transfer
+  apply delayed_slice a ok (Delay.immediate a ok) p (tail := q.tail) _ off more
+  exact ⟨fun _ => OutputMemory.overwrite before (p.layout a.slot).header header.length (fun j => header[j]?.getD 0),
+    header,encoded,rfl,fun i earlier => (Nat.not_lt_zero i earlier).elim,writes⟩
+
+/-- Under direct transfer, each permitted host sample sees the encoded header
+    or a byte from the producer's funded draft at commit. -/
+theorem funded_commit_reads (a : IssuedSend.Admission o base) (ok : Accounted o base)
+    (fifo : SendQueue.History o.records entryQueue base xs) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape)
+    (before : Nat → UInt8) (m : SendOperand.Memory) (limit : Nat) (transfer : commitStores a entryQueue p before (m 0))
+    (steps : ∀ t < limit, ∃ state, WriteCut width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat state ∧
+      OutputMemory.Stores (WirePrefix.Source.StoreSpan p state) (m t) (m (t+1))) :
+    let bytes := p.draftBytes before
+    let wire := blockWire (base.backing.free.take (OutputIssue.blocks a.size)) bytes
+    let header := OutputIssue.header a.length
+    let raw := recordOperand h o.endpoint tok (p.layout a.slot) q s bytes
+    raw.addr+raw.length ≤ 2^64 →
+      SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => t ≤ limit)
+        (fun _ j => WirePrefix.byteAt wire 8192 header (credits.sum+j)) := by
+  dsimp only
+  intro addrFits
+  apply (funded_reads_through_iff a run fits p (p.draftBytes before) m limit steps addrFits).mpr
+  exact committed_slice a ok fifo p transfer _ (funded_operand a run fits _ _ addrFits).2.2.2.1
+
+/-- Host samples after a delayed successful offer read the original committed
+    prefix, including across partial completions and resubmissions. -/
+theorem funded_delayed_reads (a : IssuedSend.Admission o base) (ok : Accounted o base) (d : Delay a state n) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry (SealedRecord.original a).frame credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (before : Nat → UInt8)
+    (m : SendOperand.Memory) (limit : Nat) (transfer : DelayedStores a state n tail p before (m 0))
+    (steps : ∀ t < limit, ∃ st, WriteCut width home fd o a.entry (SealedRecord.original a).frame credits tok.toNat st ∧
+      OutputMemory.Stores (WirePrefix.Source.StoreSpan p st) (m t) (m (t+1))) :
+    let bytes := p.draftBytes before
+    let wire := blockWire (base.backing.free.take (OutputIssue.blocks a.size)) bytes
+    let raw := recordOperand h o.endpoint tok (p.layout a.slot) q s bytes
+    raw.addr+raw.length ≤ 2^64 →
+      SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => t ≤ limit)
+        (fun _ j => WirePrefix.byteAt wire 8192 (OutputIssue.header a.length) (credits.sum+j)) := by
+  dsimp only
+  intro fitsAddress
+  apply (funded_reads_through_iff a run fits p (p.draftBytes before) m limit steps fitsAddress).mpr
+  exact delayed_slice a ok d p transfer _ (funded_operand a run fits _ _ fitsAddress).2.2.2.1
+
+/-- Replay the caller's in-bounds writes in logical order, then take the
+    committed prefix. Each permitted timed read returns that message's bytes
+    at the cursor of this published SEND. -/
+theorem producer_reads (a : IssuedSend.Admission o base) (ok : Accounted o base)
+    (d : Delay a state n) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry (SealedRecord.original a).frame credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape)
+    (initial : Nat → UInt8) (edits : List DraftView.Edit) (legal : ∀ e ∈ edits, e.allowed a.size)
+    (m : SendOperand.Memory) (limit : Nat)
+    (steps : ∀ t < limit, ∃ st, WriteCut width home fd o a.entry (SealedRecord.original a).frame credits tok.toNat st ∧
+      OutputMemory.Stores (WirePrefix.Source.StoreSpan p st) (m t) (m (t+1))) :
+    let ids := base.backing.free.take (OutputIssue.blocks a.size)
+    let atCommit := DraftView.applyEdits (DraftView.start p.blockBase ids) initial edits
+    let producer := DraftView.applyEdits (·*8192) (fun j => initial (DraftView.address p.blockBase ids j)) edits
+    let raw := recordOperand h o.endpoint tok (p.layout a.slot) q s (p.draftBytes atCommit)
+    DelayedStores a state n tail p atCommit (m 0) →
+    raw.addr+raw.length ≤ 2^64 →
+      SendOperand.delivers m (fun _ : Unit => SendOperand.Source.published raw) (fun t _ => t ≤ limit)
+        (fun _ j => ((OutputIssue.wire ((List.range a.length).map producer))[credits.sum+j]?).getD 0) := by
+  dsimp only
+  let ids := base.backing.free.take (OutputIssue.blocks a.size)
+  let atCommit := DraftView.applyEdits (DraftView.start p.blockBase ids) initial edits
+  intro transfer addrFits
+  have filled := (WirePrefix.Source.replay_draft a.toBorrow ok p.blockBase initial edits legal).2
+  rw [(a.toBorrow.storage ok).2] at filled
+  have reads := funded_delayed_reads a ok d run fits p atCommit m limit transfer steps addrFits
+  rw [SendOperand.delivers_iff] at reads ⊢
+  obtain ⟨abi,frame,_,more,_⟩ := funded_operand a run fits (p.layout a.slot) (p.draftBytes atCommit) addrFits
+  have bound := (Framed.slice_bounds 8192 (OutputIssue.header a.length).length a.length credits.sum (by decide) more).2
+  intro t u j time inside
+  refine (reads t u j time inside).trans ?_
+  rw [abi,frame] at inside
+  change j < Framed.sliceEnd 8192 (OutputIssue.header a.length).length a.length credits.sum - credits.sum at inside
+  exact DraftView.frame_byte p ids atCommit _ a.length _ (fun j hj => filled j (Nat.lt_of_lt_of_le hj a.fits)) (by omega)
+
+/-- A full backing interpretation supplies the bytes for every single sample. -/
+theorem funded_suffix (a : IssuedSend.Admission o base) {tok : UInt64}
+    (run : Outstanding (k := k) width home fd o a.entry
+      ⟨⟨a.length,0⟩,base.backing.free.take (OutputIssue.blocks a.size),false⟩ credits tok.toNat table h phase q s)
+    (fits : k ≤ width) (layout : SendOperand.Layout) (bytes : Nat → Nat → UInt8) (mem : Nat → UInt8) :
+    let ids := base.backing.free.take (OutputIssue.blocks a.size)
+    let wire := blockWire ids bytes
+    let header := OutputIssue.header a.length
+    let raw := recordOperand h o.endpoint tok layout q s bytes
+    let sqe := SendOperand.Source.published raw
+    SendOperand.represents mem layout wire 8192 header → raw.addr+raw.length ≤ 2^64 →
+      sqe.fd = fd ∧ sqe.token = tok ∧ 0 < sqe.length ∧
+      sqe.length = Framed.sliceEnd 8192 header.length a.length credits.sum - credits.sum ∧
+      DescriptorBinding.Source.HeadAddress ids layout header.length credits.sum sqe.addr ∧
+      ∀ j < sqe.length, mem ((UInt64.ofNat sqe.addr + UInt64.ofNat j).toNat) =
+        WirePrefix.byteAt wire 8192 header (credits.sum+j) := by
+  dsimp only
+  intro resident addrFits
+  obtain ⟨abi,selected,nonempty,more,pointer⟩ := funded_operand a run fits layout bytes addrFits
+  rw [abi]
+  refine ⟨by rw [selected]; rfl,by rw [selected]; rfl,nonempty,by rw [selected]; rfl,pointer,?_⟩
+  intro j inside
+  have byte := (SendOperand.Source.published_byte fd tok a.length credits.sum j resident (Nat.le_trans a.fits a.legal)
+    more _ (by simpa only [WirePrefix.Source.send_block] using selected) addrFits inside).2
+  simpa only [abi] using byte
+
+/-- Deleting the submitted token routes its CQE back to its original receipt
+    even when other rows moved and the head's successor or result changed.
+    The last conjunct describes the branch that publishes a terminal result. -/
+theorem issued_delivery (run : Outstanding (k := k) width home fd o x sent credits t table h phase q s) (fits : k ≤ width)
+    (room : table.count < 2^k) (ends : Nat → SendQueue.Ends) (states : Nat → State)
+    (queueAt : ends o.endpoint.slot = q) (stateAt : states o.endpoint.slot = s) :
+    let i := (receiptSlot q.head q.tail).toNat
+    let cleared := markHost s i returnMark
+    ∃ post, remove width home table t = some post ∧ Good post home ∧
+      lookup table.cells home t = some (send fd.toInt) ∧
+      (∀ u, lookup post.cells home u = if u = t then none else lookup table.cells home u) ∧
+      selected h ends states o.provider fd.toInt = some (handle o x.slot x.generation,x.binding.ticket) ∧
+      (s.record i).host = true ∧ (cleared.record i).host = false ∧
+      s.custody.fields (.output i) = some x.binding ∧
+      ∀ written cause, HostQueue.ReturnCuts Receipt.Source.program o x s
+        (SendQueue.finishHead cleared i ⟨true,true,written,cause⟩) := by
+  obtain ⟨good,hit,bound,held⟩ := run.retains fits
+  obtain ⟨post,removed,valid,effect,_⟩ := RouteTable.Source.deletion width fits table home t good room
+  have original := held.head
+  have slot : q.head.toNat = x.slot := by simp [original.address]
+  simp only [matching_send_head,completed_head_free]
+  refine ⟨post,removed,valid,hit,effect,?_,slot ▸ held.marked,?_,slot ▸ original.booking,
+    held.terminal Receipt.Source.certified⟩
+  · simp [selected,matching_send_fd,bound.resolve,matching_send_resident,matching_send_head,
+      queueAt,stateAt,original.address,original.generation,original.ticket,bound.endpoint,handle]
+  · simp [markHost,Ledger.change]
+
+section
+open CompletionWindow.Source (Window Raw pack copyEntry observe)
+
+/-- Packet routes take precedence. A framed SEND projects the saved route's
+    descriptor and the copied result and flags onto the booked queue head. -/
+def copiedReceipt (packetHit : Nat → Bool) (table : Table k Payload) (home : Nat → Slot k)
+    (h : DescriptorBinding.Heap) (ends : Nat → SendQueue.Ends) (states : Nat → State)
+    (provider : Nat) (reply : Option Raw) : Option ((Handle × Reservation) × Int32 × UInt32) := do
+  let e ← reply
+  guard (!packetHit e.userData.toNat)
+  let fd ← rows table home e.userData.toNat
+  let receipt ← selected h ends states provider fd
+  return (receipt, e.res, e.flags)
+
+theorem reaped_delivery (a : UInt64)
+    (run : Outstanding (k := k) width home fd o x sent credits (pack a).toNat table h phase q s)
+    (fits : k ≤ width) (room : table.count < 2^k)
+    (ends : Nat → SendQueue.Ends) (states : Nat → State)
+    (queueAt : ends o.endpoint.slot = q) (stateAt : states o.endpoint.slot = s)
+    (packetHit : Nat → Bool) (ordinary : packetHit (pack a).toNat = false)
+    (w : Window) (i : Fin w.count) (ring : Nat → Raw) (word : UInt64 → UInt64)
+    (valid : a &&& 0xc000000000000000 = 0) (live : a ≠ 0) (res flags)
+    (entry : ring ((w.head+i) %% 2^w.bits * (if w.wide then 2 else 1)) = ⟨pack a,res,flags⟩)
+    (history : ContextSlot.Source.History pool (pack a).toNat (fun _ => none) 0 edits
+      (fun u => (lookup table.cells home u).map Prod.fst) (word a)) :
+    copiedReceipt packetHit table home h ends states o.provider
+      (observe word (copyEntry (ring (w.index i)))) =
+        some ((handle o x.slot x.generation,x.binding.ticket),res,flags) := by
+  obtain ⟨_,_,_,hit,_,booked,_⟩ := issued_delivery run fits room ends states queueAt stateAt
+  have blocked : ¬Reclaim.Free (fun u => (lookup table.cells home u).map Prod.fst) (pack a).toNat := by
+    intro free
+    exact free _ ⟨(send fd.toInt).1,by simp [hit],Or.inl rfl⟩
+  have saved := (ContextSlot.Source.from_empty history).2 blocked
+  have reply := (CompletionWindow.Source.observed_iff w i ring word a valid live
+    res flags entry).mpr (by simpa using saved)
+  simp [copiedReceipt,reply,ordinary,guard,rows,sendRow,hit,send,booked]
+
+end
+
+#print axioms borrowed_publication
+#print axioms positive_reissue_iff
+#print axioms Outstanding.next_attempt
+#print axioms Outstanding.reservation
+#print axioms Outstanding.refused_sibling
+#print axioms Outstanding.funded_sibling
+#print axioms Outstanding.repaid_reservations
+#print axioms same_token_distinct_offsets
+#print axioms Outstanding.live_frame
+#print axioms Outstanding.issued_frame
+#print axioms borrowed_sibling
+#print axioms funded_operand
+#print axioms funded_reads_iff
+#print axioms funded_reads_through_iff
+#print axioms funded_commit_reads
+#print axioms producer_reads
+#print axioms Delay.enqueued
+#print axioms Delay.publication
+#print axioms waiting_accept
+#print axioms waiting_service
+#print axioms waiting_complete
+#print axioms QueueWait.publication
+#print axioms QueueWait.slice
+#print axioms QueueWait.first_reads
+#print axioms delayed_slice
+#print axioms funded_delayed_reads
+#print axioms stop_write_cut
+#print axioms funded_suffix
+#print axioms Outstanding.stop
+#print axioms issued_delivery
+#print axioms reaped_delivery
 #print axioms physical_issue
 #print axioms physical_delivery
 #print axioms Matches.missing

@@ -20,7 +20,8 @@ func descriptorBindingSource(decls map[string]ast.Node) (string, error) {
 	attach, attaching := decls["*Runtime.attachEndpoint"].(*ast.FuncDecl)
 	send, sending := decls["*Framed.send"].(*ast.FuncDecl)
 	written, completing := decls["*Framed.written"].(*ast.FuncDecl)
-	if !connecting || !attaching || !sending || !completing {
+	borrow, borrowing := decls["*Framed.Borrow"].(*ast.FuncDecl)
+	if !connecting || !attaching || !sending || !completing || !borrowing {
 		return "", fmt.Errorf("missing outbound descriptor path")
 	}
 	admit, err := receiveCall(connect, "r.opts.Policy.admit", 1)
@@ -59,11 +60,43 @@ func descriptorBindingSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	reset, err := receiveSite(borrow, func(a *ast.AssignStmt) bool {
+		return a.Tok == token.ASSIGN && len(a.Lhs) == 6 && len(a.Rhs) == 6 && syntax(a.Lhs[4]) == "r.offset"
+	})
+	if err != nil {
+		return "", err
+	}
+	initial, err := queueOperand(&reset.Rhs[4], "0", nil)
+	if err != nil {
+		return "", err
+	}
+	off, err := localDefinition(send, "off")
+	if err != nil {
+		return "", err
+	}
+	start, err := queueOperand(&off.Rhs[0], "r.offset", map[string]string{"r.offset": "_cursor"})
+	if err != nil {
+		return "", err
+	}
+	last, ok := written.Body.List[len(written.Body.List)-1].(*ast.IfStmt)
+	if !ok {
+		return "", fmt.Errorf("missing framed completion boundary")
+	}
+	equal, ok := last.Cond.(*ast.BinaryExpr)
+	if !ok || equal.Op != token.EQL || syntax(equal.X) != "r.offset" {
+		return "", fmt.Errorf("unexpected framed completion comparison")
+	}
+	end, err := queueOperand(&equal.Y, "r.headerLen+r.length", map[string]string{
+		"r.headerLen + r.length": "_header + _length", "r.headerLen": "_header",
+	})
+	if err != nil {
+		return "", err
+	}
 	completion, err := sendDispatchSource(decls, send, written)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(descriptorBindingProof, writes, fd, count) + completion, nil
+	return fmt.Sprintf(descriptorBindingProof, writes, fd, count, initial, start, end) + completion, nil
 }
 
 //go:embed send_dispatch.lean.in
@@ -81,6 +114,18 @@ func addressedIndex(expr ast.Expr, array string) (*ast.Expr, error) {
 		return nil, fmt.Errorf("expected an index into %s", array)
 	}
 	return &index.Index, nil
+}
+
+func framedRecordSlot(fn *ast.FuncDecl) (string, error) {
+	lookup, err := localDefinition(fn, "r")
+	if err != nil {
+		return "", err
+	}
+	record, err := addressedIndex(lookup.Rhs[0], "c.records")
+	if err != nil {
+		return "", err
+	}
+	return queueOperand(record, "c.head", map[string]string{"c.head": "_head", "c.tail": "_tail"})
 }
 
 func sendDispatchSource(decls map[string]ast.Node, send, written *ast.FuncDecl) (string, error) {
@@ -109,15 +154,11 @@ func sendDispatchSource(decls map[string]ast.Node, send, written *ast.FuncDecl) 
 	if err != nil {
 		return "", err
 	}
-	lookup, err := localDefinition(written, "r")
+	posted, err := framedRecordSlot(send)
 	if err != nil {
 		return "", err
 	}
-	record, err := addressedIndex(lookup.Rhs[0], "c.records")
-	if err != nil {
-		return "", err
-	}
-	head, err := queueOperand(record, "c.head", map[string]string{"c.head": "_head", "c.tail": "_tail"})
+	head, err := framedRecordSlot(written)
 	if err != nil {
 		return "", err
 	}
@@ -138,5 +179,5 @@ func sendDispatchSource(decls map[string]ast.Node, send, written *ast.FuncDecl) 
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(sendDispatchProof, fd, slot, head, onIssue, onReturn), nil
+	return fmt.Sprintf(sendDispatchProof, fd, slot, posted, head, onIssue, onReturn), nil
 }

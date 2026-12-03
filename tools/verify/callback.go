@@ -153,5 +153,10 @@ func retirementSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(retirementProof, advance, slot), nil
+	generation, err := callbackOperand(&issued.Elts[3], "c.records[i].generation", "fun i rows => rows i",
+		"c.records[0].generation", "fun _ rows => rows 0")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(retirementProof, advance, slot, generation), nil
 }

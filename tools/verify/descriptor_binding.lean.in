@@ -5,6 +5,9 @@ open Receipt RouteTable.Admission
 def writesDescriptor : Bool := %t
 def routeFD (_fd : Int32) : Int32 := %s
 def advance (off _count : Nat) := off + %s
+def initialOffset : Nat := %s
+def sendOffset (_cursor : Nat) : Nat := %s
+def frameEnd (_header _length : Nat) : Nat := %s
 
 theorem outbound_descriptor (h : Heap) (e : Endpoint) (fd : Int) (owned : e.owner.isSome = true) :
     Attached (install writesDescriptor h fd e) fd e :=
@@ -12,6 +15,9 @@ theorem outbound_descriptor (h : Heap) (e : Endpoint) (fd : Int) (owned : e.owne
 
 theorem route_descriptor (fd : Int32) : routeFD fd = fd := by rfl
 theorem acknowledged_offset (off count : Nat) : advance off count = off + count := by rfl
+theorem borrowed_offset : initialOffset = 0 := by decide
+theorem submitted_offset (cursor : Nat) : sendOffset cursor = cursor := by rfl
+theorem complete_frame (h n : Nat) : frameEnd h n = h + n := by rfl
 
 /-- With the outbound placeholder, a missing store fails even on descriptor zero. -/
 theorem pending_iff (h : Heap) (fd : Int32) (e : Endpoint) (owned : e.owner.isSome = true)

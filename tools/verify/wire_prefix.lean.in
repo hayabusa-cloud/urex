@@ -10,6 +10,191 @@ theorem draft_block : draftID = fun ids i => ids i := by rfl
 theorem send_block : sendID = fun ids i => ids i := by rfl
 theorem send_start : sendStart = (· %% ·) := by rfl
 
+def neededBlocks (_size : Nat) : Nat := %s
+def storedCount (_blocks _size : Nat) : Nat := %s
+def storedSize (_blocks _size : Nat) : Nat := %s
+def viewPhase : Receipt.Phase := %s
+def refuses (_found : Bool) (_segment : Int) (_count : Nat) : Bool := %s
+def segmentSize (_size _segment : Nat) : Nat := min %s (_size-_segment*%s)
+def sliceLength (_n : Nat) : Nat := %s
+def sliceCapacity (_n : Nat) : Nat := %s
+
+theorem borrowed_count (size : Nat) : storedCount (neededBlocks size) size = OutputIssue.blocks size := by rfl
+theorem borrowed_size (size : Nat) : storedSize (neededBlocks size) size = size := by rfl
+theorem view_phase : viewPhase = .draft := by decide
+theorem valid_segment (found : Bool) (k : Int) (count : Nat) :
+    refuses found k count = false ↔ found = true ∧ 0 ≤ k ∧ k.toNat < count := by
+  cases found <;> simp [refuses] <;> omega
+theorem view_extent : segmentSize = DraftView.extent := by rfl
+theorem view_length (n : Nat) : sliceLength n = n := by rfl
+theorem view_capacity (n : Nat) : sliceCapacity n = n := by rfl
+
+def foundView (resident : Bool) (g current : UInt64) (ph : Receipt.Phase) :=
+  resident && !(Receipt.Source.rejectRecord (decide (g = current)) (decide (ph = viewPhase)))
+
+theorem found_view (resident : Bool) (g h : UInt64) (ph : Receipt.Phase) :
+    foundView resident g h ph = true ↔ resident = true ∧ g = h ∧ ph = .draft := by
+  simp [foundView,Receipt.Source.record_identity,view_phase]
+
+/-- Address, length and capacity returned by Draft.Bytes. A failed lookup or a
+    signed index outside the active block prefix returns nil before any indexing. -/
+def view (found : Bool) (base size count : Nat) (ids : List Nat) (segment : Int) : Option (Nat × Nat × Nat) :=
+  if refuses found segment count = false then
+    let k := segment.toNat
+    let id := draftID (fun j => ids[j]?.getD 0) k
+    let n := segmentSize size k
+    some (base+id*OutputIssue.Source.blockBytes,sliceLength n,sliceCapacity n)
+  else none
+
+theorem returned_view (found : Bool) (base size count : Nat) (ids : List Nat) (k : Int) :
+    view found base size count ids k =
+      if found = true ∧ 0 ≤ k ∧ k.toNat < count then
+        some (DraftView.start base ids k.toNat,DraftView.extent size k.toNat,DraftView.extent size k.toNat)
+      else none := by
+  simp only [view,valid_segment,draft_block,view_extent,view_length,view_capacity,DraftView.start,
+    OutputIssue.Source.block_storage,Receipt.Source.block_certified]
+
+/-- A caller can reslice up to capacity. These are the maximal ranges granted
+    by the actual lookup and segment expressions on a successful borrow. -/
+def issuedViews {s : Retirement.State} (a : IssuedSend.Borrow o s) (base : Nat) (addr cap : Nat) :=
+  let r := a.issue.record a.slot
+  let found := foundView true ((s.record a.slot).generation+1) r.generation r.phase
+  let n := neededBlocks a.size
+  ∃ k len, view found base (storedSize n a.size) (storedCount n a.size) (a.issue.backing.held a.slot) k = some (addr,len,cap)
+
+theorem issued_views (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s) (base : Nat) :
+    issuedViews a base = fun addr cap => (addr,cap) ∈ DraftView.ranges base (a.issue.backing.held a.slot) a.size := by
+  have found : foundView true ((s.record a.slot).generation+1) (a.issue.record a.slot).generation
+      (a.issue.record a.slot).phase = true := by
+    apply (found_view ..).mpr
+    simp [IssuedSend.Borrow.issue,OutputIssue.issue,Receipt.Ledger.change]
+  funext addr cap
+  apply propext
+  simp only [issuedViews,found,returned_view,true_and,borrowed_size,borrowed_count,← (DraftView.issued_blocks a ok).1,
+    DraftView.ranges,List.mem_map,List.mem_range]
+  constructor
+  · rintro ⟨k,len,h⟩
+    split at h
+    · next live =>
+      simp only [Option.some.injEq,Prod.mk.injEq] at h
+      exact ⟨k.toNat,live.2,Prod.ext h.1 h.2.2⟩
+    · contradiction
+  · rintro ⟨k,valid,eq⟩
+    obtain ⟨rfl,rfl⟩ := Prod.mk.inj eq
+    exact ⟨(k : Int),DraftView.extent a.size k,by simp [valid]⟩
+
+theorem caller_writes (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s) (base : Nat) :
+    OutputMemory.Stores (issuedViews a base) before after ↔
+      ∀ addr, after addr ≠ before addr → ∃ j < a.size, DraftView.address base (a.issue.backing.held a.slot) j = addr := by
+  rw [issued_views a ok]
+  exact DraftView.writes_iff (DraftView.issued_blocks a ok).1 base
+
+theorem fill_draft (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s)
+    (base : Nat) (initial producer : Nat → UInt8) :
+    ∃ atCommit, OutputMemory.Stores (issuedViews a base) initial atCommit ∧
+      ∀ j < a.size, atCommit (DraftView.address base (a.issue.backing.held a.slot) j) = producer j := by
+  rw [issued_views a ok]
+  obtain ⟨funded,unique⟩ := DraftView.issued_blocks a ok
+  exact DraftView.write_payload funded unique base initial producer
+
+theorem replay_draft (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s) (base : Nat)
+    (initial : Nat → UInt8) (edits : List DraftView.Edit) (legal : ∀ e ∈ edits, e.allowed a.size) :
+    let ids := a.issue.backing.held a.slot
+    let atCommit := DraftView.applyEdits (DraftView.start base ids) initial edits
+    let payload := DraftView.applyEdits (·*8192) (fun j => initial (DraftView.address base ids j)) edits
+    OutputMemory.Stores (issuedViews a base) initial atCommit ∧
+      ∀ j < a.size, atCommit (DraftView.address base ids j) = payload j := by
+  dsimp only
+  rw [issued_views a ok]
+  obtain ⟨funded,unique⟩ := DraftView.issued_blocks a ok
+  exact DraftView.replay funded unique base edits legal .idle (fun _ _ => rfl)
+
+theorem draft_write (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (s : Retirement.State)
+    (phase : (s.record i).phase = .draft) (segment : k < (s.backing.held i).length)
+    (byte : j < min 8192 (size-k*8192)) :
+    OutputMemory.Writable p s (p.blocks.byte (draftID (fun k => (s.backing.held i)[k]?.getD 0) k) j) := by
+  rw [draft_block]
+  exact .draft phase (by simp [List.getElem?_eq_getElem segment]) (by omega)
+
+/-- Physical ranges touched by one owner step and its valid caller views.
+    A whole-row clear vacates that row at this step. -/
+inductive StoreTo (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (s : Retirement.State)
+    (vacates : Nat → Prop) : Nat → Nat → Prop where
+  | field (row : i < o.records) (f : Nat × Nat) (selected : f ∈ OutputIssue.Source.metadataFields) :
+      StoreTo p s vacates (p.records.byte i f.1) f.2
+  | header (row : i < o.records) (draft : (s.record i).phase = .draft) (legal : n ≤ 16384) :
+      StoreTo p s vacates (p.records.byte i OutputIssue.Source.recordShape.headerOffset) (OutputIssue.header n).length
+  | clear (h : Receipt.Handle) (row : h.slot < o.records)
+      (owned : Retirement.CallerOwned (s.record h.slot) ∨ Retirement.reclaimable Receipt.Source.program o h s = true)
+      (cleared : vacates h.slot) :
+      StoreTo p s vacates (p.records.byte h.slot 0) OutputIssue.Source.recordShape.stride
+  | segment (phase : (s.record i).phase = .draft) (valid : k < (s.backing.held i).length) (size : Nat) :
+      StoreTo p s vacates (p.blocks.byte (draftID (fun n => (s.backing.held i)[n]?.getD 0) k) 0) (min 8192 (size-k*8192))
+  | outside (other : ∀ j < length, ¬ p.records.Contains (start+j) ∧ ¬ p.blocks.Contains (start+j)) :
+      StoreTo p s vacates start length
+
+theorem issued_store (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s) (p : OutputMemory.Arrays o OutputIssue.Source.recordShape)
+    (granted : issuedViews a p.blockBase start cap) : StoreTo p a.issue vacates start cap := by
+  rw [issued_views a ok] at granted
+  obtain ⟨k,valid,eq⟩ := List.mem_map.mp granted
+  cases eq
+  have phase : (a.issue.record a.slot).phase = .draft := by
+    simp [IssuedSend.Borrow.issue,OutputIssue.issue,Receipt.Ledger.change]
+  simpa only [draft_block,OutputMemory.Arrays.blocks,OutputMemory.ArrayRegion.byte,Nat.add_zero,
+    DraftView.start,DraftView.extent] using (StoreTo.segment (p := p) (vacates := vacates) phase (List.mem_range.mp valid) a.size)
+
+theorem subslice_store (a : IssuedSend.Borrow o s) (ok : Retirement.Accounted o s)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (granted : issuedViews a p.blockBase start cap)
+    (prior : OutputMemory.Stores (StoreTo p a.issue vacates) initial before)
+    (offset n : Nat) (fits : offset+n ≤ cap) (value : Nat → UInt8) :
+    OutputMemory.Stores (StoreTo p a.issue vacates) initial
+      (OutputMemory.overwrite before (start+offset) n value) :=
+  prior.subrange (issued_store a ok p granted) offset n fits value
+
+abbrev StoreSpan (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (s : Retirement.State) :=
+  StoreTo p s (fun _ => True)
+
+theorem StoreSpan.writable (span : StoreSpan p s start length) (j : Nat) (inside : j < length) :
+    OutputMemory.Writable p s (start+j) := by
+  cases span with
+  | field row f selected =>
+    simpa [OutputMemory.ArrayRegion.byte,Nat.add_assoc] using OutputIssue.Source.metadata_write p s row selected inside
+  | header row draft legal =>
+    simpa [OutputMemory.ArrayRegion.byte,Nat.add_assoc] using OutputIssue.Source.commit_write p s row draft legal inside
+  | clear h row owned _ =>
+    simpa [OutputMemory.ArrayRegion.byte] using OutputIssue.Source.return_write p s h row owned inside
+  | segment phase valid size =>
+    simpa [OutputMemory.ArrayRegion.byte] using draft_write p s phase valid inside
+  | outside other => exact .outside (other j inside).1 (other j inside).2
+
+/-- Writes while a seal survives have the same exclusion at its addresses
+    as writes after enqueue. The free-list link can still change elsewhere. -/
+theorem StoreTo.retained (span : StoreTo p s vacates start length) (atSeal : (s.record slot).phase = .sealed)
+    (held : ¬vacates slot) : StoreSpan p (SendQueue.enqueue (-1) slot s) start length := by
+  have other {i : Nat} (ne : i ≠ slot) : ((SendQueue.enqueue (-1) slot s).record i) = s.record i := by
+    simp [SendQueue.enqueue,ne]
+  have draftOther {i : Nat} (draft : (s.record i).phase = .draft) : i ≠ slot := by
+    rintro rfl
+    rw [atSeal] at draft
+    contradiction
+  cases span with
+  | field row f selected => exact .field row f selected
+  | header row draft legal => exact .header row ((other (draftOther draft)) ▸ draft) legal
+  | clear h row owned cleared =>
+    have ne : h.slot ≠ slot := fun eq => held (eq ▸ cleared)
+    exact .clear h row (by simpa only [Retirement.reclaimable,other ne] using owned) trivial
+  | segment phase valid size =>
+    exact StoreTo.segment (s := SendQueue.enqueue (-1) slot s)
+      (by rw [other (draftOther phase)]; exact phase) valid size
+  | outside disjoint => exact .outside disjoint
+
+theorem returned_span (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (s : Retirement.State)
+    (h : Receipt.Handle) (row : h.slot < o.records)
+    (owned : Retirement.CallerOwned (s.record h.slot) ∨ Retirement.reclaimable Receipt.Source.program o h s = true) :
+    StoreTo p s (fun i => ((Retirement.returnOutput s h.slot).record i).phase = .vacant)
+      (p.records.byte h.slot 0) OutputIssue.Source.recordShape.stride :=
+  .clear h row owned (SealedRecord.returned_vacant s h.slot)
+
 theorem selected_wire {w f route n closed} (s : Backing) (v : List Event → Backing)
     (legal : n ≤ 16384)
     (run : Routed Receipt.Source.blockSize (OutputIssue.header n).length n closed w f route) :
@@ -20,5 +205,40 @@ theorem selected_wire {w f route n closed} (s : Backing) (v : List Event → Bac
   rw [draft_block,send_block,send_start]
   exact ⟨OutputIssue.Source.committed_header n legal,framed_prefix_iff s v (by decide) run⟩
 
+/-- Fill the public draft views from any initial heap and commit any prefix.
+    Every matched history then observes exactly that prefix up to its credited
+    offset when its host reads agree at the bytes it credits. -/
+theorem produced_prefix (a : IssuedSend.Admission o state) (ok : Retirement.Accounted o state)
+    (p : OutputMemory.Arrays o OutputIssue.Source.recordShape) (initial producer : Nat → UInt8) :
+    let ids := a.toBorrow.issue.backing.held a.slot
+    ∃ atCommit, OutputMemory.Stores (issuedViews a.toBorrow p.blockBase) initial atCommit ∧
+      ∀ {w f route closed} (v : List Event → Backing),
+        Routed Receipt.Source.blockSize (OutputIssue.header a.length).length a.length closed w f route →
+        let b : Backing := ⟨fun k => ids[k]?.getD 0,p.draftBytes atCommit⟩
+        (credited sendID sendStart v Receipt.Source.blockSize (OutputIssue.header a.length) w =
+          (OutputIssue.wire ((List.range a.length).map producer)).take f.offset ↔
+            ReadsAgree sendID sendStart v (fun _ => b) Receipt.Source.blockSize (OutputIssue.header a.length) w) := by
+  dsimp only
+  let ids := a.toBorrow.issue.backing.held a.slot
+  obtain ⟨m,writes,filled⟩ := fill_draft a.toBorrow ok p.blockBase initial producer
+  refine ⟨m,writes,?_⟩
+  intro w f route closed v run
+  let b : Backing := ⟨fun k => ids[k]?.getD 0,p.draftBytes m⟩
+  have payload : b.payload 8192 a.length = (List.range a.length).map producer := by
+    apply List.map_congr_left
+    intro j mem
+    exact filled j (Nat.lt_of_lt_of_le (List.mem_range.mp mem) a.fits)
+  have result := (selected_wire b v (Nat.le_trans a.fits a.legal) run).2
+  simpa only [draft_block,Receipt.Source.block_certified,payload] using result
+
 #print axioms selected_wire
+#print axioms draft_write
+#print axioms StoreSpan.writable
+#print axioms StoreTo.retained
+#print axioms caller_writes
+#print axioms fill_draft
+#print axioms replay_draft
+#print axioms issued_store
+#print axioms subslice_store
+#print axioms produced_prefix
 end Urex.WirePrefix.Source

@@ -81,7 +81,7 @@ theorem handoff_retirement (p : Program) (cert : Certified p) (x : Slots) {s} (p
     let msg := book s message x.endpoint (messageAmount spans)
     let sent := book msg out x.endpoint (framedAmount ((size+8191)/8192) 8)
     let entered := debit .subtract sent message
-    Retires p x h (issuedTicket msg out) f entered := by
+    Retires p x h size (issuedTicket msg out) f entered := by
   obtain ⟨_,initial⟩ := workflow_prefix prior message out x.endpoint spans size h closed mh mg oh og
   exact completed_prefix p cert x (routed_prefix (prefix_safe (by decide) initial).2 path) done
 

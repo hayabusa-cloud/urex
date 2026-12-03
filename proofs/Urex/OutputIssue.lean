@@ -35,7 +35,7 @@ def issue (o : Owner) (s : State) (i claim size : Nat) : State :=
   let amount := framedAmount (blocks size) 8
   {s with custody := attach s.custody (.output i) claim o.endpoint amount false
           record := change s.record i
-            ⟨r.generation+1,.draft,⟨false,false,0,none⟩,-1,issuedTicket s.custody.ledger claim⟩
+            ⟨r.generation+1,.draft,⟨false,false,0,none⟩,-1,issuedTicket s.custody.ledger claim,false,⟨0,0⟩⟩
           freeHead := r.next
           backing := s.backing.borrow i (blocks size)}
 
@@ -115,33 +115,17 @@ theorem issue_accounted (ok : Accounted o s) (pool : RecordPool.Valid (slots o s
     by_cases eq : k = i <;> simp [RecordPool.pop,slots,issue,change,eq]
   · simp [issue,change]
 
-def sealRecord (s : State) (i : Nat) : State :=
-  {s with record := change s.record i {(s.record i) with phase := .sealed}}
+export Urex.Retirement (sealRecord seal_accounted)
 
 /-- The capacity argument is the original record size. Validating the signed
     length does not change the ticket, payload backing or free lists. -/
 def commit (o : Owner) (s : State) (h : Handle) (size : Nat) (length : Int) : Option (State × Nat) :=
   if h.provider = some o.provider ∧ h.endpoint = o.endpoint ∧
       h.generation = (s.record h.slot).generation ∧ (s.record h.slot).phase = .draft ∧
-      0 ≤ length ∧ length ≤ (size : Int) then some (sealRecord s h.slot,length.toNat) else none
+      0 ≤ length ∧ length ≤ (size : Int) then some (sealRecord s h.slot length.toNat,length.toNat) else none
 
-theorem seal_accounted (ok : Accounted o s) (draft : (s.record i).phase = .draft) :
-    Accounted o (sealRecord s i) := by
-  refine {ok with outputs := ?_, empty := ?_}
-  · intro j active
-    by_cases eq : j = i
-    · subst j
-      simpa [sealRecord,change] using ok.outputs i (by simp [draft])
-    · simpa [sealRecord,change,eq] using ok.outputs j (by simpa [sealRecord,change,eq] using active)
-  · intro j released
-    apply ok.empty
-    by_cases eq : j = i
-    · subst j
-      exact .inr (.inr (by simpa [sealRecord,change] using released))
-    · simpa [sealRecord,change,eq] using released
-
-private theorem seal_pool (pool : RecordPool.Valid (slots o s) s.custody .output) (i : Nat) :
-    RecordPool.Valid (slots o (sealRecord s i)) s.custody .output := by
+private theorem seal_pool (pool : RecordPool.Valid (slots o s) s.custody .output) (i length : Nat) :
+    RecordPool.Valid (slots o (sealRecord s i length)) s.custody .output := by
   obtain ⟨xs,chain⟩ := pool
   refine ⟨xs,chain.transport _ _ rfl ?_ (chain.member)⟩
   intro j _
@@ -178,7 +162,7 @@ theorem borrow_commit_enqueue (ok : Accounted o s) (fifo : SendQueue.History o.r
     (size k : Nat) (legal : size ≤ 16384) (fits : k ≤ size) (room : blocks size ≤ s.backing.free.length) :
     let d := issue o s i j size
     let h := handle o i ((s.record i).generation+1)
-    let r := sealRecord d i
+    let r := sealRecord d i k
     let b : Binding := ⟨issuedTicket s.custody.ledger j,o.endpoint,framedAmount (blocks size) 8,false⟩
     commit o d h size k = some (r,k) ∧ Accounted o r ∧
       r.custody.fields (.output i) = some b ∧ r.backing.held i = s.backing.free.take (blocks size) ∧
@@ -188,7 +172,7 @@ theorem borrow_commit_enqueue (ok : Accounted o s) (fifo : SendQueue.History o.r
       RecordPool.Valid (slots o (SendQueue.enqueue ends.tail i r)) r.custody .output := by
   obtain ⟨inside,_,vacant⟩ := head_vacant ok pool head
   let d := issue o s i j size
-  let r := sealRecord d i
+  let r := sealRecord d i k
   have draft : (d.record i).phase = .draft := by simp [d,issue,change]
   have sealed : (r.record i).phase = .sealed := by simp [r,sealRecord,change]
   obtain ⟨balance,available,ids,_⟩ := issue_accounted ok pool head claimHead fresh recFresh size legal room
@@ -205,9 +189,9 @@ theorem borrow_commit_enqueue (ok : Accounted o s) (fifo : SendQueue.History o.r
   have field : r.custody.fields (.output i) =
       some ⟨issuedTicket s.custody.ledger j,o.endpoint,framedAmount (blocks size) 8,false⟩ := by
     simp [r,d,sealRecord,issue,attach,change]
-  have paid := seal_accounted balance draft
+  have paid := seal_accounted balance draft k
   refine ⟨?_,paid,field,ids,toSeal.accept ⟨i,_,_⟩ inside sealed gen field ?_,
-    SendQueue.enqueue_accounted paid sealed _, enqueue_pool paid toSeal (seal_pool available i) sealed⟩
+    SendQueue.enqueue_accounted paid sealed _, enqueue_pool paid toSeal (seal_pool available i k) sealed⟩
   · simp [commit,handle,issue,change,fits]
   · simp [r,d,sealRecord,issue,change]
 

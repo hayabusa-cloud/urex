@@ -106,7 +106,7 @@ theorem first_prepare (owner ordinary controls : Nat) (ep : Endpoint) (blocks : 
 /-- The first admission uses the zeroed record and pin arrays allocated by
     NewFramed. Reuse of a previously retired resident has a different premise. -/
 def resident (o : Retirement.Owner) (w : Custody.Heap) : Retirement.State :=
-  ⟨w,fun i => ⟨0,.vacant,⟨false,false,0,none⟩,Framed.nextRecord o.records i,⟨none,0,0⟩⟩,
+  ⟨w,fun i => ⟨0,.vacant,⟨false,false,0,none⟩,Framed.nextRecord o.records i,⟨none,0,0⟩,false,⟨0,0⟩⟩,
    0,[],MessagePins.counts [],fun _ => 0,false,OutputBacking.prepare o.outputBlocks o.records,[]⟩
 
 theorem first_resident (o : Retirement.Owner) (owner ordinary controls : Nat) (records : 0 < o.records) :
@@ -152,37 +152,64 @@ theorem refunded_head {s : Ledger.State} (ok : Allocated s) (k : Bool) (i : Nat)
     t.head = s.head ∧ t.used = s.used ∧ t.claims = s.claims ∧
       (t.cells i).next = (s.cells i).next ∧ (t.cells i).generation = (s.cells i).generation+1 ∧
       ∀ j, j ≠ i → t.cells j = s.cells j := by
-  obtain ⟨_,used,claims⟩ := refunded_booking ok k i e v head fresh
-  have cls := (book_head ok k i e v head fresh).2.2
-  refine ⟨?_,funext fun c => funext (used c),claims,?_,?_,?_⟩
-  · funext c
-    by_cases eq : c = k <;> simp [debit,book,change,cls,eq,head]
+  obtain ⟨_,heads,used,claims,_⟩ := Lifetime.repaid ok head fresh e v
+  refine ⟨heads,used,claims,?_,?_,?_⟩
   · simp [debit,book,change]
   · simp [debit,book,change]
   · intro j ne; simp [debit,book,change,ne]
 
 /-- On control-budget refusal, the saved input ticket returns its own head.
     Unrelated fields, including every caller-held ticket, retain their bindings. -/
+theorem control_refusal_at (w : Custody.Heap) (ok : Stable w) (e : Endpoint) (n i : Nat)
+    (inputKey controlKey : Field) (distinct : controlKey ≠ inputKey)
+    (noInput : w.fields inputKey = none) (noControl : w.fields controlKey = none)
+    (head : w.ledger.head false = Int.ofNat i) (fresh : (w.ledger.cells i).generation+1 ≠ 0) :
+    let t := prepare w e n false inputKey controlKey
+    t.fields = w.fields ∧ t.ledger = debit .subtract (book w.ledger i e (Framed.inputAmount n)) i := by
+  let a := attach w inputKey i e (Framed.inputAmount n) false
+  let b : Binding := ⟨issuedTicket w.ledger i,e,Framed.inputAmount n,false⟩
+  have booked : acquire w inputKey e (Framed.inputAmount n) false = a := by
+    simp [acquire,noInput,head,fresh,a]
+  have paid : a.fields inputKey = some b := by simp [a,b,attach,change]
+  have empty : a.fields controlKey = none := by simp [a,attach,change,distinct,noControl]
+  have selected : prepare w e n false inputKey controlKey = detach a inputKey b := by
+    simp [prepare,noInput,noControl,booked,paid,empty]
+    exact refund_field (attach_consistent ok.toConsistent noInput head fresh) paid
+  rw [selected]
+  refine ⟨?_,rfl⟩
+  funext f
+  by_cases eq : f = inputKey <;> simp [detach,a,attach,change,eq,noInput]
+
 theorem control_refusal (w : Custody.Heap) (ok : Stable w) (e : Endpoint) (n i : Nat)
     (noInput : w.fields .input = none) (noControl : w.fields .control = none)
     (head : w.ledger.head false = Int.ofNat i) (fresh : (w.ledger.cells i).generation+1 ≠ 0) :
     let t := prepare w e n false
-    t.fields = w.fields ∧ t.ledger = debit .subtract (book w.ledger i e (Framed.inputAmount n)) i := by
-  let a := attach w .input i e (Framed.inputAmount n) false
-  let b : Binding := ⟨issuedTicket w.ledger i,e,Framed.inputAmount n,false⟩
-  have booked : acquire w .input e (Framed.inputAmount n) false = a := by
-    simp [acquire,noInput,head,fresh,a]
-  have input : a.fields .input = some b := rfl
-  have control : a.fields .control = none := noControl
-  have selected : prepare w e n false = detach a .input b := by
-    simp [prepare,noInput,noControl,booked,input,control]
-    exact refund_field (attach_consistent ok.toConsistent noInput head fresh) input
-  rw [selected]
-  refine ⟨?_,rfl⟩
-  funext f
-  by_cases eq : f = .input <;> simp [detach,a,attach,change,eq,noInput]
+    t.fields = w.fields ∧ t.ledger = debit .subtract (book w.ledger i e (Framed.inputAmount n)) i :=
+  control_refusal_at w ok e n i .input .control (by decide) noInput noControl head fresh
 
-def remaining (g : UInt64) : Nat := UInt64.size - 1 - g.toNat
+abbrev remaining := Lifetime.remaining
+
+/-- Both successful calls on a populated ledger install the exact tickets in
+    the chosen resident's fields. The control head is read after the input booking. -/
+theorem booked_pair (w : Custody.Heap) (e : Endpoint) (blocks i j : Nat) (inputKey controlKey : Field)
+    (distinct : controlKey ≠ inputKey) (emptyInput : w.fields inputKey = none) (emptyControl : w.fields controlKey = none)
+    (inputHead : w.ledger.head false = Int.ofNat i) (inputFresh : (w.ledger.cells i).generation+1 ≠ 0)
+    (controlHead : (book w.ledger i e (Framed.inputAmount blocks)).head true = Int.ofNat j)
+    (controlFresh : ((book w.ledger i e (Framed.inputAmount blocks)).cells j).generation+1 ≠ 0) :
+    let a := attach w inputKey i e (Framed.inputAmount blocks) false
+    prepare w e blocks true inputKey controlKey = attach a controlKey j e Framed.controlAmount true := by
+  let a := attach w inputKey i e (Framed.inputAmount blocks) false
+  have first : acquire w inputKey e (Framed.inputAmount blocks) false = a := by
+    simp [acquire,emptyInput,inputHead,inputFresh,a]
+  have paid : (a.fields inputKey).isSome = true := by simp [a,attach,change]
+  have vacant : a.fields controlKey = none := by simp [a,attach,change,distinct,emptyControl]
+  have second : acquire a controlKey e Framed.controlAmount true = attach a controlKey j e Framed.controlAmount true := by
+    change a.ledger.head true = Int.ofNat j at controlHead
+    change (a.ledger.cells j).generation+1 ≠ 0 at controlFresh
+    simp [acquire,vacant,controlHead,controlFresh]
+  have stored : ((attach a controlKey j e Framed.controlAmount true).fields controlKey).isSome = true := by
+    simp [attach,change]
+  simp [prepare,emptyInput,emptyControl,first,paid,second,stored,a]
 
 /-- Observe whether n consecutive, otherwise admissible bookings and returns
     of this head all succeed. Stop at the first quarantine. -/
@@ -190,30 +217,16 @@ def retries (g : UInt64) : Nat → Prop
   | 0 => True
   | n+1 => g+1 ≠ 0 ∧ retries (g+1) n
 
-private theorem next_generation (g : UInt64) :
-    (g+1 ≠ 0 ↔ 0 < remaining g) ∧ (g+1 ≠ 0 → remaining (g+1) + 1 = remaining g) := by
-  have bound := g.toNat_lt_size
-  change g.toNat < 18446744073709551616 at bound
-  have val : (g+1).toNat = (g.toNat+1) % 18446744073709551616 := UInt64.toNat_add g 1
-  have zero : g+1 = 0 ↔ (g+1).toNat = 0 := UInt64.toNat_inj.symm
-  change (_ ↔ 0 < 18446744073709551616-1-g.toNat) ∧
-    (_ → (18446744073709551616-1-(g+1).toNat)+1 = 18446744073709551616-1-g.toNat)
-  by_cases fits : g.toNat+1 < 18446744073709551616
-  · rw [Nat.mod_eq_of_lt fits] at val
-    rw [ne_eq,zero]; omega
-  · have top : g.toNat+1 = 18446744073709551616 := by omega
-    rw [top,Nat.mod_self] at val
-    rw [ne_eq,zero]; omega
-
 theorem retries_iff (g : UInt64) (n : Nat) : retries g n ↔ n ≤ remaining g := by
+  unfold remaining
   induction n generalizing g with
   | zero => simp [retries]
   | succ n ih =>
     rw [retries,ih]
-    have ⟨live,step⟩ := next_generation g
+    have ⟨live,step⟩ := Lifetime.next_remaining g
     by_cases fresh : g+1 ≠ 0
     · have := step fresh; simp [fresh]; omega
-    · have neg : ¬ 0 < remaining g := fun pos => fresh (live.mpr pos)
+    · have neg : ¬ 0 < Lifetime.remaining g := fun pos => fresh (live.mpr pos)
       simp [fresh]; omega
 
 /-- A refunded input head and an untouched head agree for every shorter
@@ -221,8 +234,8 @@ theorem retries_iff (g : UInt64) (n : Nat) : retries g n ↔ n ≤ remaining g :
 theorem first_distinguishing_retry (g : UInt64) (fresh : g+1 ≠ 0) :
     (∀ n < remaining g, retries g n ↔ retries (g+1) n) ∧
       retries g (remaining g) ∧ ¬ retries (g+1) (remaining g) := by
-  have step := (next_generation g).2 fresh
-  simp only [retries_iff]
+  have step := (Lifetime.next_remaining g).2 fresh
+  simp only [retries_iff,remaining]
   constructor
   · intro n bound; omega
   · omega
@@ -255,6 +268,25 @@ theorem repeat_iff (ok : Allocated s) (head : s.head k = Int.ofNat i) (n : Nat) 
 /-- Immediate refusal and a refused second reservation restore the same
     balances. With budgets and head fixed, the first separating observation
     is the last run of same-head returns the untouched allocator can serve. -/
+theorem refusal_observations_at (w : Custody.Heap) (ok : Stable w) (e probe : Endpoint) (blocks i : Nat)
+    (inputKey controlKey : Field) (distinct : controlKey ≠ inputKey)
+    (noInput : w.fields inputKey = none) (noControl : w.fields controlKey = none)
+    (head : w.ledger.head false = Int.ofNat i) (fresh : (w.ledger.cells i).generation+1 ≠ 0)
+    (request : Vector) :
+    let t := prepare w e blocks false inputKey controlKey
+    let limit := remaining (w.ledger.cells i).generation
+    t.fields = w.fields ∧ t.ledger.head = w.ledger.head ∧ t.ledger.used = w.ledger.used ∧
+      t.ledger.claims = w.ledger.claims ∧
+      (∀ n < limit, Repeat false i probe request w.ledger n ↔ Repeat false i probe request t.ledger n) ∧
+      Repeat false i probe request w.ledger limit ∧ ¬ Repeat false i probe request t.ledger limit := by
+  obtain ⟨fields,afterRefund⟩ := control_refusal_at w ok e blocks i inputKey controlKey distinct noInput noControl head fresh
+  obtain ⟨heads,used,claims,_,gen,_⟩ := refunded_head ok.allocated false i e (Framed.inputAmount blocks) head fresh
+  have allocated := (refunded_booking ok.allocated false i e (Framed.inputAmount blocks) head fresh).1
+  refine ⟨fields,afterRefund ▸ heads,afterRefund ▸ used,afterRefund ▸ claims,?_⟩
+  rw [afterRefund]
+  simp only [repeat_iff ok.allocated head, repeat_iff allocated (heads ▸ head),gen]
+  simpa only [retries_iff] using first_distinguishing_retry _ fresh
+
 theorem refusal_observations (w : Custody.Heap) (ok : Stable w) (e : Endpoint) (blocks i : Nat)
     (noInput : w.fields .input = none) (noControl : w.fields .control = none)
     (head : w.ledger.head false = Int.ofNat i) (fresh : (w.ledger.cells i).generation+1 ≠ 0)
@@ -264,13 +296,7 @@ theorem refusal_observations (w : Custody.Heap) (ok : Stable w) (e : Endpoint) (
     t.fields = w.fields ∧ t.ledger.head = w.ledger.head ∧ t.ledger.used = w.ledger.used ∧
       t.ledger.claims = w.ledger.claims ∧
       (∀ n < limit, Repeat false i e request w.ledger n ↔ Repeat false i e request t.ledger n) ∧
-      Repeat false i e request w.ledger limit ∧ ¬ Repeat false i e request t.ledger limit := by
-  obtain ⟨fields,afterRefund⟩ := control_refusal w ok e blocks i noInput noControl head fresh
-  obtain ⟨heads,used,claims,_,gen,_⟩ := refunded_head ok.allocated false i e (Framed.inputAmount blocks) head fresh
-  have allocated := (refunded_booking ok.allocated false i e (Framed.inputAmount blocks) head fresh).1
-  refine ⟨fields,afterRefund ▸ heads,afterRefund ▸ used,afterRefund ▸ claims,?_⟩
-  rw [afterRefund]
-  simp only [repeat_iff ok.allocated head, repeat_iff allocated (heads ▸ head),gen]
-  simpa only [retries_iff] using first_distinguishing_retry _ fresh
+      Repeat false i e request w.ledger limit ∧ ¬ Repeat false i e request t.ledger limit :=
+  refusal_observations_at w ok e e blocks i .input .control (by decide) noInput noControl head fresh request
 
 end Urex.Preparation

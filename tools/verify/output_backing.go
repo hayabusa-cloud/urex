@@ -17,21 +17,21 @@ var outputBackingProof string
 
 // Distinct block IDs designate disjoint byte arrays in the compiled slice.
 // A slice of pointers or slices would require a separate backing-alias proof.
-func (c *checkedPackage) outputBlockStorage() error {
+func (c *checkedPackage) outputBlockBytes(sizes types.Sizes) (int64, error) {
 	obj := c.pkg.Scope().Lookup("framedConn")
 	if obj == nil {
-		return fmt.Errorf("missing framed connection storage")
+		return 0, fmt.Errorf("missing framed connection storage")
 	}
 	field, index, _ := types.LookupFieldOrMethod(obj.Type(), false, c.pkg, "blocks")
 	v, ok := field.(*types.Var)
 	if !ok || len(index) != 1 {
-		return fmt.Errorf("missing physical output block slice")
+		return 0, fmt.Errorf("missing physical output block slice")
 	}
 	blocks, ok := v.Type().Underlying().(*types.Slice)
 	if !ok || !types.Identical(blocks.Elem().Underlying(), types.NewArray(types.Typ[types.Byte], 8192)) {
-		return fmt.Errorf("output blocks must be separate 8192-byte arrays")
+		return 0, fmt.Errorf("output blocks must be separate 8192-byte arrays")
 	}
-	return nil
+	return sizes.Sizeof(blocks.Elem()), nil
 }
 
 // Read the value actually written at each ownership transfer. The method

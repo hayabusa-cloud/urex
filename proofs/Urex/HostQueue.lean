@@ -48,7 +48,8 @@ theorem stop_cut {observe : Observer α} {cursor : Cursor}
     let result := stop cursor o observe closed written xs.length ends.head.toNat client s
     result.cursor = -1 ∧ result.notices = (x :: xs).map (fun y => handle o y.slot y.generation) ∧
       Accounted o result.state ∧ result.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs ∧
-      HiddenDiscards keep result.state ∧ Preserves (hold s x.slot closed (written x.slot)) result.state x.slot := by
+      HiddenDiscards keep result.state ∧ Preserves (hold s x.slot closed (written x.slot)) result.state x.slot ∧
+      result.state.backing.held x.slot = s.backing.held x.slot := by
   have repr := history.represents
   have head : ends.head = (x.slot : Int) := repr.head
   cases repr.chain with
@@ -72,7 +73,8 @@ theorem stop_cut {observe : Observer α} {cursor : Cursor}
       show ((hold s x.slot closed (written x.slot)).record x.slot).generation = x.generation from generation,
       List.singleton_append,List.map_cons,List.cons.injEq,true_and]
     exact ⟨endOf,notices,account,arena.trans (congrArg (fun a => releaseQueue a xs) sameArena),hiddenEnd,
-      headKept.1.trans fixed.1,headKept.2.trans fixed.2⟩
+      ⟨headKept.1.1.trans fixed.1,headKept.1.2.trans fixed.2⟩,
+      headKept.2.trans (calls.queued_blocks (fixed.1 ▸ live))⟩
 
 theorem repeat_has_no_notices (done : (s.record i).result.done = true) (endLink : (s.record i).next = -1)
     (cursor : Cursor) (o : Owner) (observe : Observer α) (closed : Nat) (written : Nat → Int) (client : α) (fuel : Nat) :
@@ -85,7 +87,7 @@ theorem repeat_has_no_notices (done : (s.record i).result.done = true) (endLink 
 def settle (o : Owner) (observe : Observer α) (closed i header offset : Nat) (reply : Framed.Reply)
     (stopped : Result α) : Result α :=
   let n := (Int.ofNat (offset + Framed.countBytes reply - header))
-  let ready := publish stopped.state i closed n
+  let ready := publish (markHost stopped.state i false) i closed n
   let h := handle o i (ready.record i).generation
   let (client,after) := observe h stopped.client ready
   {stopped with client, state := after, notices := stopped.notices ++ [h]}
@@ -124,12 +126,13 @@ theorem settle_cut {observe : Observer α} {stopped : Result α} {x : Entry}
     result.notices = stopped.notices ++ [handle o x.slot x.generation] ∧ Accounted o result.state ∧
       result.state.backing.restrict keep = (stopped.state.backing.restrict keep).release x.slot := by
   let n : Int := Int.ofNat (offset + Framed.countBytes reply - header)
-  let ready := publish stopped.state x.slot closed n
+  let ready := publish (markHost stopped.state x.slot false) x.slot closed n
   let h := handle o x.slot x.generation
-  have id : (ready.record x.slot).generation = x.generation := by simpa [ready,publish,change] using gen
-  have valid := publish_accounted (closed := closed) (written := n) ok live
+  have id : (ready.record x.slot).generation = x.generation := by simpa [ready,publish,markHost,change] using gen
+  have valid := publish_accounted (closed := closed) (written := n) (markHost_accounted ok x.slot false) live
   have calls := legal h stopped.client ready valid
-  have same := (calls.backing cert valid (publish_hidden hidden x.slot)).2
+  have stillHidden : HiddenDiscards keep (markHost stopped.state x.slot false) := hidden
+  have same := (calls.backing cert valid (publish_hidden stillHidden x.slot)).2
   change stopped.notices ++ [handle o x.slot (ready.record x.slot).generation] = _ ∧
     Accounted o (observe (handle o x.slot (ready.record x.slot).generation) stopped.client ready).2 ∧
     (observe (handle o x.slot (ready.record x.slot).generation) stopped.client ready).2.backing.restrict keep = _
@@ -150,7 +153,7 @@ theorem history_cuts {observe : Observer α} {cursor : Cursor}
     let pending := stop cursor o observe closed written xs.length ends.head.toNat client s
     let finished := settle o observe closed x.slot header offset reply pending
     let hs := (x :: xs).map (fun y => handle o y.slot y.generation)
-    let visible := publish pending.state x.slot closed (Int.ofNat (offset + Framed.countBytes reply - header))
+    let visible := publish (markHost pending.state x.slot false) x.slot closed (Int.ofNat (offset + Framed.countBytes reply - header))
     pending.notices = hs ∧ (pending.state.record x.slot).result = Framed.result header ⟨offset,.stopped target closed⟩ ∧
       pending.state.custody.fields (.output x.slot) = some x.binding ∧
       pending.state.backing.restrict keep = releaseQueue (s.backing.restrict keep) xs ∧
@@ -160,7 +163,7 @@ theorem history_cuts {observe : Observer α} {cursor : Cursor}
       ReturnCuts p o x pending.state visible := by
   let pending := stop cursor o observe closed written xs.length ends.head.toNat client s
   let initial := hold s x.slot closed (written x.slot)
-  obtain ⟨_,trace,valid,blocks,stillHidden,preserved⟩ :=
+  obtain ⟨_,trace,valid,blocks,stillHidden,preserved,_⟩ :=
     stop_cut history ok cert hidden fresh advance notify legal closed written client
   have cell : pending.state.record x.slot = initial.record x.slot := preserved.1
   cases history.represents.chain with
@@ -176,6 +179,7 @@ theorem history_cuts {observe : Observer α} {cursor : Cursor}
     obtain ⟨notices,account,after⟩ := settle_cut (stopped := pending) valid cert live id stillHidden legal closed header offset reply
     exact ⟨trace,result,preserved.2.trans field,blocks,by simp [publish,change,Framed.written,Framed.result],
       notices.trans (congrArg (· ++ [handle o x.slot x.generation]) trace),account,
-      after.trans (congrArg (fun a => a.release x.slot) blocks),return_cuts valid cert x live id paid _ _⟩
+      after.trans (congrArg (fun a => a.release x.slot) blocks),
+      return_cuts (markHost_accounted valid x.slot false) cert x live id paid _ _⟩
 
 end Urex.HostQueue

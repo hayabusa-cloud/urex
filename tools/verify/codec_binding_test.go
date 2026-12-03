@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,7 @@ func TestCodecBindingOutput(t *testing.T) {
 	checkCodecBindings(t, []codecFixture{
 		{"indirect output blocks", "urex", "native.go", "[]iobuf.MediumBuffer\n", "[]*iobuf.MediumBuffer\n", "output blocks must be separate 8192-byte arrays"},
 		{"indirect output header", "urex", "native.go", "[framer.MaxHeaderSize]byte", "[]byte", "header must own its byte array"},
+		{"shifted output header", "urex", "native.go", "EncodeHeader(r.header[:]", "EncodeHeader(r.header[1:]", "must encode into the full inline header"},
 		{"different compact marker", "framer", "header.go", "dst[0] = 0xfe", "dst[0] = 0xfd", "unrecognized framer.EncodeHeader"},
 		{"different default output order", "framer", "header.go", "case nil, binary.BigEndian:\n\t\treturn false, true",
 			"case nil, binary.BigEndian:\n\t\treturn true, true", "unrecognized framer.codecByteOrder"},
@@ -43,13 +45,18 @@ func TestCodecBindingOutput(t *testing.T) {
 }
 
 func TestCodecBindingSendPublication(t *testing.T) {
-	const entry = `func (ur *Uring) socketPayloadOptions(b []byte, opts []OpOptionFunc) (flags uint8, ioprio uint16, offset int64, n int) {
-	if len(opts) < 1 {
-		return uringOpFlagsNone, uringOpIOPrioNone, 0, len(b)`
 	checkCodecBindings(t, []codecFixture{
 		{"skip first submitted byte", "urex", "operation.go", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf)", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf[1:])", "unrecognized SEND source SendOp.submit"},
 		{"exchange equal size ABI words", "uring", "entries_unix.go", "off      uint64\n\taddr     uint64", "addr     uint64\n\toff      uint64", "unsupported Linux SQE layout"},
 		{"empty retained mirror", "uring", "submit_state.go", "sqeCtx.ExtSQE().SQE = *slot.sqe", "sqeCtx.ExtSQE().SQE = ioUringSqe{}", "unrecognized SEND source *ioUring.publishSubmitSlot"},
+	})
+}
+
+func TestCodecBindingSocketOptions(t *testing.T) {
+	const entry = `func (ur *Uring) socketPayloadOptions(b []byte, opts []OpOptionFunc) (flags uint8, ioprio uint16, offset int64, n int) {
+	if len(opts) < 1 {
+		return uringOpFlagsNone, uringOpIOPrioNone, 0, len(b)`
+	checkCodecBindings(t, []codecFixture{
 		{"short default extent", "uring", "interface_internal.go", entry, entry + "-1", "unrecognized SEND source *Uring.socketPayloadOptions"},
 		{"equivalent explicit socket option", "uring", "interface_internal.go", "n -= int(opt.Offset)", "n -= int(opt.Offset) + 0", ""},
 	})
@@ -217,35 +224,61 @@ func checkCodecBindings(t *testing.T, fixtures []codecFixture) {
 // A three-byte array suffices for every length the owner can commit. The
 // generated storage theorem makes this distinction from the compiled type.
 func TestCompiledOutputHeaderCapacity(t *testing.T) {
-	source, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, fixture := range []struct{ array, capacity string }{{"[2]byte", "2"}, {"[1 + 2]byte", "3"}, {"[9]byte", "9"}} {
 		t.Run(fixture.capacity, func(t *testing.T) {
-			product := filepath.Join(t.TempDir(), "urex")
-			copyCodecFixture(t, product, source, true, true, "native.go")
-			path := filepath.Join(product, "native.go")
-			b, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			const original = "[framer.MaxHeaderSize]byte"
-			if strings.Count(string(b), original) != 1 {
-				t.Fatal("missing unique record header")
-			}
-			if err := os.WriteFile(path, []byte(strings.Replace(string(b), original, fixture.array, 1)), 0600); err != nil {
-				t.Fatal(err)
-			}
-			input, err := selectedCodec(product, map[string]string{}, map[string]string{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(input.output, "def headerCapacity : Nat := "+fixture.capacity+"\n") {
+			output := compiledOutputFixture(t, "[framer.MaxHeaderSize]byte", fixture.array)
+			if !strings.Contains(output, "def headerCapacity : Nat := "+fixture.capacity+"\n") {
 				t.Fatalf("missing compiled header capacity %s", fixture.capacity)
 			}
 		})
 	}
+}
+
+func TestCompiledOutputRecordLayout(t *testing.T) {
+	const record = "type frameRecord struct {"
+	layout := func(decl string) (stride, header int) {
+		t.Helper()
+		output := compiledOutputFixture(t, record, decl)
+		_, fields, ok := strings.Cut(output, "def recordShape : OutputMemory.RecordShape := ⟨")
+		if !ok {
+			t.Fatal("missing compiled frameRecord layout")
+		}
+		if _, err := fmt.Sscanf(fields, "%d,%d,", &stride, &header); err != nil {
+			t.Fatal(err)
+		}
+		return stride, header
+	}
+	stride, header := layout(record)
+	paddedStride, paddedHeader := layout(record + "\n\t_ [16]byte")
+	if paddedStride != stride+16 || paddedHeader != header+16 {
+		t.Fatalf("16 bytes of leading padding moved the stride by %d and the header by %d", paddedStride-stride, paddedHeader-header)
+	}
+}
+
+func compiledOutputFixture(t *testing.T, before, after string) string {
+	t.Helper()
+	source, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "urex")
+	copyCodecFixture(t, product, source, true, true, "native.go")
+	path := filepath.Join(product, "native.go")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(b), before) != 1 {
+		t.Fatalf("expected one occurrence of %q", before)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(b), before, after, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := selectedCodec(product, map[string]string{}, map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input.output
 }
 
 // Only regular files that the fixture edits need private copies.

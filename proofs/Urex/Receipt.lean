@@ -36,12 +36,20 @@ structure Reservation where
   slot : Int
   generation : UInt64
 
+/-- The committed length counts payload bytes. The offset also counts the compact header. -/
+structure FrameCursor where
+  length : Nat
+  offset : Nat
+  deriving DecidableEq
+
 structure Record where
   generation : UInt64
   phase : Phase
   result : SendResult
   next : Int
   charge : Reservation
+  host : Bool
+  cursor : FrameCursor
 
 structure Conn where
   endpoint : Endpoint
@@ -234,7 +242,7 @@ theorem matching_slot {w : Heap} {h : Handle} {r : Record} (found : matching w h
 /-- The overwrite saves the old successor head and generation. Every other
     receipt field in the Go composite literal takes its zero value. -/
 def vacateRecord (freeHead : Int) (old : Record) : Record :=
-  ⟨old.generation, .vacant, ⟨false, false, 0, none⟩, freeHead, ⟨none, 0, 0⟩⟩
+  ⟨old.generation, .vacant, ⟨false, false, 0, none⟩, freeHead, ⟨none, 0, 0⟩, false, ⟨0,0⟩⟩
 
 def vacated (c : Conn) (old : Record) : Record := vacateRecord c.freeHead old
 

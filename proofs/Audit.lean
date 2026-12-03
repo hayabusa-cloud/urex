@@ -15,6 +15,9 @@ import Urex.RouteDeletion
 import Urex.ClaimLifetime
 import Urex.DescriptorBinding
 import Urex.SendDispatch
+import Urex.IssuedSend
+import Urex.SealedRecord
+import Urex.WaitingSend
 import Urex.TokenPairing
 import Urex.CallbackAdmission
 import Urex.CancelCapacity
@@ -24,6 +27,8 @@ import Urex.Preparation
 import Urex.OutputIssue
 import Urex.WirePrefix
 import Urex.SendOperand
+import Urex.OutputMemory
+import Urex.DraftView
 import Urex.DirectionalAdmission
 import Urex.Packing
 import Lean
@@ -34,6 +39,7 @@ run_cmd do
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
     `Urex.SendOperand.protects_iff, `Urex.SendOperand.observation_iff,
     `Urex.SendOperand.live_footprint, `Urex.SendOperand.frame_count, `Urex.SendOperand.frame_byte,
+    `Urex.SendOperand.frame_reads_iff,
     `Urex.SendOperand.timed_reads_iff, `Urex.SendOperand.snapshot_gap, `Urex.SendOperand.realizable_iff,
     `Urex.SendOperand.missing_bytes, `Urex.SendOperand.recovery_bound,
     `Urex.Receive.advance_prefix, `Urex.Receive.after_prefix, `Urex.Receive.payload_within, `Urex.Receive.coalesce_prefix,
@@ -167,8 +173,22 @@ run_cmd do
     `Urex.WirePrefix.same_receipt_iff, `Urex.WirePrefix.zero_offsets,
     `Urex.DescriptorBinding.install_iff, `Urex.DescriptorBinding.Attached.siblings,
     `Urex.DescriptorBinding.publish, `Urex.DescriptorBinding.head_lifetime,
+    `Urex.IssuedSend.Admission.funded, `Urex.IssuedSend.OwnerStep.preserves, `Urex.IssuedSend.Held.terminal,
+    `Urex.IssuedSend.Admission.frame, `Urex.IssuedSend.Admission.capacity, `Urex.IssuedSend.OwnerStep.frame,
+    `Urex.SealedRecord.sealed_interval, `Urex.SealedRecord.committed, `Urex.SealedRecord.read_other,
+    `Urex.SealedRecord.borrow_change, `Urex.SealedRecord.commit_change, `Urex.SealedRecord.return_change,
+    `Urex.SealedRecord.accept_change, `Urex.SealedRecord.finish_change, `Urex.SealedRecord.Step.change, `Urex.SealedRecord.returned_vacant,
+    `Urex.WaitingSend.interval, `Urex.WaitingSend.head_iff, `Urex.WaitingSend.head_after, `Urex.WaitingSend.Step.borrow,
+    `Urex.WaitingSend.Step.returns, `Urex.WaitingSend.Step.seal, `Urex.WaitingSend.permanent_predecessor,
+    `Urex.WaitingSend.reaches_head,
+    `Urex.OutputMemory.writes_disjoint, `Urex.OutputMemory.Stores.writes, `Urex.OutputMemory.Stores.subrange,
+    `Urex.DraftView.footprint, `Urex.DraftView.writes_iff, `Urex.DraftView.write_payload,
+    `Urex.DraftView.replay, `Urex.DraftView.frame_byte, `Urex.DraftView.same_prefix,
+    `Urex.OutputMemory.sealed_through, `Urex.OutputMemory.slice_preserved, `Urex.OutputMemory.header_store_slice,
+    `Urex.IssuedSend.StopPrefix.storage, `Urex.IssuedSend.stop_visits,
     `Urex.Receipt.Ledger.Lifetime.repaid, `Urex.Receipt.Ledger.Lifetime.available_iff,
     `Urex.Receipt.Ledger.Lifetime.admissions_equal_iff,
+    `Urex.Receipt.Custody.CallerClaims.Call.physical, `Urex.Retirement.caller_rounds,
     `Urex.WirePrefix.Siblings.preserved, `Urex.WirePrefix.borrowed_prefix]
   for theoremName in required do
     unless (environment.find? theoremName).any (·.isTheorem) do

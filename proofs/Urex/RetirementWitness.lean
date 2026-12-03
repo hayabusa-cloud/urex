@@ -28,9 +28,9 @@ theorem booked_consistent : Consistent booked := by
   exact initial_consistent _ _ _
 
 def record (sendSecond : Bool) : Nat → Record
-  | 0 => ⟨1,.queued,⟨false,false,0,none⟩,if sendSecond then 1 else -1,ticket 2⟩
-  | 1 => ⟨1,if sendSecond then .queued else .sealed,⟨false,false,0,none⟩,-1,ticket 1⟩
-  | _+2 => ⟨0,.vacant,⟨false,false,0,none⟩,-1,⟨none,0,0⟩⟩
+  | 0 => ⟨1,.queued,⟨false,false,0,none⟩,if sendSecond then 1 else -1,ticket 2,false,⟨1,0⟩⟩
+  | 1 => ⟨1,if sendSecond then .queued else .sealed,⟨false,false,0,none⟩,-1,ticket 1,false,⟨1,0⟩⟩
+  | _+2 => ⟨0,.vacant,⟨false,false,0,none⟩,-1,⟨none,0,0⟩,false,⟨0,0⟩⟩
 
 def backing := ((OutputBacking.prepare 4 2).borrow 0 1).borrow 1 1
 

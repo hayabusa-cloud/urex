@@ -80,6 +80,39 @@ func sendQueueSource(decls map[string]ast.Node) (string, error) {
 		}
 		terms = append(terms, term)
 	}
+	// The row pointer is formed before the pop. Its callback argument is
+	// evaluated after the head and possibly the tail have changed.
+	savedHead, err := localDefinition(pop, "i")
+	if err != nil {
+		return "", err
+	}
+	ends := map[string]string{"c.head": "_head", "c.tail": "_tail"}
+	savedSlot, err := queueOperand(&savedHead.Rhs[0], "c.head", ends)
+	if err != nil {
+		return "", err
+	}
+	ends["i"] = "_saved"
+	record, err := localDefinition(pop, "r")
+	if err != nil {
+		return "", err
+	}
+	index, err := addressedIndex(record.Rhs[0], "c.records")
+	if err != nil {
+		return "", err
+	}
+	selected, err := queueOperand(index, "i", ends)
+	if err != nil {
+		return "", err
+	}
+	notify, err := receiveCall(pop, "f.notify", 2)
+	if err != nil {
+		return "", err
+	}
+	recipient, err := queueOperand(&notify.Args[1], "i", ends)
+	if err != nil {
+		return "", err
+	}
+	terms = append(terms, savedSlot, selected, recipient)
 	branch, err := receiveSite(stop, func(g *ast.IfStmt) bool {
 		if len(g.Body.List) == 0 {
 			return false
@@ -115,5 +148,14 @@ func sendQueueSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(sendQueueProof, append(terms, host, notice, link)...), nil
+	lookup, err := receiveCall(push, "d.lookup", 1)
+	if err != nil {
+		return "", err
+	}
+	phase, err := receiptPhase(lookup.Args[0])
+	if err != nil {
+		return "", err
+	}
+	lookup.Args[0] = ast.NewIdent("frameSealed")
+	return fmt.Sprintf(sendQueueProof, append(terms, host, notice, link, phase)...), nil
 }

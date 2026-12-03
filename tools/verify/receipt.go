@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 //go:embed receipt_shape.go.txt
@@ -28,6 +29,7 @@ type receiptProgram struct {
 	reclaim                           bool
 	debit                             string
 	claims                            claimProgram
+	recordReject                      string
 }
 
 // A fresh file set strips source positions from a parsed expression or declaration.
@@ -248,6 +250,21 @@ func receiptSource(root string, hashes map[string]string) (receiptProgram, error
 	if err != nil {
 		return p, err
 	}
+	lookup, ok := actual["Draft.lookup"].(*ast.FuncDecl)
+	if !ok || lookup.Body == nil || len(lookup.Body.List) != 6 {
+		return p, fmt.Errorf("missing Draft.lookup record test")
+	}
+	guard, ok := lookup.Body.List[4].(*ast.IfStmt)
+	if !ok {
+		return p, fmt.Errorf("missing Draft.lookup rejection")
+	}
+	const mismatch = "r.generation != d.generation || r.phase != phase"
+	p.recordReject, err = loanCondition(guard, mismatch, map[string]string{
+		mismatch: "!_generation || !_phase", "r.phase != phase": "!_phase",
+	})
+	if err != nil {
+		return p, err
+	}
 	returnTicket, ok := actual["Reservation.Return"].(*ast.FuncDecl)
 	if !ok {
 		return p, fmt.Errorf("missing Reservation.Return")
@@ -291,6 +308,9 @@ import Urex.RouteDeletion
 import Urex.ClaimLifetime
 import Urex.DescriptorBinding
 import Urex.SendDispatch
+import Urex.IssuedSend
+import Urex.SealedRecord
+import Urex.WaitingSend
 import Urex.CallbackAdmission
 import Urex.CancelCapacity
 import Urex.RetirementWitness
@@ -299,12 +319,20 @@ import Urex.Preparation
 import Urex.OutputIssue
 import Urex.WirePrefix
 import Urex.SendOperand
+import Urex.OutputMemory
+import Urex.DraftView
 import Urex.DirectionalAdmission
 import Urex.Packing
 
 namespace Urex.Receipt.Source
 
 def program : Program := ⟨%s, %s, %s, %t⟩
+
+def rejectRecord (_generation _phase : Bool) : Bool := %s
+
+theorem record_identity (generation phase : Bool) :
+    rejectRecord generation phase = false ↔ generation = true ∧ phase = true := by
+  cases generation <;> cases phase <;> decide
 
 theorem certified : Certified program := by
   intro phase done released
@@ -327,11 +355,18 @@ theorem ledger_refines : Ledger.IssuedReturn program reservationDebit := by
 #print axioms entry_refines
 #print axioms return_refines
 end Urex.Receipt.Source
-`, p.observeFrom, p.returnPhase, p.refusal, p.reclaim, p.debit) + p.claims.lean()
+`, p.observeFrom, p.returnPhase, p.refusal, p.reclaim, p.recordReject, p.debit)
 }
 
-func receiptCertificate(p receiptProgram, framed framedProgram, decoder string, codec codecInput) string {
-	return p.lean() + framed.lean() + decoder + framed.decoderEnd + codec.output + framed.wire + codec.send + framed.binding + framed.sendReport
+// Each section closes all the namespaces it opens. Joining any prefix gives
+// Lean the same declarations and imports through the end of that section.
+func receiptSections(p receiptProgram, f framedProgram, decoder string, codec codecInput) []string {
+	return []string{
+		p.lean(), p.claims.lean(), f.lean(), f.owner.lean(),
+		f.receive, f.packing, f.loans, f.callback, f.connect, f.backing,
+		f.messages, f.queue, f.preparation, f.commit, f.residency, f.routes,
+		decoder, f.decoderEnd, codec.output, f.wire, codec.send, f.binding, f.sendReport,
+	}
 }
 
 func checkReceipt(source, proofs, out string, hashes map[string]string, codec codecInput) {
@@ -342,7 +377,7 @@ func checkReceipt(source, proofs, out string, hashes map[string]string, codec co
 	decoder, err := codecSource(codec.data)
 	must(err)
 	path := filepath.Join(out, "ReceiptSource.lean")
-	must(os.WriteFile(path, []byte(receiptCertificate(p, framed, decoder, codec)), 0600))
+	must(os.WriteFile(path, []byte(strings.Join(receiptSections(p, framed, decoder, codec), "")), 0600))
 	b, stderr, code := run(proofs, "sh", "./run.sh", "lake", "env", "lean", "-DwarningAsError=true", path)
 	must(os.WriteFile(filepath.Join(out, "receipt-lean.txt"), append(b, stderr...), 0600))
 	if code != 0 {

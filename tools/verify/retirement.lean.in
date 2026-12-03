@@ -2,9 +2,11 @@
 namespace Urex.Retirement.Source
 
 def cursor : Cursor := ⟨%s,%s⟩
+def noticeGeneration : Nat → (Nat → UInt64) → UInt64 := %s
 
 theorem saved_successor (saved current : Int) : cursor.advance saved current = saved := by rfl
 theorem notified_slot (i : Nat) : cursor.notifySlot i = i := by rfl
+theorem notified_generation (i : Nat) (rows : Nat → UInt64) : noticeGeneration i rows = rows i := by rfl
 
 theorem selected_debit (ok : Accounted o s) (accepted : reclaimable Receipt.Source.program o h s = true) :
     let next := returnReceipt Receipt.Source.program o s h

@@ -11,6 +11,8 @@ inductive Field where
   | input | control | message (slot : Nat) | output (slot : Nat)
   | savedInput | savedControl | savedMessage (slot : Nat)
   | chunkLoan (id : Nat)
+  | caller (name : Nat)
+  | provider (resident : Nat) (control : Bool)
   deriving DecidableEq, Repr
 
 structure Binding where

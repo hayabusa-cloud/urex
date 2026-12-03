@@ -70,12 +70,19 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"WrongCompletionFD", "runtime.go", "r.onSend(ctx, view, route.fd)", "r.onSend(ctx, view, 0)", "matching_send_fd"},
 		{"WrongCompletionResident", "runtime.go", "r.opts.Framed.written(&r.opts.Framed.conns[state.endpoint.slot], cqe)",
 			"r.opts.Framed.written(&r.opts.Framed.conns[0], cqe)", "matching_send_resident"},
+		{"SubmitQueueTail", "native_runtime.go", "r := &c.records[c.head]\n\tif r.host",
+			"r := &c.records[c.tail]\n\tif r.host", "submitted_queue_head"},
+		{"AdmitUnsealedDraft", "native.go", "c, r := d.lookup(frameSealed)", "c, r := d.lookup(frameDraft)", "accepted_phase"},
+		{"OfferReusedRecord", "native.go", "r.generation != d.generation || r.phase != phase", "r.phase != phase", "record_identity"},
 		{"CompleteQueueTail", "native_runtime.go", "r := &c.records[c.head]\n\tr.host = false",
 			"r := &c.records[c.tail]\n\tr.host = false", "matching_send_head"},
 		{"UnmarkedFramedSend", "native_runtime.go", "r.host = true\n\tf.runtime.rememberRoute", "r.host = false\n\tf.runtime.rememberRoute", "issued_head_held"},
 		{"RetainCompletedHead", "native_runtime.go", "r := &c.records[c.head]\n\tr.host = false",
 			"r := &c.records[c.head]\n\tr.host = true", "completed_head_free"},
 		{"LostPartialProgress", "native_runtime.go", "r.offset += int(cqe.Res)\n\tif r.offset ==", "r.offset += 0\n\tif r.offset ==", "acknowledged_offset"},
+		{"RestartFramedAttempt", "native_runtime.go", "off := r.offset\n\tif off < r.headerLen", "off := 0\n\tif off < r.headerLen", "submitted_offset"},
+		{"SkipFirstFrameByte", "native.go", "frameDraft, n, size, 0, 0, -1", "frameDraft, n, size, 0, 1, -1", "borrowed_offset"},
+		{"CompleteAfterHeader", "native_runtime.go", "if r.offset == r.headerLen+r.length", "if r.offset == r.headerLen", "complete_frame"},
 		{"ConnectLostKernelCause", "runtime.go", "r.failConnect(ctx, conn, err)\n\t\treturn\n\t}\n\tdelete(r.pendingConns, conn)",
 			"r.failConnect(ctx, conn, ErrClosed)\n\t\treturn\n\t}\n\tdelete(r.pendingConns, conn)", "connect_host_cause"},
 		{"ConnectUnpublished", "runtime.go", "f.conns[e.slot].failInput(err)", "", "connect_input"},
@@ -102,6 +109,11 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"EraseSendToken", "uring/submit_state.go", "slot.sqe.userData = sqeCtx.Raw()", "slot.sqe.userData = 0", "send_token"},
 		{"PayloadOrdinal", "native_runtime.go", "c.blocks[r.blocks[block]][off%8192", "c.blocks[block][off%8192", "send_block"},
 		{"DraftOrdinal", "native.go", "c.blocks[r.blocks[segment]][:n:n]", "c.blocks[segment][:n:n]", "draft_block"},
+		{"DraftBlockCapacity", "native.go", "c.blocks[r.blocks[segment]][:n:n]", "c.blocks[r.blocks[segment]][:n]", "view_capacity"},
+		{"DraftShortStride", "native.go", "min(8192, r.size-segment*8192)", "min(8192, r.size-segment*4096)", "view_extent"},
+		{"DraftNegativeSegment", "native.go", "r == nil || segment < 0 || segment >= r.count", "r == nil || segment >= r.count", "valid_segment"},
+		{"DraftStoredSize", "native.go", "frameDraft, n, size, 0, 0, -1", "frameDraft, n, n, 0, 0, -1", "borrowed_size"},
+		{"DraftRoundedDown", "native.go", "n := (size + 8191) / 8192", "n := size / 8192", "borrowed_count"},
 		{"RestartPayload", "native_runtime.go", "[off%8192 : end : end]", "[0%8192 : end : end]", "send_start"},
 		{"ReceiptBeforeStop", "policy_state.go", "p.stop(e)\n\tif failedSend != nil {\n\t\tr.opts.Framed.complete(failedSend, reason)\n\t}", "if failedSend != nil {\n\t\tr.opts.Framed.complete(failedSend, reason)\n\t}\n\tp.stop(e)", "failed_head_stopped"},
 		{"ReplaceDrainedEOF", "native_runtime.go", "c.inputErr == nil && (!c.inputEnd || c.inboxLength > 0)", "c.inputErr == nil", "prior_input"},
@@ -127,6 +139,7 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"ShortPrepareControl", "native.go", "e.owner.reserve(e, Resources{Requests: 2}, true)", "e.owner.reserve(e, Resources{Requests: 1}, true)", "prepare_requests"},
 		{"RefundUnissuedControl", "native.go", "_ = input.Return()", "_ = control.Return()", "rollback_local"},
 		{"ExchangePreparedTickets", "native.go", "c.inputCharge, c.controlCharge = input, control", "c.inputCharge, c.controlCharge = control, input", "published_locals"},
+		{"OtherPreparedResident", "native.go", "c := &f.conns[e.slot]\n\tc.endpoint = e", "c := &f.conns[0]\n\tc.endpoint = e", "prepared_resident"},
 		{"MissingDebit", "policy_budget.go", "*used = used.sub(c.amount)", "*used = used.add(Resources{})", "debit_certified"},
 		{"ReverseClaimGeneration", "policy_budget.go", "c.generation++", "c.generation--", "claim_generation"},
 		{"OverdrawClaimBudget", "policy_budget.go", "n < 0 || n > b[i]", "n < 0 || n-1 > b[i]", "claim_budget_component"},
@@ -141,6 +154,10 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"LostQueueLink", "native.go", "c.records[c.tail].next = d.slot", "c.records[c.tail].next = -1", "linked_slot"},
 		{"OldQueueTail", "native.go", "c.tail = d.slot", "c.tail = c.head", "last_slot"},
 		{"DropNextHead", "native_runtime.go", "c.head = r.next", "c.head = -1", "popped_head"},
+		{"ReleaseQueueTail", "native_runtime.go", "i := c.head\n\tr := &c.records[i]\n\tc.head = r.next",
+			"i := c.head\n\tr := &c.records[c.tail]\n\tc.head = r.next", "completed_slot"},
+		{"NotifyAdvancedHead", "native_runtime.go", "r.phase = frameReceipt\n\tf.notify(c, i)",
+			"r.phase = frameReceipt\n\tf.notify(c, c.head)", "completion_notice"},
 		{"RepeatHeadNotice", "native_runtime.go", "first := !r.result.Done", "first := true", "first_notice"},
 		{"LoseHeldSuffix", "native_runtime.go", "i = r.next", "i = -1", "saved_head_link"},
 		{"EarlyReuse", "native.go", "!x.result.Done || !x.result.Released", "!x.result.Done", "certified"},
@@ -188,6 +205,8 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"MissHomeCollision", "route_table.go", "(j-home)&mask >= (j-i)&mask", "(j-home)&mask > (j-i)&mask", "move_at_home"},
 		{"ReloadedReceiptLink", "native_runtime.go", "i = next\n", "i = min(next, r.next)\n", "saved_successor"},
 		{"OtherReceiptSlot", "native_runtime.go", "Receipt{f, c.endpoint, i, c.records[i].generation}", "Receipt{f, c.endpoint, 0, c.records[i].generation}", "notified_slot"},
+		{"OtherReceiptGeneration", "native_runtime.go", "Receipt{f, c.endpoint, i, c.records[i].generation}",
+			"Receipt{f, c.endpoint, i, c.records[0].generation}", "notified_generation"},
 		{"WrongChunkBlock", "native_runtime.go", "block: c.active, generation: block.generation", "block: 0, generation: block.generation", "frame_capture"},
 		{"WrongStreamGeneration", "byte_stream.go", "block: c.active, generation: b.generation", "block: c.active, generation: 0", "stream_capture"},
 		{"LostLoanTicket", "native.go", "InputLoan{chunk: c, charge: charge}", "InputLoan{chunk: c, charge: Reservation{owner: charge.owner, slot: charge.slot}}", "issue_correct"},
@@ -234,6 +253,36 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 	for _, c := range controls {
 		checkReceiptControl(source, proofs, out, hashes, c, codec)
 	}
+}
+
+// A negative check needs the complete section containing its target. Count
+// diagnostics only on the theorem and its indented continuation lines.
+func controlProgram(sections []string, verdict string) (program string, first, last int) {
+	marker := "\ntheorem " + verdict + " "
+	preceding := 0
+	for i, section := range sections {
+		before, after, found := strings.Cut(section, marker)
+		if !found {
+			preceding += strings.Count(section, "\n")
+			continue
+		}
+		first = preceding + strings.Count(before, "\n") + 2
+		last = first
+		_, body, _ := strings.Cut(after, "\n")
+		line := first
+		for row := range strings.Lines(body) {
+			line++
+			if strings.TrimSpace(row) == "" {
+				continue
+			}
+			if row[0] != ' ' && row[0] != '\t' {
+				break
+			}
+			last = line
+		}
+		return strings.Join(sections[:i+1], ""), first, last
+	}
+	panic("missing adverse theorem: " + verdict)
 }
 
 func checkReceiptControl(source, proofs, out string, hashes map[string]string, c receiptControl, codec codecInput) {
@@ -308,18 +357,7 @@ func checkReceiptControl(source, proofs, out string, hashes map[string]string, c
 	must(err)
 	decoder, err := codecSource(codec.data)
 	must(err)
-	program := receiptCertificate(receipt, framed, decoder, codec)
-	marker := "theorem " + c.verdict + " "
-	start := strings.Index(program, marker)
-	if start < 0 {
-		panic("missing adverse theorem: " + marker)
-	}
-	next := strings.Index(program[start+len(marker):], "\ntheorem ")
-	if next < 0 {
-		panic("missing next theorem after " + marker)
-	}
-	first := 1 + strings.Count(program[:start], "\n")
-	last := first + strings.Count(program[start:start+len(marker)+next], "\n")
+	program, first, last := controlProgram(receiptSections(receipt, framed, decoder, codec), c.verdict)
 	path := filepath.Join(out, c.name+".lean")
 	must(os.WriteFile(path, []byte(program), 0600))
 	stdout, stderr, exit := run(proofs, "sh", "./run.sh", "lake", "env", "lean", "-DwarningAsError=true", path)
@@ -329,7 +367,7 @@ func checkReceiptControl(source, proofs, out string, hashes map[string]string, c
 	for line := first; line <= last; line++ {
 		prefix := fmt.Sprintf("%s:%d:", path, line)
 		for row := range strings.Lines(string(log)) {
-			if strings.Contains(row, prefix) && strings.Contains(row, "error:") {
+			if strings.HasPrefix(row, prefix) && strings.Contains(row, ": error:") {
 				found = true
 			}
 		}

@@ -6,6 +6,21 @@ def directLimit : Nat := %d
 def mediumLimit : Nat := %d
 def wireLimit : Nat := %d
 def headerCapacity : Nat := %d
+def recordShape : OutputMemory.RecordShape := ⟨%d,%d,headerCapacity,by decide⟩
+def metadataFields : List (Nat × Nat) := [%s]
+def blockBytes : Nat := %d
+
+theorem block_storage : blockBytes = Receipt.Source.blockSize := by decide
+
+/-- The full byte extent of every other compiled field lies outside the inline header. -/
+theorem metadata_layout : ∀ f ∈ metadataFields, f.1 + f.2 ≤ recordShape.stride ∧
+    (f.1 + f.2 ≤ recordShape.headerOffset ∨ recordShape.headerOffset+headerCapacity ≤ f.1) := by decide
+
+theorem metadata_write (p : OutputMemory.Arrays o recordShape) (s : State) (row : i < o.records)
+    (field : f ∈ metadataFields) (inside : j < f.2) : OutputMemory.Writable p s (p.records.byte i (f.1+j)) := by
+  obtain ⟨fits,apart⟩ := metadata_layout f field
+  apply OutputMemory.Writable.record row (by omega)
+  exact Or.inr (by change _ ∨ recordShape.headerOffset+headerCapacity ≤ _; omega)
 
 /-- Compact branches of the selected big-endian encoder on the record's
     inline byte array. Urex admits payloads through 16 KiB. -/
@@ -26,13 +41,34 @@ theorem committed_header (k : Nat) (legal : k ≤ 16384) : compact k = some (hea
   change (if k ≤ wireLimit ∧ k ≤ mediumLimit ∧ (header k).length ≤ headerCapacity then some (header k) else none) = _
   exact ite_eq_left ⟨wireFits, lengthFits, room⟩
 
+/-- Commit can write each encoded byte. Returning an owned draft, record
+    or released receipt can clear its entire row, including that header. -/
+theorem commit_write (p : OutputMemory.Arrays o recordShape) (s : State) (row : i < o.records)
+    (phase : (s.record i).phase = .draft) (legal : n ≤ 16384) (byte : j < (header n).length) :
+    OutputMemory.Writable p s (p.records.byte i (recordShape.headerOffset+j)) := by
+  have size := (storage_iff headerCapacity 16384).mpr commit_header_fits n legal
+  have fits := recordShape.fits
+  change recordShape.headerOffset+headerCapacity ≤ recordShape.stride at fits
+  exact .record row (by omega) (Or.inl (by simp [phase]))
+
+theorem return_write (p : OutputMemory.Arrays o recordShape) (s : State) (h : Handle) (row : h.slot < o.records)
+    (owned : CallerOwned (s.record h.slot) ∨ reclaimable Receipt.Source.program o h s = true)
+    (byte : j < recordShape.stride) : OutputMemory.Writable p s (p.records.byte h.slot j) := by
+  apply OutputMemory.Writable.record row byte
+  left
+  intro queued
+  rcases owned with caller | receipt
+  · simp [CallerOwned,queued] at caller
+  · have blocked := Receipt.Source.certified .queued (s.record h.slot).result.done (s.record h.slot).result.released
+    simp [reclaimable,queued,blocked,contract] at receipt
+
 theorem selected_prefix (ok : Accounted o s) (fifo : SendQueue.History o.records ends s xs)
     (pool : RecordPool.Valid (slots o s) s.custody .output)
     (head : s.freeHead = Int.ofNat i) (claim : s.custody.ledger.head false = Int.ofNat j)
     (fresh : (s.custody.ledger.cells j).generation+1 ≠ 0) (record : (s.record i).generation+1 ≠ 0)
     (size k : Nat) (legal : size ≤ 16384) (within : k ≤ size) (room : blocks size ≤ s.backing.free.length) :
     let d := issue o s i j size
-    let r := sealRecord d i
+    let r := sealRecord d i k
     let h := handle o i ((s.record i).generation+1)
     let paid : Custody.Binding := ⟨Ledger.issuedTicket s.custody.ledger j,o.endpoint,
       Framed.evalColumns Receipt.Source.bookedColumns (blocks size),false⟩
@@ -51,5 +87,8 @@ theorem selected_prefix (ok : Accounted o s) (fifo : SendQueue.History o.records
   exact ⟨sealed,committed_header k (Nat.le_trans within legal),binding,by rw [held]; rfl,balance,free,queue⟩
 
 #print axioms committed_header
+#print axioms metadata_write
+#print axioms commit_write
+#print axioms return_write
 #print axioms selected_prefix
 end Urex.OutputIssue.Source

@@ -9,28 +9,76 @@ def controlRequests : Int := %s
 def returned : Field := %s
 def inputLocal : Field := %s
 def controlLocal : Field := %s
+def residentSlot (_slot : Nat) : Nat := %s
 
 theorem prepare_classes : (inputClass,controlClass) = (false,true) := by decide
 theorem prepare_requests : (inputRequests,controlRequests) = (2,2) := by decide
 theorem rollback_local : returned = .input := by decide
 theorem published_locals : (inputLocal,controlLocal) = (.input,.control) := by decide
+theorem prepared_resident (i : Nat) : residentSlot i = i := by rfl
 
-def run (w : Custody.Heap) (e : Endpoint) (n : Nat) (fits : Bool) : Custody.Heap :=
-  if (w.fields .input).isSome || (w.fields .control).isSome then w else
-    let a := acquire w .input e (Ledger.change (Framed.inputAmount n) 4 inputRequests) inputClass
-    if !(a.fields .input).isSome then a else
-      let b := if fits then acquire a .control e (Ledger.change Framed.controlAmount 4 controlRequests) controlClass else a
-      if (b.fields .control).isSome then
-        {b with fields := Ledger.change (Ledger.change b.fields .input (b.fields inputLocal)) .control (b.fields controlLocal)}
-      else refund b returned
+def runAt (field : Field → Field) (w : Custody.Heap) (e : Endpoint) (n : Nat) (fits : Bool) : Custody.Heap :=
+  if (w.fields (field .input)).isSome || (w.fields (field .control)).isSome then w else
+    let a := acquire w (field .input) e (Ledger.change (Framed.inputAmount n) 4 inputRequests) inputClass
+    if !(a.fields (field .input)).isSome then a else
+      let b := if fits then acquire a (field .control) e (Ledger.change Framed.controlAmount 4 controlRequests) controlClass else a
+      if (b.fields (field .control)).isSome then
+        let fields := Ledger.change b.fields (field .input) (b.fields (field inputLocal))
+        {b with fields := Ledger.change fields (field .control) (b.fields (field controlLocal))}
+      else refund b (field returned)
 
-theorem selected_prepare (w : Custody.Heap) (e : Endpoint) (n : Nat) (fit : Bool) :
-    run w e n fit = prepare w e n fit := by
+theorem selected_prepare_at (field : Field → Field) (w : Custody.Heap) (e : Endpoint) (n : Nat) (fit : Bool) :
+    runAt field w e n fit = prepare w e n fit (field .input) (field .control) := by
   have identity {α β : Type} [DecidableEq α] (f : α → β) (key : α) : Ledger.change f key (f key) = f := by
     funext k; by_cases eq : k = key <;> simp [Ledger.change,eq]
   have input : (Framed.inputAmount n) 4 = inputRequests := by rfl
   have control : Framed.controlAmount 4 = controlRequests := by rfl
-  simp only [run,← input,← control,identity,inputClass,controlClass,inputLocal,controlLocal,returned,prepare]
+  simp only [runAt,← input,← control,identity,inputClass,controlClass,inputLocal,controlLocal,returned,prepare]
+
+abbrev run := runAt id
+
+theorem selected_prepare (w : Custody.Heap) (e : Endpoint) (n : Nat) (fit : Bool) :
+    run w e n fit = prepare w e n fit := selected_prepare_at id w e n fit
+
+def residentField (i : Nat) : Field → Field
+  | .input => .provider i false
+  | .control => .provider i true
+  | f => f
+
+def sibling (s : Retirement.State) (e : Endpoint) (n : Nat) (fit : Bool) : Retirement.State :=
+  {s with custody := runAt (residentField (residentSlot e.slot)) s.custody e n fit}
+
+theorem sibling_prepare (s : Retirement.State) (e : Endpoint) (n : Nat) (fit : Bool) :
+    sibling s e n fit = IssuedSend.prepareSibling s e n fit := by
+  simp only [sibling,selected_prepare_at,prepared_resident,residentField,IssuedSend.prepareSibling]
+
+/-- The two classes have separate budgets. An input booking leaves the control
+    headroom intact. Ticket availability and generation are checked by sibling. -/
+def budgetedSibling (s : Retirement.State) (e : Endpoint) (n : Nat) (room : Bool → Ledger.Vector) :
+    Retirement.State :=
+  if Ledger.Lifetime.Source.fitsBudget (Framed.inputAmount n) (room inputClass) then
+    sibling s e n (decide (Ledger.Lifetime.Source.fitsBudget Framed.controlAmount (room controlClass)))
+  else s
+
+theorem input_pressure (s : Retirement.State) (e : Endpoint) (n : Nat) (room : Bool → Ledger.Vector)
+    (full : ¬ Ledger.Lifetime.Fits (Framed.inputAmount n) (room false)) :
+    budgetedSibling s e n room = s := by
+  have denied : ¬ Ledger.Lifetime.Source.fitsBudget (Framed.inputAmount n) (room false) := by
+    rwa [Ledger.Lifetime.Source.budget_correct]
+  unfold budgetedSibling
+  split
+  · exact (denied ‹_›).elim
+  · rfl
+
+theorem after_input_budget (s : Retirement.State) (e : Endpoint) (n : Nat) (room : Bool → Ledger.Vector)
+    (fits : Ledger.Lifetime.Fits (Framed.inputAmount n) (room false)) :
+    budgetedSibling s e n room = sibling s e n (decide (Ledger.Lifetime.Source.fitsBudget Framed.controlAmount (room true))) := by
+  have allowed : Ledger.Lifetime.Source.fitsBudget (Framed.inputAmount n) (room false) := by
+    rwa [Ledger.Lifetime.Source.budget_correct]
+  unfold budgetedSibling
+  split
+  · rfl
+  · contradiction
 
 theorem initial_resident (o : Retirement.Owner) (owner ordinary controls : Nat) (records : 0 < o.records) :
     let w := initial owner (controls+1+(ordinary+1)) (controls+1)

@@ -118,20 +118,27 @@ theorem acquire_other (w : Heap) (different : j ≠ k) :
   · split <;> simp [attach,exhausted,change,different]
   · rfl
 
-theorem reserve_stable (ok : Stable w) (p : Place) : Stable (acquire w p.field e v cls) := by
+theorem acquire_stable (ok : Stable w) (key : Field) (durable : temporary key = false) :
+    Stable (acquire w key e v cls) := by
   refine ⟨acquire_consistent ok.toConsistent,?_⟩
   intro j tmp
-  have ne : j ≠ p.field := by rintro rfl; cases p <;> cases tmp
+  have ne : j ≠ key := fun eq => by simp [eq,durable] at tmp
   rw [acquire_other w ne]
   exact ok.stack j tmp
 
-theorem give_stable (ok : Stable w) (p : Place) : Stable (refund w p.field) := by
+theorem reserve_stable (ok : Stable w) (p : Place) : Stable (acquire w p.field e v cls) :=
+  acquire_stable ok _ (by cases p <;> rfl)
+
+theorem refund_stable (ok : Stable w) (key : Field) : Stable (refund w key) := by
   refine ⟨refund_consistent ok.toConsistent,?_⟩
   intro j tmp
   rw [refund_fields]
   split
   · rfl
   · exact ok.stack j tmp
+
+theorem give_stable (ok : Stable w) (p : Place) : Stable (refund w p.field) :=
+  refund_stable ok _
 
 theorem input_fields (w : Heap) (k : Field) (neq : k ≠ .input) (localNe : k ≠ .savedInput) :
     (releaseInput proper ended loans w).fields k = w.fields k := by
