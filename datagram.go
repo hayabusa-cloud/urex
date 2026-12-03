@@ -237,7 +237,7 @@ func (d PacketDraft) Commit(length int, path DatagramPath) (Packet, error) {
 		return Packet{}, ErrInvalidParam
 	}
 	r.length, r.path, r.phase = length, path, frameSealed
-	return Packet(d), nil
+	return Packet{sealed: d}, nil
 }
 
 // Abort returns an uncommitted reservation, including after Close.
@@ -251,11 +251,11 @@ func (d PacketDraft) Abort() error {
 
 // Packet is a sealed datagram. Successful TrySend or TrySubmit consumes it;
 // rejection leaves it retryable or returnable. Its backing must remain immutable.
-type Packet PacketDraft
+type Packet struct{ sealed PacketDraft }
 
 // Return releases a packet that has not been accepted.
 func (p Packet) Return() error {
-	d := PacketDraft(p)
+	d := p.sealed
 	if d.lookup(frameSealed) == nil {
 		return ErrClosed
 	}
@@ -267,7 +267,7 @@ func (p Packet) Return() error {
 // retain FIFO order, including across EAGAIN. A short send is a failed datagram;
 // its suffix is never resubmitted. Success is not peer acknowledgment.
 func (p *Datagrams) TrySend(packet Packet) (PacketReceipt, error) {
-	d := PacketDraft(packet)
+	d := packet.sealed
 	if d.owner != p || p.options.Attempts {
 		return PacketReceipt{}, ErrInvalidParam
 	}
@@ -282,7 +282,7 @@ func (p *Datagrams) TrySend(packet Packet) (PacketReceipt, error) {
 		p.records[p.tail].next = d.slot
 	}
 	p.tail = d.slot
-	return PacketReceipt(d), nil
+	return PacketReceipt{queued: d}, nil
 }
 
 // DatagramResult separates the local outcome from backing release. ObservedAt
@@ -295,11 +295,11 @@ type DatagramResult struct {
 }
 
 // PacketReceipt owns observation and return of an accepted output record.
-type PacketReceipt PacketDraft
+type PacketReceipt struct{ queued PacketDraft }
 
 // Observe returns the current result, or false for an invalidated receipt.
 func (p PacketReceipt) Observe() (DatagramResult, bool) {
-	d := PacketDraft(p)
+	d := p.queued
 	r := d.lookup(frameQueued)
 	if r == nil {
 		r = d.lookup(frameReceipt)
@@ -313,7 +313,7 @@ func (p PacketReceipt) Observe() (DatagramResult, bool) {
 // Return releases a terminal receipt and its record.
 // Before target release it returns ErrWouldBlock without changing ownership.
 func (p PacketReceipt) Return() error {
-	d := PacketDraft(p)
+	d := p.queued
 	if r := d.lookup(frameQueued); r != nil {
 		return ErrWouldBlock
 	}
@@ -337,25 +337,25 @@ func (p *Datagrams) returnRecord(i int) {
 // OnPacket to preserve its payload and ancillary backing. Do not mutate either.
 type PacketView struct {
 	owner      *Datagrams
-	slot       int
+	input      int
 	generation uint64
 }
 
 // Bytes returns the received payload, including an empty slice for an empty packet.
 func (v PacketView) Bytes() []byte {
-	b := &v.owner.inputs[v.slot]
+	b := &v.owner.inputs[v.input]
 	return b.buffer.data[:b.length:b.length]
 }
 
 // Control returns the raw ancillary bytes, with capacity clipped to length.
 func (v PacketView) Control() []byte {
-	b := &v.owner.inputs[v.slot].buffer
+	b := &v.owner.inputs[v.input].buffer
 	n := min(int(b.msg.Controllen), len(b.control))
 	return b.control[:n:n]
 }
 
 // Info returns the received address, ECN, truncation and observation facts.
-func (v PacketView) Info() DatagramInfo { return v.owner.inputs[v.slot].info }
+func (v PacketView) Info() DatagramInfo { return v.owner.inputs[v.input].info }
 
 // Retain holds this input slot and all metadata until PacketLoan.Return.
 // Each callback can issue one loan, even if it returns that loan before exit.
@@ -363,7 +363,7 @@ func (v PacketView) Retain() (PacketLoan, error) {
 	if v.owner == nil {
 		return PacketLoan{}, ErrClosed
 	}
-	b := &v.owner.inputs[v.slot]
+	b := &v.owner.inputs[v.input]
 	if b.generation != v.generation || !b.delivering {
 		return PacketLoan{}, ErrClosed
 	}
@@ -372,19 +372,19 @@ func (v PacketView) Retain() (PacketLoan, error) {
 	}
 	b.issued, b.retained = true, true
 	v.owner.outstanding++
-	return PacketLoan(v), nil
+	return PacketLoan{retained: v}, nil
 }
 
 // PacketLoan retains one packet and its control metadata. Copies are aliases.
-type PacketLoan PacketView
+type PacketLoan struct{ retained PacketView }
 
 // View returns the retained borrow while the loan remains valid.
 func (l PacketLoan) View() (PacketView, bool) {
-	v := PacketView(l)
+	v := l.retained
 	if v.owner == nil {
 		return PacketView{}, false
 	}
-	b := &v.owner.inputs[v.slot]
+	b := &v.owner.inputs[v.input]
 	return v, b.generation == v.generation && b.retained
 }
 
@@ -394,9 +394,9 @@ func (l PacketLoan) Return() error {
 	if !ok {
 		return ErrClosed
 	}
-	v.owner.inputs[v.slot].retained = false
+	v.owner.inputs[v.input].retained = false
 	v.owner.outstanding--
-	v.owner.returnInput(v.slot)
+	v.owner.returnInput(v.input)
 	return nil
 }
 

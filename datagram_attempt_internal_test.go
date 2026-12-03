@@ -26,7 +26,7 @@ func attemptState(t *testing.T) (*Datagrams, PacketAttempt) {
 	p.records[p.head].phase = packetAttemptLive
 	p.records[p.head].publishedAt = time.Now()
 	p.txToken = 11
-	return p, PacketAttempt(r)
+	return p, PacketAttempt{published: r.queued}
 }
 
 func TestPacketAttemptTerminalControls(t *testing.T) {

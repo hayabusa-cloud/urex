@@ -48,7 +48,7 @@ func (r Resources) sub(s Resources) Resources {
 // duplicate authority. A zero ticket is invalid. Return it once on the owner
 // goroutine; returning capacity does not cancel or settle external activity.
 type Reservation struct {
-	owner      *policyState
+	ledger     *policyState
 	slot       int
 	generation uint64
 }
@@ -88,14 +88,14 @@ func (p *policyState) reserve(e Endpoint, amount Resources, control bool) (Reser
 	c.endpoint, c.amount, c.live = e, amount, true
 	*used = used.add(amount)
 	s.claims++
-	return Reservation{owner: p, slot: i, generation: c.generation}, nil
+	return Reservation{ledger: p, slot: i, generation: c.generation}, nil
 }
 
 // Return releases exactly the charge held by this ticket. It also permits
 // resident retirement when the host and all synchronous callbacks have settled.
 // Duplicate/stale returns report ErrClosed and cannot credit a reused slot.
 func (r Reservation) Return() error {
-	p := r.owner
+	p := r.ledger
 	if p == nil {
 		return ErrClosed
 	}

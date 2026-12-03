@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
@@ -20,6 +21,28 @@ import (
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/urex"
 )
+
+func TestNativeHandleKinds(t *testing.T) {
+	handles := []reflect.Type{
+		reflect.TypeFor[urex.Endpoint](), reflect.TypeFor[urex.Reservation](),
+		reflect.TypeFor[urex.Draft](), reflect.TypeFor[urex.Record](), reflect.TypeFor[urex.Receipt](),
+		reflect.TypeFor[urex.Inbox](), reflect.TypeFor[urex.Message](),
+		reflect.TypeFor[urex.InputChunk](), reflect.TypeFor[urex.StreamChunk](), reflect.TypeFor[urex.InputLoan](),
+		reflect.TypeFor[urex.PacketDraft](), reflect.TypeFor[urex.Packet](), reflect.TypeFor[urex.PacketReceipt](),
+		reflect.TypeFor[urex.PacketAttempt](), reflect.TypeFor[urex.PacketWait](),
+		reflect.TypeFor[urex.PacketView](), reflect.TypeFor[urex.PacketLoan](),
+	}
+	for _, from := range handles {
+		for _, to := range handles {
+			if from == to {
+				continue
+			}
+			if from.ConvertibleTo(to) || reflect.PointerTo(from).ConvertibleTo(reflect.PointerTo(to)) {
+				t.Errorf("%v and %v must have distinct handle representations", from, to)
+			}
+		}
+	}
+}
 
 func nativeFixture(t testing.TB, o urex.FramedOptions, h urex.Handler) (*urex.Runtime, *urex.Framed, *urex.Policy[int]) {
 	return nativePolicyFixture(t, o, h, nil)

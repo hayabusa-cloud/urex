@@ -274,10 +274,10 @@ func (p *Datagrams) complete(kind uint8, cqe *uring.ExtCQE) {
 func (p *Datagrams) notifyPacket(slot int) {
 	if p.options.Attempts {
 		if p.options.OnAttempt != nil {
-			p.options.OnAttempt(PacketAttempt{p, slot, p.records[slot].generation})
+			p.options.OnAttempt(PacketAttempt{published: PacketDraft{p, slot, p.records[slot].generation}})
 		}
 	} else if p.options.OnReceipt != nil {
-		p.options.OnReceipt(PacketReceipt{p, slot, p.records[slot].generation})
+		p.options.OnReceipt(PacketReceipt{queued: PacketDraft{p, slot, p.records[slot].generation}})
 	}
 }
 

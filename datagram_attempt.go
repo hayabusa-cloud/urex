@@ -19,7 +19,7 @@ const (
 
 // PacketAttempt identifies one published send and owns its packet loan.
 // Copies refer to the same attempt; Recover or Return invalidates all of them.
-type PacketAttempt PacketDraft
+type PacketAttempt struct{ published PacketDraft }
 
 // PacketAttemptResult separates the logical result from the terminal target.
 // Cancel or host closure can fix Done/Err before Released. When Released is
@@ -40,7 +40,7 @@ type PacketAttemptResult struct {
 // the host never resubmits it. After ErrWouldBlock, register WaitWritable with
 // PacketWaitSubmit and park the producer until notification.
 func (p *Datagrams) TrySubmit(packet Packet) (PacketAttempt, error) {
-	d := PacketDraft(packet)
+	d := packet.sealed
 	if !p.options.Attempts || d.owner != p {
 		return PacketAttempt{}, ErrInvalidParam
 	}
@@ -62,13 +62,13 @@ func (p *Datagrams) TrySubmit(packet Packet) (PacketAttempt, error) {
 	p.head, p.tail, p.txToken = d.slot, d.slot, tok
 	p.txCancelWanted, p.txCancelRequested = false, false
 	p.remember(tok, packetSend)
-	return PacketAttempt(d), nil
+	return PacketAttempt{published: d}, nil
 }
 
 // Observe returns the current logical and target facts, or false after recovery
 // or return. OnAttempt is called when the logical result or release changes.
 func (a PacketAttempt) Observe() (PacketAttemptResult, bool) {
-	d := PacketDraft(a)
+	d := a.published
 	r := d.lookup(packetAttemptLive)
 	if r == nil {
 		r = d.lookup(packetAttemptDone)
@@ -88,7 +88,7 @@ func (a PacketAttempt) Observe() (PacketAttemptResult, bool) {
 // Callback-requested shutdown runs after the outermost callback returns; any shutdown
 // error goes to HandleError and does not change cancellation's accepted result.
 func (a PacketAttempt) Cancel() error {
-	d := PacketDraft(a)
+	d := a.published
 	r := d.lookup(packetAttemptLive)
 	if r == nil {
 		if d.lookup(packetAttemptDone) != nil {
@@ -119,7 +119,7 @@ func (a PacketAttempt) Cancel() error {
 // is returnable even after host closure. ErrWouldBlock retains the attempt when
 // its target is live or the slot's generation space is exhausted.
 func (a PacketAttempt) Recover() (Packet, error) {
-	d := PacketDraft(a)
+	d := a.published
 	if d.lookup(packetAttemptLive) != nil {
 		return Packet{}, ErrWouldBlock
 	}
@@ -133,13 +133,13 @@ func (a PacketAttempt) Recover() (Packet, error) {
 	r.generation++
 	r.phase = frameSealed
 	d.generation = r.generation
-	return Packet(d), nil
+	return Packet{sealed: d}, nil
 }
 
 // Return consumes a released attempt and returns its storage to the host.
 // A live target returns ErrWouldBlock and retains the attempt.
 func (a PacketAttempt) Return() error {
-	d := PacketDraft(a)
+	d := a.published
 	if d.lookup(packetAttemptLive) != nil {
 		return ErrWouldBlock
 	}

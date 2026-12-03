@@ -16,7 +16,8 @@ var preparationProof string
 // The declaration digest fixes the success and refusal branches, the other
 // resource axes and the cold array writes. Extract both class choices, request
 // counts, the local tickets used for rollback and publication, and the resident
-// where the two successful bookings are stored.
+// where the two successful bookings are stored. Read each child counter at
+// the start of the new admission.
 func preparationSource(decls map[string]ast.Node) (string, error) {
 	fn, ok := decls["*Framed.prepare"].(*ast.FuncDecl)
 	if !ok {
@@ -92,5 +93,19 @@ func preparationSource(decls map[string]ast.Node) (string, error) {
 		return "", err
 	}
 	terms = append(terms, slot)
+	for _, table := range []string{"records", "messages", "inputs"} {
+		counter := "c." + table + "[i].generation"
+		start, err := receiveSite(fn, func(s *ast.AssignStmt) bool {
+			return s.Tok == token.ASSIGN && len(s.Lhs) == 1 && len(s.Rhs) == 1 && syntax(s.Lhs[0]) == counter
+		})
+		if err != nil {
+			return "", fmt.Errorf("initial %s generation: %w", table, err)
+		}
+		value, err := queueOperand(&start.Rhs[0], "0", map[string]string{counter: "_old"})
+		if err != nil {
+			return "", err
+		}
+		terms = append(terms, value)
+	}
 	return fmt.Sprintf(preparationProof, terms...), nil
 }

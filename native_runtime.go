@@ -31,7 +31,7 @@ func (r *Runtime) openEndpoint(conn Conn, e Endpoint) error {
 }
 
 func (f *Framed) releaseInput(c *framedConn) {
-	if c.settled && c.loans == 0 && c.inputCharge.owner != nil {
+	if c.settled && c.loans == 0 && c.inputCharge.ledger != nil {
 		charge := c.inputCharge
 		c.inputCharge = Reservation{}
 		c.endpoint.owner.observe(c.endpoint, ReleaseObservation, uint64(len(c.inputs)))
@@ -55,7 +55,7 @@ func (f *Framed) settled(c *framedConn) {
 func (f *Framed) notify(c *framedConn, i int) {
 	if fn := f.options.OnReceipt; fn != nil {
 		c.endpoint.owner.depth++
-		fn(Receipt{f, c.endpoint, i, c.records[i].generation})
+		fn(Receipt{accepted: Draft{f, c.endpoint, i, c.records[i].generation}})
 		c.endpoint.owner.depth--
 	}
 }

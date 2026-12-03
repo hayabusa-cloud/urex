@@ -22,13 +22,13 @@ func FramedInputWitnessForTest(t *testing.T, f *Framed, e Endpoint) func() {
 			continue
 		}
 		generation, ticket := m.generation, m.charge
-		if !ticket.owner.claims[ticket.slot].live || ticket.owner.claims[ticket.slot].generation != ticket.generation {
+		if !ticket.ledger.claims[ticket.slot].live || ticket.ledger.claims[ticket.slot].generation != ticket.generation {
 			t.Fatal("missing taken message claim")
 		}
 		t.Logf("taken message %d/%d ticket %d/%d", i, generation, ticket.slot, ticket.generation)
 		return func() {
 			t.Helper()
-			claim := ticket.owner.claims[ticket.slot]
+			claim := ticket.ledger.claims[ticket.slot]
 			if m.phase == messageTaken && m.generation == generation || claim.live && claim.generation == ticket.generation {
 				t.Fatal("admitted output retained the consumed request")
 			}
@@ -49,23 +49,23 @@ func FramedReturnWitnessForTest(t *testing.T, f *Framed, e Endpoint, sibling Dra
 	}
 	slot := c.head
 	r := &c.records[slot]
-	if r.phase != frameQueued || r.charge.owner == nil {
+	if r.phase != frameQueued || r.charge.ledger == nil {
 		t.Fatal("record was not admitted")
 	}
-	receipt := Receipt{f, e, slot, r.generation}
+	receipt := Receipt{accepted: Draft{f, e, slot, r.generation}}
 	ticket := r.charge
 	_, other := sibling.lookup(frameDraft)
 	if other == nil {
 		t.Fatal("missing independent draft")
 	}
 	survivor := other.charge
-	p := ticket.owner
+	p := ticket.ledger
 	claim, otherClaim := p.claims[ticket.slot], p.claims[survivor.slot]
 	if ticket == survivor || !claim.live || !otherClaim.live || claim.control || claim.endpoint != e || claim.generation != ticket.generation {
 		t.Fatal("invalid admission ledger")
 	}
 	input, provision := c.inputCharge, c.controlCharge
-	if input.owner != p || provision.owner != p || !p.claims[input.slot].live || p.claims[input.slot].control || !p.claims[provision.slot].live || !p.claims[provision.slot].control {
+	if input.ledger != p || provision.ledger != p || !p.claims[input.slot].live || p.claims[input.slot].control || !p.claims[provision.slot].live || !p.claims[provision.slot].control {
 		t.Fatal("missing provider reservations or retained input message at handoff")
 	}
 	if c.outstanding != 0 {
@@ -142,7 +142,7 @@ func FramedReturnWitnessForTest(t *testing.T, f *Framed, e Endpoint, sibling Dra
 			}
 		}()
 		_, current := replacement.lookup(frameDraft)
-		if replacement.slot != slot || replacement.generation == receipt.generation || current.charge.slot != ticket.slot || current.charge.generation == ticket.generation {
+		if replacement.slot != slot || replacement.generation == receipt.accepted.generation || current.charge.slot != ticket.slot || current.charge.generation == ticket.generation {
 			t.Fatal("expected fresh incarnations of both slots")
 		}
 		if receipt.Return() != ErrClosed || ticket.Return() != ErrClosed || !p.claims[current.charge.slot].live || p.claims[survivor.slot] != otherClaim {

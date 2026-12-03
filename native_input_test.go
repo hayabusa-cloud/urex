@@ -91,7 +91,7 @@ func TestNativeSuffixAndRotationCorrespondence(t *testing.T) {
 			return
 		}
 		received = append(received, chunk.Data...)
-		if len(chunk.Data) != 0 && loans[chunk.block].charge.owner == nil {
+		if len(chunk.Data) != 0 && loans[chunk.block].charge.ledger == nil {
 			loan, err := chunk.Retain()
 			if err != nil {
 				t.Fatal(err)
@@ -124,7 +124,7 @@ func TestNativeSuffixAndRotationCorrespondence(t *testing.T) {
 		f.receive(context.Background(), c, &uring.CQEView{Res: 1})
 		f.decode(c)
 		for i, loan := range loans {
-			if loan.charge.owner != nil && !bytes.Equal(loan.Data(), saved[i]) {
+			if loan.charge.ledger != nil && !bytes.Equal(loan.Data(), saved[i]) {
 				t.Fatal("retained range overwritten")
 			}
 		}
@@ -139,7 +139,7 @@ func TestNativeSuffixAndRotationCorrespondence(t *testing.T) {
 		t.Fatal("retired held input")
 	}
 	for _, loan := range loans {
-		if loan.charge.owner == nil {
+		if loan.charge.ledger == nil {
 			continue
 		}
 		if err := loan.Return(); err != nil {
@@ -310,7 +310,7 @@ func TestChunkLoanIssuedView(t *testing.T) {
 		cell := p.state.claims[loan.charge.slot]
 		want := &b.data[2*len(held)+1]
 		if endpoint != e || chunk.block != c.active || chunk.generation != b.generation || loan.chunk.owner != f ||
-			loan.chunk.endpoint != e || loan.charge.owner != e.owner || loan.charge.generation != cell.generation || !cell.live ||
+			loan.chunk.endpoint != e || loan.charge.ledger != e.owner || loan.charge.generation != cell.generation || !cell.live ||
 			cell.amount != (Resources{Waiters: 1}) || cell.endpoint != e || &chunk.Data[0] != want || &loan.Data()[0] != want || cap(loan.Data()) != 1 {
 			t.Fatal("issued view, backing generation or booked waiter differs from callback")
 		}

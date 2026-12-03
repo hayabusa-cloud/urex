@@ -218,7 +218,7 @@ func chunkLoanSource(decls map[string]ast.Node) (string, error) {
 		wrongBlock   = "block.generation != l.chunk.generation"
 		skipActive   = "b.loans != 0 || b.generation == ^uint64(0)"
 		useNext      = "c.inputs[i].loans == 0 && c.inputs[i].generation != ^uint64(0)"
-		dropBacking  = "c.settled && c.loans == 0 && c.inputCharge.owner != nil"
+		dropBacking  = "c.settled && c.loans == 0 && c.inputCharge.ledger != nil"
 	)
 	for _, s := range []struct {
 		guard *ast.IfStmt

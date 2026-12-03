@@ -79,10 +79,10 @@ func (q Inbox) Take() (Message, error) {
 // Bytes, retain slices after Return, or return a message from another goroutine.
 // Endpoint stop cannot revoke a taken message or its byte views.
 type Message struct {
-	owner      *Framed
-	endpoint   Endpoint
-	slot       int
-	generation uint64
+	owner       *Framed
+	endpoint    Endpoint
+	messageSlot int
+	generation  uint64
 }
 
 func (m Message) lookup() (*framedConn, *messageRecord) {
@@ -93,7 +93,7 @@ func (m Message) lookup() (*framedConn, *messageRecord) {
 	if c == nil {
 		return nil, nil
 	}
-	r := &c.messages[m.slot]
+	r := &c.messages[m.messageSlot]
 	if r.phase != messageTaken || r.generation != m.generation {
 		return nil, nil
 	}
@@ -137,6 +137,6 @@ func (m Message) Return() error {
 	if r == nil {
 		return ErrClosed
 	}
-	m.owner.returnMessage(c, m.slot)
+	m.owner.returnMessage(c, m.messageSlot)
 	return nil
 }

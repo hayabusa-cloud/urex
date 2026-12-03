@@ -112,6 +112,70 @@ func TestAssemblyOneBlockShort(t *testing.T) {
 	}
 }
 
+func TestFramedReadmissionRestoresLocalGenerations(t *testing.T) {
+	f, p, old := nativeStateOptions(t, FramedOptions{
+		Residents: 1, Records: 1, Blocks: 1, Messages: 1, MaxMessage: 1,
+	})
+	take := func(e Endpoint, value byte) Message {
+		t.Helper()
+		feedAssembly(t, f, e, frameBytes([]byte{value}), 2)
+		q, err := f.Inbox(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := q.Take()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	borrow := func(e Endpoint) Draft {
+		t.Helper()
+		d, err := f.Borrow(e, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	oldDraft, oldMessage := borrow(old), take(old, 'a')
+	if oldDraft.Abort() != nil || oldMessage.Return() != nil {
+		t.Fatal("first grants did not return")
+	}
+	c := &f.conns[old.slot]
+	const last = ^uint64(0)
+	c.records[0].generation, c.messages[0].generation, c.inputs[0].generation = last-1, last-1, last-1
+	d, held := borrow(old), take(old, 'b')
+	if d.generation != last || held.generation != last || c.inputs[0].generation != last || d.Abort() != nil {
+		t.Fatal("expected final local generations")
+	}
+	p.state.stop(old)
+	f.settled(c)
+	p.state.settle(old)
+	if _, err := p.admit(Admission{Conn: 7}); err != ErrWouldBlock {
+		t.Fatalf("admission while a message is held: %v", err)
+	}
+	messageMatches(t, held, []byte{'b'})
+	if err := held.Return(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := p.admit(Admission{Conn: 7})
+	if err != nil || next.slot != old.slot || next == old {
+		t.Fatalf("readmission: %v", err)
+	}
+	if err := f.runtime.openEndpoint(7, next); err != nil {
+		t.Fatal(err)
+	}
+	newDraft, newMessage := borrow(next), take(next, 'c')
+	if oldDraft.generation != newDraft.generation || oldMessage.generation != newMessage.generation ||
+		oldDraft.Abort() != ErrClosed || oldMessage.Return() != ErrClosed {
+		t.Fatal("old aliases must stay stale across matching local generations")
+	}
+	messageMatches(t, newMessage, []byte{'c'})
+	if newDraft.Abort() != nil || newMessage.Return() != nil {
+		t.Fatal("replacement grants did not return")
+	}
+}
+
 func TestAssemblySingleBlock(t *testing.T) {
 	f, _, e := nativeStateOptions(t, FramedOptions{Residents: 1, Messages: 1, MaxMessage: 1})
 	c := &f.conns[e.slot]
@@ -176,7 +240,7 @@ func TestAssemblyRetainedFragments(t *testing.T) {
 		}
 		// The two messages began in one block. Dropping the three-span
 		// message must leave exactly the first message's one physical pin.
-		shared := c.messages[first.slot].spans[0].block
+		shared := c.messages[first.messageSlot].spans[0].block
 		if c.loans != 1 || c.inputs[shared].loans != 1 {
 			t.Fatalf("remaining pins: total %d, shared block %d", c.loans, c.inputs[shared].loans)
 		}

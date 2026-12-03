@@ -26,7 +26,7 @@ func FramedQueueBlocksForTest(f *Framed, e Endpoint, receipts []Receipt) ([][]in
 	c := &f.conns[e.slot]
 	blocks := make([][]int, len(receipts))
 	for i, receipt := range receipts {
-		r := &c.records[receipt.slot]
+		r := &c.records[receipt.accepted.slot]
 		blocks[i] = slices.Clone(r.blocks[:r.count])
 	}
 	return blocks, func() []int { return slices.Clone(c.free[:c.freeN]) }
@@ -47,7 +47,7 @@ func TestFramedCommitPrefix(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := &c.records[rec.slot]
+			r := &c.records[rec.sealed.slot]
 			header := []byte{byte(length)}
 			if length >= 254 {
 				header = []byte{254, byte(length >> 8), byte(length)}
@@ -224,14 +224,14 @@ func TestReturnedReceiptHidesQueueSuccessor(t *testing.T) {
 		c := &f.conns[e.slot]
 		var notified []int
 		f.options.OnReceipt = func(r Receipt) {
-			notified = append(notified, r.slot)
+			notified = append(notified, r.accepted.slot)
 			if err := r.Return(); err != nil {
 				t.Fatal(err)
 			}
 			if r != first {
 				return
 			}
-			seen := observation{c.records[r.slot], c.record, p.state.ordinaryFree, p.state.controlFree,
+			seen := observation{c.records[r.accepted.slot], c.record, p.state.ordinaryFree, p.state.controlFree,
 				c.loans, p.state.used, p.state.controlUsed}
 			claims := slices.Clone(p.state.claims)
 			for i := range claims {
@@ -247,9 +247,9 @@ func TestReturnedReceiptHidesQueueSuccessor(t *testing.T) {
 		}
 		p.state.stop(e)
 		f.stop(c)
-		want := []int{first.slot}
+		want := []int{first.accepted.slot}
 		if sendSecond {
-			want = append(want, second.slot)
+			want = append(want, second.sealed.slot)
 		} else if err := second.Return(); err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +286,7 @@ func receiptOwnerCut(t *testing.T) (*Framed, *Policy[int], Endpoint, Message) {
 
 func TestReceiptReturnsItsBookedReservation(t *testing.T) {
 	f, p, e, m := receiptOwnerCut(t)
-	msg := p.state.claims[f.conns[e.slot].messages[m.slot].charge.slot].amount
+	msg := p.state.claims[f.conns[e.slot].messages[m.messageSlot].charge.slot].amount
 	if msg != (Resources{Records: 1, Spans: 3, Waiters: 1}) {
 		t.Fatalf("held message charge = %+v", msg)
 	}
@@ -312,7 +312,7 @@ func TestReceiptReturnsItsBookedReservation(t *testing.T) {
 	checkBooked := func() {
 		t.Helper()
 		claim := p.state.claims[ticket.slot]
-		if ticket.owner != &p.state || r.charge != ticket || ticket.slot == otherTicket.slot ||
+		if ticket.ledger != &p.state || r.charge != ticket || ticket.slot == otherTicket.slot ||
 			!claim.live || claim.control || claim.endpoint != e ||
 			claim.generation != ticket.generation || claim.amount != amount ||
 			p.state.used != base.add(otherAmount).add(amount) || p.state.controlUsed != control ||
@@ -344,7 +344,7 @@ func TestReceiptReturnsItsBookedReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	survivor := p.state.claims[otherTicket.slot]
-	if r.charge.owner != nil || p.state.claims[ticket.slot].live || !survivor.live ||
+	if r.charge.ledger != nil || p.state.claims[ticket.slot].live || !survivor.live ||
 		survivor.generation != otherTicket.generation || survivor.amount != otherAmount ||
 		p.state.used != base.add(otherAmount) || p.state.controlUsed != control || p.state.slots[e.slot].claims != baseClaims+1 {
 		t.Fatal("return did not debit exactly the selected record")
@@ -434,7 +434,7 @@ func TestPostedReceiptSharesPolicyLedger(t *testing.T) {
 			a, b := acceptReceiptPeer(t, rt), acceptReceiptPeer(t, rt)
 			var err error
 			receipt = queueNativeByte(t, f, a)
-			r := &f.conns[a.slot].records[receipt.slot]
+			r := &f.conns[a.slot].records[receipt.accepted.slot]
 			pollNativeUntil(t, rt, func() bool { return r.host })
 			paid := r.charge
 			s := &p.state
@@ -568,7 +568,7 @@ func TestPostedReceiptAdmissionAtCallbackReturn(t *testing.T) {
 				}
 
 				receipt := queueNativeByte(t, f, a)
-				record := &f.conns[a.slot].records[receipt.slot]
+				record := &f.conns[a.slot].records[receipt.accepted.slot]
 				t.Cleanup(func() {
 					f.options.OnReceipt = nil
 					_ = receipt.Return()
@@ -652,7 +652,7 @@ func TestPostedSendAcrossFramedPreparation(t *testing.T) {
 			b := acceptReceiptPeer(t, rt)
 
 			send := queueNativeByte(t, f, a)
-			record := &f.conns[a.slot].records[send.slot]
+			record := &f.conns[a.slot].records[send.accepted.slot]
 			pollNativeUntil(t, rt, func() bool { return record.host && record.offset == record.headerLen })
 			posted, claim := *record, p.state.claims[record.charge.slot]
 			var token takt.Token
@@ -857,7 +857,7 @@ func TestReceiptFinalizerSeesReleasedLedger(t *testing.T) {
 		finalized := 0
 		p.options.Finalize = func(*int) {
 			finalized++
-			if p.state.claims[ticket.slot].live || r.phase != 0 || r.charge.owner != nil ||
+			if p.state.claims[ticket.slot].live || r.phase != 0 || r.charge.ledger != nil ||
 				p.state.slots[e.slot].claims != 0 || p.state.used != (Resources{}) || p.state.controlUsed != (Resources{}) {
 				t.Error("finalizer observed outstanding claims or a live receipt")
 			}

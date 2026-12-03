@@ -10,6 +10,13 @@ def returned : Field := %s
 def inputLocal : Field := %s
 def controlLocal : Field := %s
 def residentSlot (_slot : Nat) : Nat := %s
+def outputGeneration (_old : UInt64) : UInt64 := %s
+def messageGeneration (_old : UInt64) : UInt64 := %s
+def inputGeneration (_old : UInt64) : UInt64 := %s
+
+theorem fresh_storage_generations (record message input : UInt64) :
+    outputGeneration record = 0 ∧ messageGeneration message = 0 ∧ inputGeneration input = 0 := by
+  refine ⟨?_, ?_, ?_⟩ <;> rfl
 
 theorem prepare_classes : (inputClass,controlClass) = (false,true) := by decide
 theorem prepare_requests : (inputRequests,controlRequests) = (2,2) := by decide

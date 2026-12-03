@@ -23,7 +23,7 @@ func TestFramedSendKeepsIssuedReceipt(t *testing.T) {
 			c := &f.conns[0]
 			f.options.OnReceipt = nil
 			head := queueNativeByte(t, f, c.endpoint)
-			charge := c.records[head.slot].charge
+			charge := c.records[head.accepted.slot].charge
 			var sibling Receipt
 			if order == "queue before submit" {
 				sibling = queueNativeByte(t, f, c.endpoint)
@@ -31,15 +31,15 @@ func TestFramedSendKeepsIssuedReceipt(t *testing.T) {
 			if err := rt.Poll(); err != nil {
 				t.Fatal(err)
 			}
-			if !c.records[head.slot].host {
+			if !c.records[head.accepted.slot].host {
 				t.Fatal("the submitted SEND must hold the first receipt")
 			}
 			if order == "queue after submit" {
 				sibling = queueNativeByte(t, f, c.endpoint)
 			}
 			r := &c.records[c.head]
-			if c.head != head.slot || r.next != sibling.slot || r.charge != charge ||
-				r.generation != head.generation || !r.host || c.records[sibling.slot].host {
+			if c.head != head.accepted.slot || r.next != sibling.accepted.slot || r.charge != charge ||
+				r.generation != head.accepted.generation || !r.host || c.records[sibling.accepted.slot].host {
 				t.Fatal("appending a sibling changed ownership of the submitted SEND")
 			}
 			if err := head.Return(); err != ErrWouldBlock {
@@ -115,13 +115,13 @@ func TestFramedPublishedSend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r := &c.records[receipt.slot]
+			r := &c.records[receipt.accepted.slot]
 			header := []byte{254, 0x20, 0x09}
 			// Script host outcomes before the first real submission. The peer
 			// will receive exactly the suffix sent by the actual kernel SQEs.
 			credited := 0
 			for _, res := range tc.prefix {
-				if r.host || c.head != receipt.slot {
+				if r.host || c.head != receipt.accepted.slot {
 					t.Fatal("scripted completion needs an idle queue head")
 				}
 				r.host = true

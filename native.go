@@ -197,7 +197,9 @@ func (f *Framed) prepare(e Endpoint) error {
 	for i := range c.free {
 		c.free[i] = i
 	}
+	// Every local storage identity is scoped to the newly admitted endpoint.
 	for i := range c.records {
+		c.records[i].generation = 0
 		c.records[i].next = i + 1
 	}
 	c.records[len(c.records)-1].next = -1
@@ -208,12 +210,14 @@ func (f *Framed) prepare(e Endpoint) error {
 	c.messageFree, c.assembling = 0, -1
 	c.inputErr, c.inputNoticed = nil, false
 	for i := range c.messages {
+		c.messages[i].generation = 0
 		c.messages[i].next = i + 1
 	}
 	if len(c.messages) > 0 {
 		c.messages[len(c.messages)-1].next = -1
 	}
 	for i := range c.inputs {
+		c.inputs[i].generation = 0
 		c.inputs[i].end, c.inputs[i].loans = 0, 0
 	}
 	c.inputEnd, c.outputEnd, c.outputDone, c.settled = false, false, false, false
@@ -323,7 +327,7 @@ func (d Draft) Commit(length int) (Record, error) {
 		r.headerLen, _ = framer.EncodeHeader(r.header[:], uint64(length), nil)
 	}
 	r.phase = frameSealed
-	return Record(d), nil
+	return Record{sealed: d}, nil
 }
 
 // Abort returns an uncommitted draft and all of its charged capacity.
@@ -338,11 +342,11 @@ func (d Draft) Abort() error {
 
 // Record is an immutable provider record. Only successful TrySend transfers
 // ownership; rejected records remain returnable or retryable by the caller.
-type Record Draft
+type Record struct{ sealed Draft }
 
 // Return releases a record that has not been accepted for sending.
 func (r Record) Return() error {
-	d := Draft(r)
+	d := r.sealed
 	c, record := d.lookup(frameSealed)
 	if record == nil {
 		return ErrClosed
@@ -353,7 +357,7 @@ func (r Record) Return() error {
 
 // Receipt identifies one accepted frame. Keep it until both terminal outcome
 // and host release have been observed, then Return it. Copies are aliases.
-type Receipt Draft
+type Receipt struct{ accepted Draft }
 
 // SendResult keeps logical outcome and physical release independent. Done fixes
 // Err. When Done is true, Written counts observed payload bytes, excluding the
@@ -367,7 +371,7 @@ type SendResult struct {
 
 // Observe returns the current receipt state. False denotes a stale handle.
 func (r Receipt) Observe() (SendResult, bool) {
-	d := Draft(r)
+	d := r.accepted
 	if d.owner == nil {
 		return SendResult{}, false
 	}
@@ -385,7 +389,7 @@ func (r Receipt) Observe() (SendResult, bool) {
 // Return reclaims receipt metadata after Done and Released. Until then it
 // returns ErrWouldBlock. It never cancels an operation or waits for the kernel.
 func (r Receipt) Return() error {
-	d := Draft(r)
+	d := r.accepted
 	c, x := d.lookup(frameReceipt)
 	if x == nil {
 		if _, ok := r.Observe(); ok {
@@ -429,7 +433,7 @@ func (f *Framed) returnRecord(c *framedConn, i int) {
 // the record and returns a receipt, even if SQ pressure delays submission.
 // Every error transfers nothing. Records belong to the same endpoint/provider.
 func (f *Framed) TrySend(e Endpoint, record Record) (Receipt, error) {
-	d := Draft(record)
+	d := record.sealed
 	if d.owner != f || d.endpoint != e {
 		return Receipt{}, ErrInvalidParam
 	}
@@ -454,7 +458,7 @@ func (f *Framed) TrySend(e Endpoint, record Record) (Receipt, error) {
 	}
 	c.tail = d.slot
 	// Submission occurs only on the owner pump, after acceptance is observable.
-	return Receipt(d), nil
+	return Receipt{accepted: d}, nil
 }
 
 // InputChunk is a borrowed framer chunk. Retain it when needed across callbacks.
@@ -496,7 +500,7 @@ func (l InputLoan) Data() []byte { return l.chunk.Data }
 
 // Return releases the input loan once, without acquiring queue capacity.
 func (l InputLoan) Return() error {
-	p := l.charge.owner
+	p := l.charge.ledger
 	if p == nil {
 		return ErrClosed
 	}

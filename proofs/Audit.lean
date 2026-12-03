@@ -22,6 +22,7 @@ import Urex.TokenPairing
 import Urex.CallbackAdmission
 import Urex.CancelCapacity
 import Urex.MixedPoll
+import Urex.GrantHistory
 import Urex.QueueWitness
 import Urex.Preparation
 import Urex.OutputIssue
@@ -37,6 +38,10 @@ open Lean Elab Command in
 run_cmd do
   let environment ← getEnv
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
+    `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
+    `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,
+    `Urex.GrantHistory.history_gap, `Urex.GrantHistory.same_continuations,
+    `Urex.GrantHistory.scoped_names, `Urex.GrantHistory.packet_recoveries,
     `Urex.SendOperand.protects_iff, `Urex.SendOperand.observation_iff,
     `Urex.SendOperand.live_footprint, `Urex.SendOperand.frame_count, `Urex.SendOperand.frame_byte,
     `Urex.SendOperand.frame_reads_iff,

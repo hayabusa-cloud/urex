@@ -13,7 +13,9 @@ type Draft struct {
 	generation uint64
 }
 
-type Receipt Draft
+type Record struct{ sealed Draft }
+
+type Receipt struct{ accepted Draft }
 
 type Endpoint struct {
 	owner      *policyState
@@ -154,7 +156,7 @@ func (d Draft) Abort() error {
 }
 
 func (r Record) Return() error {
-	d := Draft(r)
+	d := r.sealed
 	c, record := d.lookup(frameSealed)
 	if record == nil {
 		return ErrClosed
@@ -164,7 +166,7 @@ func (r Record) Return() error {
 }
 
 func (r Receipt) Observe() (SendResult, bool) {
-	d := Draft(r)
+	d := r.accepted
 	if d.owner == nil {
 		return SendResult{}, false
 	}
@@ -180,7 +182,7 @@ func (r Receipt) Observe() (SendResult, bool) {
 }
 
 func (r Receipt) Return() error {
-	d := Draft(r)
+	d := r.accepted
 	c, x := d.lookup(returnPhase)
 	if x == nil {
 		if _, ok := r.Observe(); ok {
@@ -195,7 +197,7 @@ func (r Receipt) Return() error {
 }
 
 type Reservation struct {
-	owner      *policyState
+	ledger     *policyState
 	slot       int
 	generation uint64
 }
@@ -285,11 +287,11 @@ func (p *policyState) reserve(e Endpoint, amount Resources, control bool) (Reser
 	c.endpoint, c.amount, c.live = e, amount, true
 	*used = used.add(amount)
 	s.claims++
-	return Reservation{owner: p, slot: i, generation: c.generation}, nil
+	return Reservation{ledger: p, slot: i, generation: c.generation}, nil
 }
 
 func (r Reservation) Return() error {
-	p := r.owner
+	p := r.ledger
 	if p == nil {
 		return ErrClosed
 	}

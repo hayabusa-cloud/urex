@@ -57,7 +57,7 @@ func callbackSource(decls map[string]ast.Node) (string, error) {
 		{"*ByteStream.deliver", "InputChunk", "block", "c.active", "active", "0", "0"},
 		{"*ByteStream.deliver", "InputChunk", "generation", "b.generation", "generation active", "0", "0"},
 		{"InputChunk.Retain", "InputLoan", "charge", "charge", "charge",
-			"Reservation{owner: charge.owner, slot: charge.slot}", "{charge with generation := 0}"},
+			"Reservation{ledger: charge.ledger, slot: charge.slot}", "{charge with generation := 0}"},
 		{"*Framed.inputBuffer", "inputBinding", "offset", "b.end", "endOf", "0", "0"},
 	} {
 		fn, ok := decls[site.method].(*ast.FuncDecl)
@@ -145,9 +145,13 @@ func retirementSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	issued, err := receiveSite(notify, func(c *ast.CompositeLit) bool { return c.Type != nil && syntax(c.Type) == "Receipt" })
-	if err != nil || len(issued.Elts) != 4 {
-		return "", fmt.Errorf("missing receipt issued by notify")
+	field, err := callbackField(notify, "Receipt", "accepted")
+	if err != nil {
+		return "", err
+	}
+	issued, ok := (*field).(*ast.CompositeLit)
+	if !ok || issued.Type == nil || syntax(issued.Type) != "Draft" || len(issued.Elts) != 4 {
+		return "", fmt.Errorf("missing accepted draft identity in receipt issued by notify")
 	}
 	slot, err := callbackOperand(&issued.Elts[2], "i", "id", "0", "fun _ => 0")
 	if err != nil {
