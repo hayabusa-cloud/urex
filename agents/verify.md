@@ -38,6 +38,8 @@ Run package checks from the module root on a [supported target](../README.md#ins
 
 The [CI workflow](../.github/workflows/ci.yml) defines native runs, cross-builds, coverage, and proof checks. When changing test selection, verify that each required regression runs and that a skipped native case fails the job. For a claim about a whole target, run the full suite there with the declared dependencies. A published result covers the target and cases exercised.
 
+Keep the raw verifier output directory private. A shared report can state which checks completed, their bounds and their outcomes. [Verifier output](../spec/README.md#run-the-verifier)
+
 ## Runtime Cost
 
 Measure construction, first use on provisioned state, and reuse separately. Include fragmentation, backpressure, cancellation, and shutdown when they are part of the path. Match checks, copies, queue bounds, and middleware order in the direct baseline. Inspect generated code, escapes, allocations, retained memory, indirect calls, and synchronization. `Runtime.Send` copies accepted data and `LoopBackend` can box a completion. [Allocation checks](notes/verification-boundary.md#native-regression-tests)

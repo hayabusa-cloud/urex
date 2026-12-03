@@ -28,6 +28,32 @@ func TestControlProgram(t *testing.T) {
 	}
 }
 
+func TestControlRejection(t *testing.T) {
+	const path = "Draft.lean"
+	const proof = "Draft.lean:11:7: error: Tactic `decide` proved that the proposition\n  extent 8193 1 = 1\nis false"
+	for _, tc := range []struct {
+		name, log string
+		exit      int
+		want      bool
+	}{
+		{"target", proof, 1, true},
+		{"other theorem", strings.Replace(proof, ":11:", ":12:", 1), 1, false},
+		{"other file", strings.Replace(proof, path, "Other.lean", 1), 1, false},
+		{"recursion limit", "Draft.lean:10:7: error: maximum recursion depth has been reached", 1, false},
+		{"resource limit and proof elsewhere", "Draft.lean:10:7: error: maximum recursion depth has been reached\nDraft.lean:9:3: error: unsolved goals", 1, false},
+		{"quoted error in info", "Draft.lean:11:7: info: example: error: unsolved goals\nDraft.lean:12:7: error: unsolved goals", 1, false},
+		{"warning as error", "Draft.lean:11:7: error: This simp argument is unused:", 1, false},
+		{"successful exit", proof, 0, false},
+		{"interrupted", proof, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rejectsControl(path, 10, 11, tc.exit, tc.log); got != tc.want {
+				t.Fatalf("rejectsControl = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReceiptSource(t *testing.T) {
 	const guard = "if !x.result.Done || !x.result.Released {\n\t\treturn ErrWouldBlock\n\t}"
 	const reclaim = guard + "\n\td.owner.returnRecord(c, d.slot)"

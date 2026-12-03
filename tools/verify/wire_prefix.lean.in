@@ -25,6 +25,7 @@ theorem view_phase : viewPhase = .draft := by decide
 theorem valid_segment (found : Bool) (k : Int) (count : Nat) :
     refuses found k count = false ↔ found = true ∧ 0 ≤ k ∧ k.toNat < count := by
   cases found <;> simp [refuses] <;> omega
+theorem one_byte_tail : segmentSize 8193 1 = 1 := by decide
 theorem view_extent : segmentSize = DraftView.extent := by rfl
 theorem view_length (n : Nat) : sliceLength n = n := by rfl
 theorem view_capacity (n : Nat) : sliceCapacity n = n := by rfl

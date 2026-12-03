@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,6 +58,7 @@ var cases = []checkCase{
 
 type checkerResult struct {
 	Status              string
+	Error               string
 	Complete            bool
 	States, Transitions int
 	Checked             []string
@@ -64,6 +66,11 @@ type checkerResult struct {
 		Property, Kind string
 		Stem, Cycle    []json.RawMessage
 	}
+}
+
+func (r checkerResult) hitStateLimit(code, limit int) bool {
+	return code == 2 && r.Status == "not_checked" && !r.Complete &&
+		r.States == limit && r.Error == fmt.Sprintf("state bound %d exhausted", limit)
 }
 
 type evidence struct {
@@ -257,12 +264,14 @@ func main() {
 		fmt.Println(fixture.Name + ": accepted")
 	}
 	// An incomplete run must never be interpreted as successful verification.
-	b, stderr, code = run(*out, checker, "-max-states", "1", "-config", filepath.Join(*spec, "Safety.cfg"), filepath.Join(*spec, "Lifetime.tla"))
+	const limit = 1
+	b, _, code = run(*out, checker, "-max-states", strconv.Itoa(limit), "-config", filepath.Join(*spec, "Safety.cfg"), filepath.Join(*spec, "Lifetime.tla"))
 	must(os.WriteFile(filepath.Join(*out, "limit.json"), b, 0600))
 	var limited checkerResult
 	must(json.Unmarshal(b, &limited))
-	if code != 2 || limited.Status != "not_checked" {
-		panic("limit control failed: " + string(stderr))
+	if !limited.hitStateLimit(code, limit) {
+		panic(fmt.Errorf("limit control: expected bound %d exhausted; exit %d, status %q, complete %t, states %d",
+			limit, code, limited.Status, limited.Complete, limited.States))
 	}
 	fmt.Println("limit control: accepted")
 }

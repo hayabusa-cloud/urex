@@ -11,9 +11,9 @@ output=$(mktemp -d)
 GOWORK=off go -C tools/verify run . -tempo "$TEMPO_SRC" -out "$output/run"
 ```
 
-The output directory passed to `-out` must be new. The verifier checks the urex proofs and selected Go source, explores the finite models, and checks a Lean certificate for each positive configuration. `results.json` grows as configurations finish. A successful command also checks the deliberately incomplete run in `limit.json`. [Verifier](../tools/verify/main.go)
+The output directory passed to `-out` must be new. The verifier checks the urex proofs and selected Go source, explores the finite models, and checks a Lean certificate for each positive configuration. It records completed configurations in `results.json` and the deliberately incomplete `Safety` run in `limit.json`. [Verifier](../tools/verify/main.go)
 
-Keep the output outside the source trees and private. `inputs.json` inventories filenames and hashes, including non-hidden untracked files under the selected roots. `profile.json` records absolute source paths. Use `-source`, `-spec` and `-proofs` to select alternative inputs and keep them stable during the run.
+Keep the output outside the source trees and private. `inputs.json` inventories filenames and hashes, including non-hidden untracked files under the selected roots. `profile.json` records absolute source paths. Use `-source`, `-spec` and `-proofs` to select alternative inputs and keep them stable during the run. After the verifier succeeds, CI creates a separate `results.json` containing only the name, status, state count and transition count for each configuration.
 
 ## Finite models and expected results
 
@@ -45,7 +45,7 @@ The following configurations succeed as verifier fixtures when the checker produ
 | `ReorderedGuard` | Safety · `OrderedGuard` | Observing the guard after the claim changes its value. |
 | `BlockingExport` | Liveness · `CleanupIndependent` | Each time the queue fills, retirement becomes disabled. Weak fairness allows this cycle to repeat indefinitely. |
 
-The verifier requires complete exploration and the exact property set for each positive configuration. For each expected violation it checks the property, kind and witness. A separate run of `Safety` with `-max-states 1` must exit with code 2 and report `not_checked`. [Fixture definitions and acceptance checks](../tools/verify/main.go)
+The verifier requires complete exploration and the exact property set for each positive configuration. For each expected violation it checks the property, kind and witness. A separate run of `Safety` with `-max-states 1` must reach one state, report that bound exhausted with exploration incomplete, and exit with code 2. [Fixture definitions and acceptance checks](../tools/verify/main.go)
 
 ### Bounds and progress assumptions
 
@@ -67,7 +67,7 @@ The Go adapters exercise refusal, both completion orders and all 24 orders of ta
 
 ## What the Go source checks establish
 
-The verifier resolves selected methods and operands in the Go packages used for the build and translates those decisions into Lean obligations. `ReceiptSource.lean` contains the generated declarations. `receipt-lean.txt` records their check. The proof guide gives the precise hypotheses for each translation. [Source verification](../tools/verify) · [Proof guide](../proofs/README.md)
+The verifier resolves selected methods and operands in the Go packages used for the build and translates those decisions into Lean obligations. `ReceiptSource.lean` contains the generated declarations. `receipt-lean.txt` records their check. For each source mutation, the changed Go package must compile and Lean must report a proof failure at the named theorem. The proof guide gives the hypotheses for each translation. [Source verification](../tools/verify) · [Proof guide](../proofs/README.md)
 
 ### Admission, identity and retained input
 

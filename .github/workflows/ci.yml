@@ -75,12 +75,12 @@ jobs:
           sh proofs/run.sh
           sh .verification-tempo/proofs/run.sh
           go -C tools/verify run . -tempo "$GITHUB_WORKSPACE/.verification-tempo" -out "$RUNNER_TEMP/urex-proof-evidence"
+          jq 'map({Name, Status, States, Transitions})' "$RUNNER_TEMP/urex-proof-evidence/results.json" > "$RUNNER_TEMP/results.json"
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
         with:
           name: urex-proof-evidence
-          path: ${{ runner.temp }}/urex-proof-evidence/
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/results.json
+          if-no-files-found: error
 
   build-native:
     name: Compile ${{ matrix.target.arch }} (${{ matrix.go-version }})

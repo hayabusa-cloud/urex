@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -110,7 +111,7 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"PayloadOrdinal", "native_runtime.go", "c.blocks[r.blocks[block]][off%8192", "c.blocks[block][off%8192", "send_block"},
 		{"DraftOrdinal", "native.go", "c.blocks[r.blocks[segment]][:n:n]", "c.blocks[segment][:n:n]", "draft_block"},
 		{"DraftBlockCapacity", "native.go", "c.blocks[r.blocks[segment]][:n:n]", "c.blocks[r.blocks[segment]][:n]", "view_capacity"},
-		{"DraftShortStride", "native.go", "min(8192, r.size-segment*8192)", "min(8192, r.size-segment*4096)", "view_extent"},
+		{"DraftShortStride", "native.go", "min(8192, r.size-segment*8192)", "min(8192, r.size-segment*4096)", "one_byte_tail"},
 		{"DraftNegativeSegment", "native.go", "r == nil || segment < 0 || segment >= r.count", "r == nil || segment >= r.count", "valid_segment"},
 		{"DraftStoredSize", "native.go", "frameDraft, n, size, 0, 0, -1", "frameDraft, n, n, 0, 0, -1", "borrowed_size"},
 		{"DraftRoundedDown", "native.go", "n := (size + 8191) / 8192", "n := size / 8192", "borrowed_count"},
@@ -366,19 +367,38 @@ func checkReceiptControl(source, proofs, out string, hashes map[string]string, c
 	stdout, stderr, exit := run(proofs, "sh", "./run.sh", "lake", "env", "lean", "-DwarningAsError=true", path)
 	log := append(stdout, stderr...)
 	must(os.WriteFile(filepath.Join(out, c.name+"-lean.txt"), log, 0600))
-	found := false
+	if !rejectsControl(path, first, last, exit, string(log)) {
+		panic("expected Lean proof failure at " + c.verdict + " in " + c.name)
+	}
+	fmt.Printf("%s: expected Lean rejection of %s\n", c.name, c.verdict)
+}
+
+// Match proof diagnostics from the pinned Lean toolchain at the named theorem.
+func rejectsControl(path string, first, last, exit int, log string) bool {
+	if exit != 1 {
+		return false
+	}
 	for line := first; line <= last; line++ {
 		prefix := fmt.Sprintf("%s:%d:", path, line)
-		for row := range strings.Lines(string(log)) {
-			if strings.HasPrefix(row, prefix) && strings.Contains(row, ": error:") {
-				found = true
+		for row := range strings.Lines(log) {
+			if !strings.HasPrefix(row, prefix) {
+				continue
+			}
+			column, message, ok := strings.Cut(row[len(prefix):], ": error: ")
+			if !ok {
+				continue
+			}
+			if _, err := strconv.ParseUint(column, 10, 64); err != nil {
+				continue
+			}
+			switch strings.TrimSpace(message) {
+			case "Tactic `decide` proved that the proposition", "Tactic `rfl` failed: The left-hand side",
+				"unsolved goals", "omega could not prove the goal:", "Application type mismatch: The argument":
+				return true
 			}
 		}
 	}
-	if exit == 0 || !found {
-		panic("expected Lean rejection of " + c.verdict + " in " + c.name)
-	}
-	fmt.Printf("%s: expected Lean rejection of %s\n", c.name, c.verdict)
+	return false
 }
 
 // Go prohibits overlays inside the module cache. Compile urex with a private

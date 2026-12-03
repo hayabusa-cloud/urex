@@ -15,6 +15,26 @@ import (
 	"testing"
 )
 
+func TestStateLimitControl(t *testing.T) {
+	const limit = 1
+	valid := checkerResult{Status: "not_checked", States: limit, Error: "state bound 1 exhausted"}
+	if !valid.hitStateLimit(2, limit) {
+		t.Fatal("rejected the expected state limit")
+	}
+	complete, wrongError, wrongCount := valid, valid, valid
+	complete.Complete = true
+	wrongError.Error = "step bound exhausted"
+	wrongCount.States = 0
+	for _, other := range []checkerResult{complete, wrongError, wrongCount} {
+		if other.hitStateLimit(2, limit) {
+			t.Fatalf("accepted a different checker result: %+v", other)
+		}
+	}
+	if valid.hitStateLimit(0, limit) || valid.hitStateLimit(2, limit+1) {
+		t.Fatal("accepted a different exit code or state limit")
+	}
+}
+
 func TestAcceptRequiredProperties(t *testing.T) {
 	for _, fixture := range cases {
 		if fixture.Violation != "" {

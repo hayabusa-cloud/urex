@@ -204,7 +204,7 @@ run_cmd do
   let mut count : Nat := 0
   for (theoremName, info) in environment.constants.toList do
     if (environment.getModuleIdxFor? theoremName).any
-        (fun index => (`Urex).isPrefixOf environment.header.moduleNames[index]!) then
+        (fun index => (`Urex).isPrefixOf environment.header.modules[index]!.module) then
       if let .axiomInfo _ := info then
         throwError "Local axiom: {theoremName}"
       if info.isTheorem then
