@@ -28,12 +28,13 @@ type DatagramPath struct {
 	ECN       uint8
 }
 
-// DatagramInfo preserves receive metadata. Local is the incoming packet's
-// destination. For a unicast reply to a broadcast or multicast packet, keep
-// Peer and Interface and leave the outgoing Local unset to select a source.
-// ObservedAt records when the owner observed the CQE. LocalKnown and ECNKnown
-// distinguish absent control data from zero-valued facts. Truncated means
-// payload bytes were discarded. ControlTruncated means ancillary data was lost.
+// DatagramInfo describes a received packet. A complete packet-info message or a
+// concrete bind identifies the destination in Local and sets LocalKnown. ECNKnown
+// records receipt of the ECN bits, including zero. For a unicast reply to a
+// broadcast or multicast packet, keep Peer and Interface and leave Local unset.
+// ObservedAt records when the owner observed the CQE. Truncated reports discarded
+// payload bytes. ControlTruncated reports lost ancillary data. Fields from
+// complete control messages remain available.
 type DatagramInfo struct {
 	DatagramPath
 	ObservedAt                  time.Time
@@ -160,8 +161,8 @@ func (p *Datagrams) bindRuntime(r *Runtime) {
 	r.datagrams = append(r.datagrams, p)
 }
 
-// LocalAddr returns the bound socket address. Received destination addresses
-// for wildcard sockets are carried by PacketView.Info instead.
+// LocalAddr returns the bound socket address, including the numeric interface
+// zone on a scoped IPv6 bind. See [DatagramInfo] for a packet's destination.
 func (p *Datagrams) LocalAddr() netip.AddrPort { return p.local }
 
 // Close rejects further admission and requests retirement. Continue Runtime

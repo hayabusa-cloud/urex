@@ -367,7 +367,6 @@ func TestDatagramsAcceptProvisionedBinding(t *testing.T) {
 func TestDatagramWirePathAndAbsentControl(t *testing.T) {
 	p := packetState(t)
 	p.ipv6 = true
-	p.local = netip.MustParseAddrPort("[::]:9000")
 	peer := netip.MustParseAddrPort("[::ffff:127.0.0.1]:80")
 	for _, invalid := range []string{"[::ffff:0.0.0.0]:80", "[::ffff:127.0.0.1%lo]:80"} {
 		if p.validPath(DatagramPath{Peer: netip.MustParseAddrPort(invalid)}) {
@@ -383,12 +382,57 @@ func TestDatagramWirePathAndAbsentControl(t *testing.T) {
 			t.Fatalf("path %+v: %v", path, got)
 		}
 	}
-	var b packetBuffer
-	for _, flags := range []int32{0, zcall.MSG_CTRUNC} {
-		b.msg.Flags = flags
-		info := p.metadata(&b, time.Time{})
-		if info.ECNKnown || info.ControlTruncated != (flags != 0) {
-			t.Fatal(info)
+	for _, tc := range []struct{ bind, want string }{
+		{"0.0.0.0", ""}, {"::", ""}, {"::ffff:0.0.0.0", ""},
+		{"127.0.0.1", "127.0.0.1"}, {"::ffff:127.0.0.1", "::ffff:127.0.0.1"},
+		{"fe80::1%3", "fe80::1"},
+	} {
+		p.local = netip.AddrPortFrom(netip.MustParseAddr(tc.bind), 9000)
+		var want netip.Addr
+		if tc.want != "" {
+			want = netip.MustParseAddr(tc.want)
 		}
+		for _, flags := range []int32{0, zcall.MSG_CTRUNC} {
+			var b packetBuffer
+			b.msg.Flags = flags
+			info := p.metadata(&b, time.Time{})
+			if info.LocalKnown != want.IsValid() || info.Local != want || info.ECNKnown || info.ControlTruncated != (flags != 0) {
+				t.Errorf("bind %s, flags %d: %+v", tc.bind, flags, info)
+			}
+		}
+	}
+}
+
+func TestDatagramDestinationWithTruncatedControl(t *testing.T) {
+	p := packetState(t)
+	p.local = netip.MustParseAddrPort("[::ffff:0.0.0.0]:9000")
+	var b packetBuffer
+	b.msg.Flags = zcall.MSG_CTRUNC
+	for _, ip := range [][4]byte{{127, 0, 0, 1}, {127, 0, 0, 2}} {
+		data := b.cmsg(0, zcall.IPPROTO_IP, packetIPInfo, 12)
+		copy(data[8:], ip[:])
+		b.msg.Controllen = 28
+		got := p.metadata(&b, time.Time{})
+		if !got.ControlTruncated || !got.LocalKnown || got.Local != netip.AddrFrom4(ip) {
+			t.Fatalf("complete packet info for %v: %+v", ip, got)
+		}
+		b.msg.Controllen--
+		got = p.metadata(&b, time.Time{})
+		if !got.ControlTruncated || got.LocalKnown || got.Local.IsValid() {
+			t.Fatalf("incomplete packet info for %v: %+v", ip, got)
+		}
+	}
+}
+
+func TestDatagramScopedPeerWithoutControl(t *testing.T) {
+	p := packetState(t)
+	p.local = netip.MustParseAddrPort("[fe80::1%3]:9000")
+	peer := netip.MustParseAddrPort("[fe80::2]:8000")
+	var b packetBuffer
+	b.send(0, DatagramPath{Peer: peer, Interface: 3})
+	b.msg.Controllen = 0
+	info := p.metadata(&b, time.Time{})
+	if info.Peer != peer || info.Interface != 3 || !info.LocalKnown || info.Local != netip.MustParseAddr("fe80::1") {
+		t.Fatal(info)
 	}
 }

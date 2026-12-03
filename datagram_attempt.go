@@ -37,8 +37,10 @@ type PacketAttemptResult struct {
 // Requires DatagramOptions.Attempts. Success consumes packet; any error retains
 // it and publishes nothing. One TX target is admitted at a time, including its
 // referencing cancellation. EAGAIN, EINTR and short results terminate the attempt;
-// the host never resubmits it. After ErrWouldBlock, register WaitWritable with
-// PacketWaitSubmit and park the producer until notification.
+// the host never resubmits it. After EAGAIN, use [PacketAttempt.Recover] to
+// reclaim the packet and offer it again when the protocol permits. To park until
+// writability and submission capacity return, register [PacketWaitSubmit] with
+// [Datagrams.WaitWritable].
 func (p *Datagrams) TrySubmit(packet Packet) (PacketAttempt, error) {
 	d := packet.sealed
 	if !p.options.Attempts || d.owner != p {
@@ -48,7 +50,7 @@ func (p *Datagrams) TrySubmit(packet Packet) (PacketAttempt, error) {
 	if r == nil || p.closing || p.runtime.isStopping() {
 		return PacketAttempt{}, ErrClosed
 	}
-	if p.txToken != 0 || p.txCancel != 0 || p.txPoll {
+	if p.txToken != 0 || p.txCancel != 0 {
 		return PacketAttempt{}, ErrWouldBlock
 	}
 	r.buffer.send(r.length, r.path)
@@ -60,7 +62,7 @@ func (p *Datagrams) TrySubmit(packet Packet) (PacketAttempt, error) {
 	r.phase, r.next = packetAttemptLive, -1
 	r.result, r.targetErr, r.publishedAt = DatagramResult{}, nil, now
 	p.head, p.tail, p.txToken = d.slot, d.slot, tok
-	p.txCancelWanted, p.txCancelRequested = false, false
+	p.txPoll, p.txCancelWanted, p.txCancelRequested = false, false, false
 	p.remember(tok, packetSend)
 	return PacketAttempt{published: d}, nil
 }

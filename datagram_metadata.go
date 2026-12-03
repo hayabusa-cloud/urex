@@ -9,6 +9,7 @@ package urex
 import (
 	"encoding/binary"
 	"net/netip"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -82,9 +83,12 @@ func (p *Datagrams) BindFD(fd int32) error {
 	if errno := zcall.Getsockname(uintptr(fd), unsafe.Pointer(&address), unsafe.Pointer(&length)); errno != 0 {
 		return zcall.Errno(errno)
 	}
-	local := packetAddress(&address, length)
+	local, scope := packetAddress(&address, length)
 	if !local.IsValid() || local.Port() == 0 {
 		return ErrInvalidParam
+	}
+	if scope != 0 {
+		local = netip.AddrPortFrom(local.Addr().WithZone(strconv.FormatUint(uint64(scope), 10)), local.Port())
 	}
 	family := int(address.Addr.Family)
 	if err := f.SetNonblock(true); err != nil {
@@ -121,24 +125,24 @@ func enablePacketMetadata(fd int32, level, info, ecn int) error {
 	return nil
 }
 
-func packetAddress(raw *sock.RawSockaddrAny, length uint32) netip.AddrPort {
+func packetAddress(raw *sock.RawSockaddrAny, length uint32) (netip.AddrPort, uint32) {
 	switch raw.Addr.Family {
 	case sock.AF_INET:
 		if length < uint32(unsafe.Sizeof(sock.RawSockaddrInet4{})) {
-			return netip.AddrPort{}
+			return netip.AddrPort{}, 0
 		}
 		a := (*sock.RawSockaddrInet4)(unsafe.Pointer(raw))
 		port := binary.BigEndian.Uint16(unsafe.Slice((*byte)(unsafe.Pointer(&a.Port)), 2))
-		return netip.AddrPortFrom(netip.AddrFrom4(a.Addr), port)
+		return netip.AddrPortFrom(netip.AddrFrom4(a.Addr), port), 0
 	case sock.AF_INET6:
 		if length < uint32(unsafe.Sizeof(sock.RawSockaddrInet6{})) {
-			return netip.AddrPort{}
+			return netip.AddrPort{}, 0
 		}
 		a := (*sock.RawSockaddrInet6)(unsafe.Pointer(raw))
 		port := binary.BigEndian.Uint16(unsafe.Slice((*byte)(unsafe.Pointer(&a.Port)), 2))
-		return netip.AddrPortFrom(netip.AddrFrom16(a.Addr), port)
+		return netip.AddrPortFrom(netip.AddrFrom16(a.Addr), port), a.ScopeID
 	}
-	return netip.AddrPort{}
+	return netip.AddrPort{}, 0
 }
 
 func (p *Datagrams) validPath(path DatagramPath) bool {
@@ -214,13 +218,11 @@ func (b *packetBuffer) cmsg(offset, level, typ, size int) []byte {
 }
 
 func (p *Datagrams) metadata(b *packetBuffer, now time.Time) DatagramInfo {
-	info := DatagramInfo{DatagramPath: DatagramPath{Peer: packetAddress(&b.address, b.msg.Namelen)},
+	peer, scope := packetAddress(&b.address, b.msg.Namelen)
+	info := DatagramInfo{DatagramPath: DatagramPath{Peer: peer, Interface: scope},
 		ObservedAt: now, Truncated: b.msg.Flags&zcall.MSG_TRUNC != 0, ControlTruncated: b.msg.Flags&zcall.MSG_CTRUNC != 0}
-	if b.address.Addr.Family == sock.AF_INET6 && b.msg.Namelen >= uint32(unsafe.Sizeof(sock.RawSockaddrInet6{})) {
-		info.Interface = (*sock.RawSockaddrInet6)(unsafe.Pointer(&b.address)).ScopeID
-	}
-	if !p.local.Addr().IsUnspecified() {
-		info.Local, info.LocalKnown = p.local.Addr(), true
+	if local := p.local.Addr().WithZone(""); local.IsValid() && !local.Unmap().IsUnspecified() {
+		info.Local, info.LocalKnown = local, true
 	}
 	control := b.control[:min(b.msg.Controllen, uint64(len(b.control)))]
 	for len(control) >= 16 {

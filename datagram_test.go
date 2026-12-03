@@ -20,6 +20,35 @@ import (
 	"code.hybscloud.com/uring"
 )
 
+func TestDatagramBoundIPv6Scope(t *testing.T) {
+	loop, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := urex.NewDatagrams(urex.DatagramOptions{Receives: 1, Records: 1, MaxPacket: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyRuntime(t, nil, p.Middleware()(urex.NoopHandler{}), false)
+	s, err := sock.NewNetUDPSocket(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link-local multicast bind carries a real scope even on loopback.
+	ip := netip.MustParseAddr("ff02::1")
+	if err := s.Bind(sock.NewSockaddrInet6(ip.As16(), 0, uint32(loop.Index))); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if err := p.BindFD(int32(s.FD().Raw())); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if got := p.LocalAddr(); got.Addr() != ip.WithZone(strconv.Itoa(loop.Index)) || got.Port() == 0 {
+		t.Fatalf("LocalAddr() = %v, want %v with zone %d and a bound port", got, ip, loop.Index)
+	}
+}
+
 func packetFixture(t testing.TB, network string, o urex.DatagramOptions, middleware ...urex.Middleware) (*urex.Runtime, *urex.Datagrams, *net.UDPConn, *net.UDPAddr) {
 	t.Helper()
 	p, err := urex.NewDatagrams(o)

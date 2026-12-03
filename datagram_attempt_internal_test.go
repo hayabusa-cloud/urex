@@ -69,6 +69,82 @@ func TestPacketAttemptCanceledLateProgress(t *testing.T) {
 	}
 }
 
+func TestPacketAttemptRetryWithoutWait(t *testing.T) {
+	for _, closeEarly := range []bool{false, true} {
+		name := "deliver"
+		if closeEarly {
+			name = "close-before-completion"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newPacketWireHarness(t, true)
+			p := h.host
+			p.options.OnWritable, p.options.OnAttempt = nil, nil
+			var received bool
+			p.options.OnPacket = func(v PacketView) { received = string(v.Bytes()) == "retry" }
+			d, err := p.Borrow(5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			copy(d.Bytes(), "retry")
+			packet, err := d.Commit(5, DatagramPath{Peer: p.LocalAddr()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Model the first target at completion so the retry is the only send on the wire.
+			first := PacketAttempt{published: packet.sealed}
+			p.records[d.slot].phase = packetAttemptLive
+			p.head, p.tail, p.txToken = d.slot, d.slot, 1
+			p.complete(packetSend, &uring.ExtCQE{Res: -int32(zcall.EAGAIN)})
+			s, ok := first.Observe()
+			if !ok || !s.Done || !s.Released || s.Err != ErrWouldBlock || s.TargetErr != zcall.Errno(zcall.EAGAIN) || s.Written != 0 {
+				t.Fatalf("first send: %+v", s)
+			}
+			packet, err = first.Recover()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.pumpAttempts() || p.txToken != 0 {
+				t.Fatal("idle owner published TX without a producer")
+			}
+			spare := h.rt.ring.ExtSQE()
+			if spare == nil {
+				t.Fatal("expected one available request context")
+			}
+			holdSpareContexts(t, h.rt.backend)
+			_, err = p.TrySubmit(packet)
+			h.rt.ring.PutExtSQE(spare)
+			if err != ErrWouldBlock || !p.txPoll {
+				_ = packet.Return()
+				t.Fatalf("refused offer lost the packet or readiness evidence: %v", err)
+			}
+			a, err := p.TrySubmit(packet)
+			if err != nil {
+				_ = packet.Return()
+				t.Fatalf("fresh offer after EAGAIN: %v", err)
+			}
+			if closeEarly {
+				p.Close()
+				p.pump() // Service close while the send CQE is still unobserved.
+				s, _ := a.Observe()
+				if !s.Done || s.Err != ErrClosed || s.Released {
+					t.Fatalf("close before target completion: %+v", s)
+				}
+			}
+			pollNativeUntil(t, h.rt, func() bool {
+				s, _ := a.Observe()
+				return s.Released && (closeEarly || received)
+			})
+			s, ok = a.Observe()
+			if !ok || !s.Done || !s.Released || (!closeEarly && (s.Err != nil || s.TargetErr != nil || s.Written != 5)) {
+				t.Fatalf("retried target: %+v", s)
+			}
+			if err := a.Return(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPacketAttemptTargetCancelIdentityOrders(t *testing.T) {
 	for _, cancelFirst := range []bool{false, true} {
 		p, a := attemptState(t)

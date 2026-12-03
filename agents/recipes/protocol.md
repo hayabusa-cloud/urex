@@ -29,9 +29,9 @@ On IPv4 and dual-stack UDP sockets, `PacketDraft.Commit` accepts either spelling
 
 In queued mode, each host reserves a separate transmit context for its FIFO head. After `EAGAIN`, the owner uses that context to wait for writability before retrying the packet. Explicit send attempts need an ordinary request context. [Datagram service](../../datagram_runtime.go) · [Attempt admission](../../datagram_attempt.go)
 
-If `TrySubmit` returns `ErrWouldBlock`, the caller still owns the sealed packet. Register `WaitWritable(PacketWaitSubmit)` and park only after registration succeeds. Retry when `OnWritable` reports nil. Capacity can change before the retry. If `Borrow` exhausted the packet records, use `PacketWaitStorage`. [Producer waits](../../datagram_attempt.go)
+If `TrySubmit` returns `ErrWouldBlock`, the caller still owns the sealed packet. To park, register `WaitWritable(PacketWaitSubmit)` and suspend the producer once registration succeeds. Retry when `OnWritable` reports nil. Capacity can change before the retry. If `Borrow` exhausted the packet records, use `PacketWaitStorage`. [Producer waits](../../datagram_attempt.go)
 
-An accepted attempt can also report `ErrWouldBlock` when its target completes with `EAGAIN`. Once `Released` is true, inspect `Written` and `TargetErr`, including after cancellation. Call `Return` to free the slot or `Recover` to regain the sealed packet. Recheck path and protocol eligibility before retransmitting. [Packet ownership](../notes/decisions.md#when-can-send-storage-be-reused)
+An accepted attempt can also report `ErrWouldBlock` when its target completes with `EAGAIN`. Once `Released` is true, inspect `Written` and `TargetErr`, including after cancellation. Call `Return` to free the slot or `Recover` to regain the sealed packet. A producer running on a protocol event can recheck eligibility and call `TrySubmit` directly. Register a submission wait if the producer will park for writability. [Packet ownership](../notes/decisions.md#when-can-send-storage-be-reused)
 
 ## Peer workflows
 
