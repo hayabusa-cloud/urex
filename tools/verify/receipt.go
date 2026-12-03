@@ -299,7 +299,7 @@ import Urex.Preparation
 import Urex.OutputIssue
 import Urex.WirePrefix
 import Urex.SendOperand
-import Urex.Residency
+import Urex.DirectionalAdmission
 import Urex.Packing
 
 namespace Urex.Receipt.Source

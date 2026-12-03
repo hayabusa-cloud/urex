@@ -10,11 +10,40 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
 	"code.hybscloud.com/uring"
 )
+
+func TestPolicyDirectionsShareResidentCapacity(t *testing.T) {
+	probe := func(residents int, outbound []bool) []bool {
+		t.Helper()
+		p, err := NewPolicy(PolicyOptions[int]{Residents: residents, Inbound: 1, Outbound: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var accepted []bool
+		for _, direction := range outbound {
+			_, err := p.admit(Admission{Outbound: direction})
+			if err != nil && err != ErrWouldBlock {
+				t.Fatal(err)
+			}
+			accepted = append(accepted, err == nil)
+		}
+		return accepted
+	}
+	for _, first := range []bool{false, true} {
+		for _, second := range []bool{first, !first} {
+			ds := []bool{first, second}
+			few, spare := probe(1, ds), probe(2, ds)
+			if !slices.Equal(few, []bool{true, false}) || !slices.Equal(spare, []bool{true, first != second}) {
+				t.Fatalf("outbound %v: one resident %v, two residents %v", ds, few, spare)
+			}
+		}
+	}
+}
 
 // Supply the earlier of two monotonic observations to the send guard. The
 // subsequent submission check reads the real clock after the fixed deadline.

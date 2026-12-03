@@ -91,6 +91,35 @@ func lifeTransitions(fn *ast.FuncDecl) (string, error) {
 	return strings.Join(rows, "\n"), nil
 }
 
+func admissionDirection(admit *ast.FuncDecl, first string) (string, error) {
+	branch, err := receiveSite(admit, func(g *ast.IfStmt) bool {
+		return len(g.Body.List) == 1 && syntax(g.Body.List[0]) == first
+	})
+	if err != nil {
+		return "", err
+	}
+	return callbackOperand(&branch.Cond, "a.Outbound", "d", "!a.Outbound", "!d")
+}
+
+// Extract the two lifecycle calls after rejection. Normalize their order only
+// for the declaration digest, after recording which call executes first.
+func rollbackEvents(fn *ast.FuncDecl) (string, error) {
+	if fn == nil || fn.Body == nil || len(fn.Body.List) != 3 || syntax(fn.Body.List[0]) != "p.reject(e)" {
+		return "", fmt.Errorf("unsupported resident rollback")
+	}
+	body := fn.Body.List
+	first, last := syntax(body[1]), syntax(body[2])
+	switch {
+	case first == "p.stop(e)" && last == "p.settle(e)":
+		return "[.stop, .settle]", nil
+	case first == "p.settle(e)" && last == "p.stop(e)":
+		body[1], body[2] = body[2], body[1]
+		return "[.settle, .stop]", nil
+	default:
+		return "", fmt.Errorf("unsupported rollback calls %s and %s", first, last)
+	}
+}
+
 func residencySource(decls map[string]ast.Node) (string, error) {
 	step, ok := decls["policyLife.Step"].(*ast.FuncDecl)
 	settled, found := decls["policyLife.settled"].(*ast.FuncDecl)
@@ -133,6 +162,11 @@ func residencySource(decls map[string]ast.Node) (string, error) {
 		return "", err
 	}
 	stmts := wrap.Body.List
+	keepsWrapped := len(stmts) > 0 && syntax(stmts[0]) == "p.state.free = i"
+	if keepsWrapped {
+		stmts = stmts[1:]
+		wrap.Body.List = stmts
+	}
 	if len(stmts) == 0 || len(stmts) > 2 || syntax(stmts[len(stmts)-1]) != "return Endpoint{}, ErrWouldBlock" {
 		return "", fmt.Errorf("unsupported exhausted resident return")
 	}
@@ -149,5 +183,18 @@ func residencySource(decls map[string]ast.Node) (string, error) {
 		}
 		wrap.Body.List = []ast.Stmt{&ast.ExprStmt{X: call}, stmts[0]}
 	}
-	return fmt.Sprintf(residencyProof, rows, predicate, advance, reported), nil
+	read, err := admissionDirection(admit, "count, limit = p.state.outbound, p.options.Outbound")
+	if err != nil {
+		return "", err
+	}
+	debit, err := admissionDirection(admit, "p.state.outbound++")
+	if err != nil {
+		return "", err
+	}
+	rollback, _ := decls["*policyState.rollback"].(*ast.FuncDecl)
+	events, err := rollbackEvents(rollback)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(residencyProof, rows, predicate, advance, reported, keepsWrapped, read, debit, events), nil
 }

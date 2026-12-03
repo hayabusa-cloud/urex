@@ -39,7 +39,9 @@ func newCountedRuntime() (*urex.Runtime, error) {
 }
 ```
 
-`Inbound` and `Outbound` bound in-progress and live admissions. Zero disables that direction. Logical stop frees the directional permit. A stopped connection still occupies a `Residents` slot while a callback, host operation or reservation holds it. Keep the `Endpoint` for work spanning owner turns. Its generation identifies the admission even if the kernel reuses the descriptor carried by `Conn`.
+`Inbound` and `Outbound` bound in-progress and live admissions. Zero disables that direction. Both directions use the same `Residents` pool. An inbound connection can take the last slot while an outbound permit is still available. Logical stop frees the directional permit. A stopped connection still occupies its slot while a callback, host operation or reservation holds it. Keep the `Endpoint` for work spanning owner turns. Its generation identifies the admission even if the kernel reuses the descriptor carried by `Conn`.
+
+Returning a stopped, settled connection’s last ticket inside a receipt callback queues the slot for retirement. A `Connect` inside that callback needs an already free slot. At outermost return the runtime frees the queued slot if it still has no tickets. If admission encounters an exhausted generation, that attempt returns `ErrWouldBlock` and permanently retires the slot. An immediate retry can use the next free slot.
 
 `Filter` runs before acquisition. `Initialize` receives zeroed state, then admission rules run in declaration order. `Finalize` handles partial initialization on failure and runs once on retirement after successful admission. These policy callbacks must finish without blocking, panicking or calling back into the runtime or policy.
 

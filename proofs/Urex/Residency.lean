@@ -176,4 +176,131 @@ theorem held_pins (s : Ledger.State) (balanced : Ledger.Balanced s)
   · intro queued busy; simp [Framed.tryRetire,nz]
   · intro depth; simp [Framed.finishQueued,nz]
 
+namespace Admission
+
+/-- Observe repeated policy admissions in one direction. Each success keeps
+    its permit. Filters, initialization and admission rules all succeed. -/
+structure Program where
+  denies : Nat → Nat → Bool → Bool
+  advance : UInt64 → UInt64
+  keepsWrapped : Bool
+
+structure State where
+  used : Nat
+  free : List UInt64
+
+def checked : Program := ⟨fun used limit free => decide (limit ≤ used) || !free, (· + 1), false⟩
+
+def attempt (p : Program) (limit : Nat) (s : State) : Bool × State :=
+  if p.denies s.used limit (!s.free.isEmpty) then (false, s) else
+    match s.free with
+    | [] => (false, s)
+    | g :: rest =>
+      if p.advance g = 0 then (false, if p.keepsWrapped then s else ⟨s.used, rest⟩)
+      else (true, ⟨s.used + 1, rest⟩)
+
+def observe (p : Program) (limit : Nat) (s : State) : Nat → List Bool
+  | 0 => []
+  | n + 1 =>
+    let (ok, t) := attempt p limit s
+    ok :: observe p limit t n
+
+def capacity (room : Nat) (free : List UInt64) (n : Nat) : Nat :=
+  min room ((free.take n).countP fun g => decide (g + 1 ≠ 0))
+
+/-- A wrapped generation consumes one attempt and one slot, even when a
+    subsequent slot can be issued. A full directional quota consumes neither. -/
+theorem successes (limit : Nat) (s : State) (n : Nat) :
+    (observe checked limit s n).count true = capacity (limit - s.used) s.free n := by
+  induction n generalizing s with
+  | zero => simp [observe, capacity]
+  | succ n ih =>
+    obtain ⟨used, free⟩ := s
+    simp only [checked] at ih
+    cases free with
+    | nil => simp [observe, attempt, checked, ih, capacity]
+    | cons g tail =>
+      by_cases full : limit ≤ used
+      · simp [observe, attempt, checked, full, ih, capacity, Nat.sub_eq_zero_of_le full]
+      · by_cases wrap : g + 1 = 0
+        · simp [observe, attempt, checked, full, wrap, ih, capacity]
+        · simp [observe, attempt, checked, full, wrap, ih, capacity]
+          omega
+
+theorem take_observe (p : Program) (limit : Nat) (s : State) {k n : Nat} (within : k ≤ n) :
+    (observe p limit s n).take k = observe p limit s k := by
+  induction k generalizing n s with
+  | zero => simp [observe]
+  | succ k ih =>
+    cases n with
+    | zero => omega
+    | succ n => simp [observe, ih _ (Nat.le_of_succ_le_succ within)]
+
+private theorem bools_of_counts (xs ys : List Bool) (size : xs.length = ys.length)
+    (counts : ∀ k ≤ xs.length, (xs.take k).count true = (ys.take k).count true) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => simpa using size.symm
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp at size
+    | cons y ys =>
+      have head := counts 1 (by simp)
+      have same : x = y := by cases x <;> cases y <;> simp_all
+      subst y
+      congr 1
+      apply ih _ (by simpa using size)
+      intro k hk
+      have h := counts (k+1) (by simpa using hk)
+      cases x <;> simpa [List.count_cons] using h
+
+private theorem observed_length (p : Program) (limit : Nat) (s : State) (n : Nat) :
+    (observe p limit s n).length = n := by
+  induction n generalizing s with
+  | zero => rfl
+  | succ n ih => simp [observe, ih]
+
+/-- Exact observational equivalence for a caller that sees each admission
+    result. Checking totals at the end alone would lose the order of refusals. -/
+theorem same_results_iff (l r : Nat) (a b : State) (n : Nat) :
+    observe checked l a n = observe checked r b n ↔
+    ∀ k ≤ n, capacity (l - a.used) a.free k = capacity (r - b.used) b.free k := by
+  constructor
+  · intro eq k hk
+    have h := congrArg (fun xs : List Bool => (xs.take k).count true) eq
+    simpa only [take_observe _ _ _ hk, successes] using h
+  · intro counts
+    apply bools_of_counts _ _ (by simp only [observed_length])
+    intro k hk
+    rw [observed_length] at hk
+    simpa only [take_observe _ _ _ hk, successes] using counts k hk
+
+/-- Trying as many times as the longer free list also decides equivalence
+    for arbitrarily many later attempts, including permanently full policies. -/
+theorem finite_observation (l r : Nat) (a b : State) :
+    let bound := max a.free.length b.free.length
+    (∀ n, observe checked l a n = observe checked r b n) ↔
+      observe checked l a bound = observe checked r b bound := by
+  dsimp only
+  refine ⟨fun h => h _, fun eq n => (same_results_iff ..).2 ?_⟩
+  have prefixCounts := (same_results_iff ..).1 eq
+  intro k _
+  let m := max a.free.length b.free.length
+  by_cases within : k ≤ m
+  · exact prefixCounts k within
+  · have ha : a.free.length ≤ m := Nat.le_max_left ..
+    have hb : b.free.length ≤ m := Nat.le_max_right ..
+    have last := prefixCounts m (Nat.le_refl m)
+    simpa only [capacity, List.take_of_length_le ha, List.take_of_length_le hb,
+      List.take_of_length_le (show a.free.length ≤ k by omega),
+      List.take_of_length_le (show b.free.length ≤ k by omega)] using last
+
+/-- Returning a healthy last slot can turn refusal into success. Returning
+    an exhausted slot ahead of a spare can delay the same success by one call. -/
+theorem callback_examples :
+    observe checked 1 ⟨0, []⟩ 1 = [false] ∧
+    observe checked 1 ⟨0, [0]⟩ 2 = [true, false] ∧
+    observe checked 1 ⟨0, [(-1 : UInt64), 0]⟩ 2 = [false, true] := by decide
+
+end Admission
+
 end Urex.Residency

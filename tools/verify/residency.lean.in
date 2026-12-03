@@ -8,13 +8,54 @@ def lifecycle (old : Life) : Event → Life
 def settled (old : Life) : Bool := %s
 def advance (g : UInt64) : UInt64 := %s
 def reportsExhaustion := %t
+def keepsWrapped := %t
+def readDirection (d : Bool) : Bool := %s
+def debitDirection (d : Bool) : Bool := %s
+def rollbackEvents : List Event := %s
 
 theorem publication_table (old : Life) (event : Event) : lifecycle old event = step old event := by
   cases old <;> cases event <;> decide
 
 theorem settlement_test (old : Life) : settled old = (old == .settled) := by cases old <;> decide
+theorem rollback_settles_live : rollbackEvents.foldl lifecycle .live = .settled := by decide
+theorem rollback_order : rollbackEvents = [.stop, .settle] := by decide
 theorem generation_step (g : UInt64) : advance g = g+1 := by rfl
 theorem exhausted_reported : reportsExhaustion = true := by decide
+theorem wrapped_slot_consumed : keepsWrapped = false := by decide
+
+def admissions : Admission.Program := ⟨ConnectFailure.Source.denies, advance, keepsWrapped⟩
+
+theorem admission_program : admissions = Admission.checked := by
+  unfold admissions Admission.checked
+  rw [funext (fun u => funext (fun l => funext (ConnectFailure.Source.outbound_gate u l))),
+    funext generation_step, wrapped_slot_consumed]
+
+theorem admission_results (limit : Nat) (s : Admission.State) (n : Nat) :
+    (Admission.observe admissions limit s n).count true =
+      Admission.capacity (limit - s.used) s.free n := by
+  rw [admission_program, Admission.successes]
+
+theorem directional_read (d : Bool) : readDirection d = id d := by cases d <;> decide
+theorem directional_debit (d : Bool) : debitDirection d = id d := by cases d <;> decide
+
+theorem remaining_permits (used limit : Nat) (free : Bool) :
+    ConnectFailure.Source.denies used limit free = ConnectFailure.Source.denies 0 (limit - used) free := by
+  simp only [ConnectFailure.Source.outbound_gate]
+  have h : limit ≤ used ↔ limit - used ≤ 0 := by omega
+  simp [h]
+
+theorem mixed_results (ds : List Bool) (w : Directions.Window) (fresh : ∀ g ∈ w.free, g+1 ≠ 0) :
+    Directions.run admissions readDirection debitDirection w ds = Directions.replies w.capacity ds := by
+  rw [admission_program, funext directional_read, funext directional_debit]
+  exact Directions.usable_slots ds w fresh
+
+theorem directional_capacity (a b : Directions.Window)
+    (fa : ∀ g ∈ a.free, g+1 ≠ 0) (fb : ∀ g ∈ b.free, g+1 ≠ 0) :
+    (∀ ds, Directions.run admissions readDirection debitDirection a ds =
+      Directions.run admissions readDirection debitDirection b ds) ↔
+      Directions.canonical a.capacity = Directions.canonical b.capacity := by
+  simp only [fun ds => mixed_results ds a fa, fun ds => mixed_results ds b fb]
+  exact Directions.same_replies_iff _ _
 
 def acquire (g : UInt64) : Slot :=
   if advance g = 0 then .exhausted else .active (advance g) (lifecycle .vacant .reserve)
@@ -34,8 +75,13 @@ theorem held_at_finalizer (s : Ledger.State) (balanced : Ledger.Balanced s)
 
 #print axioms publication_table
 #print axioms settlement_test
+#print axioms rollback_settles_live
 #print axioms generation_step
 #print axioms exhausted_reported
+#print axioms wrapped_slot_consumed
+#print axioms admission_results
+#print axioms remaining_permits
+#print axioms directional_capacity
 #print axioms selected_acquire
 #print axioms held_at_finalizer
 end Urex.Residency.Source

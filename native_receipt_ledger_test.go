@@ -8,6 +8,7 @@ package urex
 
 import (
 	"context"
+	"net"
 	"slices"
 	"testing"
 
@@ -498,6 +499,124 @@ func TestPostedReceiptSharesPolicyLedger(t *testing.T) {
 				t.Fatal("settlement spent the other resident's reservation")
 			}
 		})
+	}
+}
+
+func TestPostedReceiptAdmissionAtCallbackReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		residents      int
+		lastGeneration bool
+	}{
+		{"last-slot", 2, false}, {"spare", 3, false}, {"exhausted-with-spare", 3, true},
+	} {
+		for _, timing := range []string{"inside", "after"} {
+			t.Run(tc.name+"/"+timing, func(t *testing.T) {
+				rt, f, p := newReceiptRuntime(t, tc.residents)
+				a := acceptReceiptPeer(t, rt)
+				if tc.lastGeneration {
+					p.state.slots[p.state.free].generation = ^uint64(0) - 1
+				}
+				b := acceptReceiptPeer(t, rt)
+				spare := p.state.free
+				local, ok := p.Local(b)
+				if !ok {
+					t.Fatal("missing sibling state")
+				}
+				*local = 1
+				finalized := 0
+				p.options.Finalize = func(state *int) { finalized += *state }
+				pin, err := p.ReserveControl(b, Resources{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = pin.Return() })
+				if err := f.Abort(b); err != nil {
+					t.Fatal(err)
+				}
+				pollNativeUntil(t, rt, func() bool {
+					s := &p.state.slots[b.slot]
+					return s.life.settled() && s.claims == 1
+				})
+
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				address := listener.Addr().String()
+				var conn Conn
+				connect := func(want int) {
+					t.Helper()
+					got, err := rt.Connect("tcp4", address)
+					if want < 0 {
+						if err != ErrWouldBlock {
+							t.Fatalf("Connect with unavailable head = %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					endpoint, ok := rt.Endpoint(got)
+					if !ok || endpoint.slot != want || endpoint == a || endpoint == b {
+						t.Fatalf("replacement = %+v, want fresh endpoint at slot %d", endpoint, want)
+					}
+					conn = got
+				}
+
+				receipt := queueNativeByte(t, f, a)
+				record := &f.conns[a.slot].records[receipt.slot]
+				t.Cleanup(func() {
+					f.options.OnReceipt = nil
+					_ = receipt.Return()
+				})
+				pollNativeUntil(t, rt, func() bool { return record.host })
+				paid := record.charge
+				f.options.OnReceipt = func(got Receipt) {
+					state, live := got.Observe()
+					if got != receipt || !live || !state.Done {
+						t.Fatalf("unexpected receipt notification %+v", state)
+					}
+					if state.Released {
+						return
+					}
+					if got.Return() != ErrWouldBlock || pin.Return() != nil || pin.Return() != ErrClosed {
+						t.Fatal("pending receipt and sibling ticket have the wrong return outcomes")
+					}
+					if finalized != 0 || !p.state.slots[b.slot].queued || p.state.free != spare {
+						t.Fatal("returning the last ticket exposed the sibling during dispatch")
+					}
+					if timing == "inside" {
+						connect(spare)
+					}
+				}
+				if err := f.Abort(a); err != nil {
+					t.Fatal(err)
+				}
+				if finalized != 1 || p.state.free != b.slot || !record.host ||
+					record.charge != paid || !p.state.claims[paid.slot].live || receipt.Return() != ErrWouldBlock {
+					t.Fatal("callback return lost the pending SEND or failed to release its sibling")
+				}
+				if timing == "after" && tc.lastGeneration {
+					connect(-1)
+					if p.state.free != spare || p.state.slots[b.slot].generation != 0 {
+						t.Fatal("exhausted resident still precedes the spare")
+					}
+					connect(spare)
+				} else if timing == "after" || spare < 0 {
+					connect(b.slot)
+				}
+				pollNativeUntil(t, rt, func() bool {
+					_, pending := rt.pendingConns[conn]
+					state, _ := receipt.Observe()
+					return !pending && state.Released
+				})
+				if _, ok := rt.Endpoint(conn); !ok || receipt.Return() != nil || finalized != 1 {
+					t.Fatal("readmitted connection or original receipt failed to settle")
+				}
+			})
+		}
 	}
 }
 

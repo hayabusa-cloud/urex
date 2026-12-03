@@ -24,7 +24,7 @@ import Urex.Preparation
 import Urex.OutputIssue
 import Urex.WirePrefix
 import Urex.SendOperand
-import Urex.Residency
+import Urex.DirectionalAdmission
 import Urex.Packing
 import Lean
 
@@ -157,7 +157,11 @@ run_cmd do
     `Urex.Retirement.Witness.self_return, `Urex.Retirement.Witness.successor_not_recoverable,
     `Urex.Retirement.Witness.waiter_refund]
   let required := required ++ #[`Urex.Residency.unique_at, `Urex.Residency.Later.monotone,
-    `Urex.Residency.revoked_forever, `Urex.Residency.stale_return, `Urex.Residency.held_pins]
+    `Urex.Residency.revoked_forever, `Urex.Residency.stale_return, `Urex.Residency.held_pins,
+    `Urex.Residency.Admission.successes, `Urex.Residency.Admission.same_results_iff,
+    `Urex.Residency.Admission.finite_observation, `Urex.Residency.Admission.callback_examples,
+    `Urex.Residency.Directions.same_replies_iff, `Urex.Residency.Directions.shared_limit,
+    `Urex.Residency.Directions.usable_slots]
   let required := required ++ #[`Urex.WirePrefix.funded_index, `Urex.WirePrefix.submitted_byte,
     `Urex.WirePrefix.routed_image, `Urex.WirePrefix.framed_prefix_iff,
     `Urex.WirePrefix.same_receipt_iff, `Urex.WirePrefix.zero_offsets,
