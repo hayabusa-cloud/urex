@@ -68,17 +68,20 @@ type Datagrams struct {
 	family                               int
 	local                                netip.AddrPort
 	bound, closing                       bool
-	free, head, tail                     int
-	outstanding                          int
+	freeInput, freeRecord                int
+	head, tail                           int
+	outstanding                          int // output records and retained input loans
 	rxSlot                               int
 	rxToken, txToken, rxCancel, txCancel takt.Token
 	rxPoll, txPoll                       bool
 	rxCancelRequested, txCancelRequested bool
-	rxRetired, txRetired                 *uring.ExtSQE
+	txRetired                            *uring.ExtSQE
+	queuedTX                             *uring.ExtSQE
 	txCancelWanted                       bool
 	waitKind                             PacketWaitKind
 	waitGeneration, txWaitGeneration     uint64
 	dispatchDepth                        int
+	rxSQE                                uring.ExtSQE
 }
 
 type packetRecord struct {
@@ -95,7 +98,7 @@ type packetRecord struct {
 type packetInput struct {
 	buffer                       packetBuffer
 	generation                   uint64
-	length                       int
+	length, next                 int
 	info                         DatagramInfo
 	delivering, retained, issued bool
 }
@@ -122,10 +125,17 @@ func NewDatagrams(o DatagramOptions) (*Datagrams, error) {
 	}
 	p := &Datagrams{options: o, fd: -1, head: -1, tail: -1, rxSlot: -1,
 		inputs: make([]packetInput, o.Receives), records: make([]packetRecord, o.Records)}
+	if !o.Attempts {
+		// The FIFO head and its writability wait use this one context in turn.
+		p.queuedTX = new(uring.ExtSQE)
+		storeToken(p.queuedTX, tokenFromContext(uring.PackExtended(p.queuedTX)))
+	}
 	in, out := make([]byte, o.Receives*o.MaxPacket), make([]byte, o.Records*o.MaxPacket)
 	for i := range p.inputs {
 		p.inputs[i].buffer.data = in[i*o.MaxPacket : (i+1)*o.MaxPacket : (i+1)*o.MaxPacket]
+		p.inputs[i].next = i + 1
 	}
+	p.inputs[len(p.inputs)-1].next = -1
 	for i := range p.records {
 		p.records[i].buffer.data = out[i*o.MaxPacket : (i+1)*o.MaxPacket : (i+1)*o.MaxPacket]
 		p.records[i].next = i + 1
@@ -142,7 +152,11 @@ func (p *Datagrams) Middleware() Middleware {
 
 func (p *Datagrams) boundRuntime() *Runtime { return p.runtime }
 func (p *Datagrams) runtimeFixed()          {}
-func (p *Datagrams) bindRuntime(r *Runtime) { p.runtime = r; r.datagrams = append(r.datagrams, p) }
+func (p *Datagrams) bindRuntime(r *Runtime) {
+	p.runtime = r
+	storeToken(&p.rxSQE, tokenFromContext(uring.PackExtended(&p.rxSQE)))
+	r.datagrams = append(r.datagrams, p)
+}
 
 // LocalAddr returns the bound socket address. Received destination addresses
 // for wildcard sockets are carried by PacketView.Info instead.
@@ -156,19 +170,13 @@ func (p *Datagrams) Close() { p.closing = true }
 // Retired reports complete settlement, including caller-held capabilities.
 // Physical socket closure can precede return of packet loans and receipts.
 func (p *Datagrams) Retired() bool {
-	if !p.closing || p.fd >= 0 || p.rxToken != 0 || p.txToken != 0 || p.rxCancel != 0 || p.txCancel != 0 || p.outstanding != 0 || p.dispatchDepth != 0 {
-		return false
-	}
-	for i := range p.inputs {
-		if p.inputs[i].retained {
-			return false
-		}
-	}
-	return true
+	return p.closing && p.fd < 0 && p.rxToken == 0 && p.txToken == 0 &&
+		p.rxCancel == 0 && p.txCancel == 0 && p.outstanding == 0 && p.dispatchDepth == 0
 }
 
 // Borrow reserves a writable output record. Capacity pressure returns
 // ErrWouldBlock without transferring or consuming any caller resource.
+// A record retires when its final generation is returned.
 func (p *Datagrams) Borrow(size int) (PacketDraft, error) {
 	if !p.bound || p.closing || p.runtime.isStopping() {
 		return PacketDraft{}, ErrClosed
@@ -176,15 +184,12 @@ func (p *Datagrams) Borrow(size int) (PacketDraft, error) {
 	if size < 0 || size > p.options.MaxPacket {
 		return PacketDraft{}, ErrInvalidParam
 	}
-	if p.free < 0 {
+	if p.freeRecord < 0 {
 		return PacketDraft{}, ErrWouldBlock
 	}
-	i := p.free
+	i := p.freeRecord
 	r := &p.records[i]
-	p.free = r.next
-	if r.generation == ^uint64(0) {
-		return PacketDraft{}, ErrWouldBlock
-	}
+	p.freeRecord = r.next
 	r.generation++
 	r.phase, r.size, r.length, r.next = frameDraft, size, 0, -1
 	r.result = DatagramResult{}
@@ -303,7 +308,7 @@ func (p PacketReceipt) Observe() (DatagramResult, bool) {
 	return r.result, true
 }
 
-// Return releases a terminal receipt and its reserved packet capacity.
+// Return releases a terminal receipt and its record.
 // Before target release it returns ErrWouldBlock without changing ownership.
 func (p PacketReceipt) Return() error {
 	d := PacketDraft(p)
@@ -319,8 +324,10 @@ func (p PacketReceipt) Return() error {
 
 func (p *Datagrams) returnRecord(i int) {
 	r := &p.records[i]
-	r.phase, r.next = 0, p.free
-	p.free = i
+	r.phase = 0
+	if r.generation != ^uint64(0) {
+		r.next, p.freeRecord = p.freeRecord, i
+	}
 	p.outstanding--
 }
 
@@ -349,7 +356,7 @@ func (v PacketView) Control() []byte {
 func (v PacketView) Info() DatagramInfo { return v.owner.inputs[v.slot].info }
 
 // Retain holds this input slot and all metadata until PacketLoan.Return.
-// At most one loan may be issued for each callback, including after its return.
+// Each callback can issue one loan, even if it returns that loan before exit.
 func (v PacketView) Retain() (PacketLoan, error) {
 	if v.owner == nil {
 		return PacketLoan{}, ErrClosed
@@ -362,6 +369,7 @@ func (v PacketView) Retain() (PacketLoan, error) {
 		return PacketLoan{}, ErrWouldBlock
 	}
 	b.issued, b.retained = true, true
+	v.owner.outstanding++
 	return PacketLoan(v), nil
 }
 
@@ -385,5 +393,16 @@ func (l PacketLoan) Return() error {
 		return ErrClosed
 	}
 	v.owner.inputs[v.slot].retained = false
+	v.owner.outstanding--
+	v.owner.returnInput(v.slot)
 	return nil
+}
+
+// The callback and its loan may finish in either order. The later return
+// makes the slot available if another view can still be issued.
+func (p *Datagrams) returnInput(slot int) {
+	b := &p.inputs[slot]
+	if !b.delivering && !b.retained && b.generation != ^uint64(0) {
+		b.next, p.freeInput = p.freeInput, slot
+	}
 }

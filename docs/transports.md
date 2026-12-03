@@ -33,9 +33,11 @@ Call `Wake` on the runtime owner. Repeated wakes coalesce, and a wake issued ins
 
 Create the host with `NewDatagrams`, mount its `Middleware()`, construct the runtime with `NewRuntime`, then call `BindFD` with a bound IPv4 or IPv6 UDP descriptor. Success transfers the descriptor to the host for its lifetime. On failure the caller still owns it, although socket options may have changed. Each host takes one socket. `OnPacket` receives packets directly.
 
+Each host owns one request context for receiving or waiting for readability. Both send modes can therefore receive while all ordinary request contexts are in use. A receive needs a free input slot and space in the shared submission queue. `DatagramOptions.Receives` sets the number of input slots.
+
 `Borrow(size)` reserves a writable output slot. Fill `PacketDraft.Bytes()` and call `Commit(length, path)` to seal one datagram, including a zero-length one. `DatagramPath.Peer` needs an address and nonzero port. Use `Local` and `Interface` to select the source and interface, and `ECN` for the two ECN bits. Supply an IPv6 scope with the interface index and leave address zones empty.
 
-In queued mode, `TrySend` takes ownership on success. The host preserves FIFO order across `EAGAIN` and waits for writability before retrying. A short send fails the packet as a unit. On rejection the sealed packet stays with the caller. Return the `PacketReceipt` after the outcome and backing release are both observable to free the output slot.
+In queued mode, `TrySend` takes ownership on success. Each host has a separate request context for its FIFO head and its writability wait. The host preserves FIFO order across `EAGAIN` and waits for writability before retrying. A short send fails the packet as a unit. On rejection the sealed packet stays with the caller. Return the `PacketReceipt` after the outcome and backing release are both observable.
 
 ### Explicit attempts
 
@@ -50,7 +52,7 @@ Select `DatagramOptions.Attempts` for protocols that decide whether each send ma
 
 `Cancel` acts on this attempt alone. If it changes the logical outcome it calls `OnAttempt` synchronously. A later successful target can still report bytes sent. Callback-requested shutdown runs after the outermost callback and reports its own errors through `HandleError`. `PublishedAt` estimates submission time and `ObservedAt` records when the owner saw completion. Neither establishes peer delivery.
 
-After release, call `Return` to free capacity or `Recover` to obtain the unchanged sealed packet with a fresh generation. Recovery invalidates old aliases. If generation exhaustion prevents recovery, the released attempt can still be returned. Recheck the actual target result and the protocol's current path, key and retry rules before resubmitting.
+After release, call `Return` to give up the record or `Recover` to obtain the unchanged sealed packet with a fresh generation. Recovery invalidates old aliases. At its final generation the record remains returnable and then retires permanently. `Borrow` can still use any other free record with a generation available. Recheck the actual target result and the protocol's current path, key and retry rules before resubmitting.
 
 Configure `OnWritable` before using `WaitWritable`. Register `PacketWaitStorage` after `Borrow` exhausts output slots. Register `PacketWaitSubmit` when a sealed packet needs submission capacity or socket writability after `EAGAIN`. Each host accepts one pending wait and rechecks readiness after registration. Park only after registration succeeds. The callback consumes that wait and can wake the driver. A nil error invites a retry, which can still encounter pressure. A non-nil error reports closure or readiness failure. `PacketWait.Cancel` suppresses the pending notification. [Attempt and wait examples](../datagram_attempt_test.go)
 

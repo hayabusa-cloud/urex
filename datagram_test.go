@@ -11,6 +11,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 	"code.hybscloud.com/uring"
 )
 
-func packetFixture(t *testing.T, network string, o urex.DatagramOptions, middleware ...urex.Middleware) (*urex.Runtime, *urex.Datagrams, *net.UDPConn, *net.UDPAddr) {
+func packetFixture(t testing.TB, network string, o urex.DatagramOptions, middleware ...urex.Middleware) (*urex.Runtime, *urex.Datagrams, *net.UDPConn, *net.UDPAddr) {
 	t.Helper()
 	p, err := urex.NewDatagrams(o)
 	if err != nil {
@@ -58,6 +59,208 @@ func packetFixture(t *testing.T, network string, o urex.DatagramOptions, middlew
 	}
 	t.Cleanup(func() { _ = peer.Close() })
 	return rt, p, peer, &net.UDPAddr{IP: peerIP, Port: int(p.LocalAddr().Port())}
+}
+
+func TestDatagramReceiveAfterLoanReturn(t *testing.T) {
+	var loans []urex.PacketLoan
+	rt, host, peer, dest := packetFixture(t, "udp4", urex.DatagramOptions{Receives: 2,
+		OnPacket: func(v urex.PacketView) {
+			loan, err := v.Retain()
+			if err != nil {
+				t.Fatal(err)
+			}
+			loans = append(loans, loan)
+			if len(loans) == 1 {
+				if err := loan.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+	})
+	t.Cleanup(func() {
+		for _, loan := range loans {
+			if _, live := loan.View(); live {
+				_ = loan.Return()
+			}
+		}
+	})
+	for i := range 4 {
+		if _, err := peer.WriteToUDP([]byte{byte(i)}, dest); err != nil {
+			t.Fatal(err)
+		}
+		if i < 3 {
+			pollLifetimeUntil(t, rt, func() bool { return len(loans) == i+1 })
+		}
+	}
+	// Both slots are held. The first callback's inline return must not have
+	// made its slot available twice.
+	if err := rt.Poll(); err != urex.ErrWouldBlock || len(loans) != 3 {
+		t.Fatalf("poll with both inputs retained = %v, delivered %d", err, len(loans))
+	}
+	if err := loans[1].Return(); err != nil {
+		t.Fatal(err)
+	}
+	pollLifetimeUntil(t, rt, func() bool { return len(loans) == 4 })
+	for i := 2; i < 4; i++ {
+		v, live := loans[i].View()
+		if !live || !bytes.Equal(v.Bytes(), []byte{byte(i)}) {
+			t.Fatalf("loan %d lost its packet", i)
+		}
+	}
+	if loans[0].Return() != urex.ErrClosed || loans[1].Return() != urex.ErrClosed {
+		t.Fatal("an old loan released a later packet")
+	}
+	host.Close()
+	if err := rt.Poll(); err != nil || loans[3].Return() != nil || host.Retired() {
+		t.Fatal("host retired before its last loan returned")
+	}
+	if err := loans[2].Return(); err != nil || !host.Retired() {
+		t.Fatal("last loan did not settle host retirement")
+	}
+}
+
+func BenchmarkDatagramPollRetainedInputs(b *testing.B) {
+	for _, slots := range []int{1, 64, 1024} {
+		b.Run(strconv.Itoa(slots), func(b *testing.B) {
+			loans := make([]urex.PacketLoan, 0, slots)
+			rt, _, peer, dest := packetFixture(b, "udp4", urex.DatagramOptions{Receives: slots, MaxPacket: 1,
+				OnPacket: func(v urex.PacketView) {
+					loan, err := v.Retain()
+					if err != nil {
+						b.Fatal(err)
+					}
+					loans = append(loans, loan)
+				},
+			})
+			b.Cleanup(func() {
+				for _, loan := range loans {
+					if err := loan.Return(); err != nil {
+						b.Error(err)
+					}
+				}
+			})
+			for i := range slots {
+				if _, err := peer.WriteToUDP([]byte{0}, dest); err != nil {
+					b.Fatal(err)
+				}
+				pollLifetimeUntil(b, rt, func() bool { return len(loans) == i+1 })
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := rt.Poll(); err != urex.ErrWouldBlock {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func bindUDP4Host(t *testing.T, host *urex.Datagrams) {
+	t.Helper()
+	s, err := sock.ListenUDP("udp4", &sock.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.BindFD(int32(s.FD().Raw())); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+}
+
+func holdOrdinaryContexts(t *testing.T, rt *urex.Runtime) {
+	t.Helper()
+	ring := rt.Ring()
+	var held []*uring.ExtSQE
+	for ext := ring.ExtSQE(); ext != nil; ext = ring.ExtSQE() {
+		held = append(held, ext)
+	}
+	t.Cleanup(func() {
+		for _, ext := range held {
+			ring.PutExtSQE(ext)
+		}
+	})
+}
+
+func TestDatagramReceiveWithNoOrdinaryContext(t *testing.T) {
+	var queuedData, attemptData string
+	attempt, err := urex.NewDatagrams(urex.DatagramOptions{Attempts: true, Receives: 1,
+		OnPacket: func(v urex.PacketView) { attemptData += string(v.Bytes()) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, queued, peer, dest := packetFixture(t, "udp4", urex.DatagramOptions{Receives: 1,
+		OnPacket: func(v urex.PacketView) { queuedData += string(v.Bytes()) },
+	}, attempt.Middleware())
+	bindUDP4Host(t, attempt)
+	holdOrdinaryContexts(t, rt)
+
+	// Alternate the busy socket. Each receive must rearm while its neighbor stays idle.
+	hosts := []struct {
+		host *urex.Datagrams
+		data *string
+	}{{attempt, &attemptData}, {queued, &queuedData}}
+	for i, b := range []byte("ab") {
+		for _, h := range hosts {
+			dest.Port = int(h.host.LocalAddr().Port())
+			if _, err := peer.WriteToUDP([]byte{b}, dest); err != nil {
+				t.Fatal(err)
+			}
+			pollLifetimeUntil(t, rt, func() bool { return len(*h.data) == i+1 })
+		}
+	}
+	if queuedData != "ab" || attemptData != "ab" {
+		t.Fatalf("queued host received %q, attempt host received %q", queuedData, attemptData)
+	}
+	queued.Close()
+	attempt.Close()
+	pollLifetimeUntil(t, rt, func() bool { return queued.Retired() && attempt.Retired() })
+}
+
+func TestQueuedDatagramsWithNoOrdinaryContext(t *testing.T) {
+	completed := 0
+	options := urex.DatagramOptions{Records: 2, OnReceipt: func(receipt urex.PacketReceipt) {
+		result, ok := receipt.Observe()
+		if !ok || !result.Done || !result.Released || result.Err != nil || result.Written != 1 {
+			t.Errorf("send result: %+v, valid %v", result, ok)
+		}
+		if err := receipt.Return(); err != nil {
+			t.Error(err)
+		}
+		completed++
+	}}
+	second, err := urex.NewDatagrams(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, first, peer, _ := packetFixture(t, "udp4", options, second.Middleware())
+	bindUDP4Host(t, second)
+	holdOrdinaryContexts(t, rt)
+	for _, host := range []*urex.Datagrams{first, second} {
+		for _, b := range []byte("ab") {
+			if _, err := host.TrySend(sealPacket(t, host, peer, []byte{b})); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pollLifetimeUntil(t, rt, func() bool { return completed == 4 })
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	byPort := make(map[uint16]string)
+	for range 4 {
+		var data [2]byte
+		n, from, err := peer.ReadFromUDPAddrPort(data[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		byPort[from.Port()] += string(data[:n])
+	}
+	for _, host := range []*urex.Datagrams{first, second} {
+		if got := byPort[host.LocalAddr().Port()]; got != "ab" {
+			t.Fatalf("host %v sent %q, want ab", host.LocalAddr(), got)
+		}
+	}
 }
 
 func TestDatagramsAddressedEmptyTruncatedAndRetained(t *testing.T) {

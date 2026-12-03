@@ -6,7 +6,11 @@
 
 package urex
 
-import "time"
+import (
+	"time"
+
+	"code.hybscloud.com/zcall"
+)
 
 const (
 	packetAttemptLive = frameReceipt + 1 + iota
@@ -231,7 +235,10 @@ func (p *Datagrams) pumpAttempts() bool {
 		progress = p.cancelWrite()
 	}
 	if p.txToken == 0 && p.txCancel == 0 && p.txPoll && p.waitKind == PacketWaitSubmit {
-		if err := p.send(); err == nil {
+		tok, err := submitBackendOpConcrete(p.runtime.backend, PollAddOp{FD: p.fd, Events: zcall.POLLOUT})
+		if err == nil {
+			p.txToken = tok
+			p.remember(tok, packetWriteReady)
 			p.txWaitGeneration = p.waitGeneration
 			p.txCancelWanted, p.txCancelRequested = false, false
 			progress = true
@@ -239,7 +246,7 @@ func (p *Datagrams) pumpAttempts() bool {
 			return p.notifyWait(err) || progress
 		}
 	}
-	if p.waitKind == PacketWaitStorage && p.free >= 0 ||
+	if p.waitKind == PacketWaitStorage && p.freeRecord >= 0 ||
 		p.waitKind == PacketWaitSubmit && p.submissionAvailable() {
 		return p.notifyWait(nil) || progress
 	}

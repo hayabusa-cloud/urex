@@ -289,12 +289,10 @@ func TestPacketWaitRequestCapacityWithoutInput(t *testing.T) {
 	if wakes != 0 || steps != 1 {
 		t.Fatalf("blocked producer kept running: wakes=%d steps=%d", wakes, steps)
 	}
-	// The receive service may consume one context; leave one for publication.
-	for range 2 {
-		i := len(held) - 1
-		rt.Ring().PutExtSQE(held[i])
-		held = held[:i]
-	}
+	// One ordinary context admits the attempt while the receive stays armed.
+	i := len(held) - 1
+	rt.Ring().PutExtSQE(held[i])
+	held = held[:i]
 	pollLifetimeUntil(t, rt, func() bool { return wakes == 1 })
 	if steps != 2 {
 		t.Fatalf("producer did not resume: steps=%d", steps)

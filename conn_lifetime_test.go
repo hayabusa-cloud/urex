@@ -46,9 +46,16 @@ func newLifetimeRuntime(t *testing.T, h urex.Handler) *urex.Runtime {
 }
 
 func TestRuntimeCancellationWithFullContextPool(t *testing.T) {
-	armListeners := func(t *testing.T, rt *urex.Runtime, n int) {
+	requireFull := func(t *testing.T, rt *urex.Runtime) {
 		t.Helper()
-		for range n {
+		if spare := rt.Ring().ExtSQE(); spare != nil {
+			rt.Ring().PutExtSQE(spare)
+			t.Fatal("expected all ordinary request contexts to be in use")
+		}
+	}
+	fillWithListeners := func(t *testing.T, rt *urex.Runtime) {
+		t.Helper()
+		for range uring.EntriesPico {
 			if err := rt.Listen("tcp4", "127.0.0.1:0"); err != nil {
 				t.Fatal(err)
 			}
@@ -56,14 +63,11 @@ func TestRuntimeCancellationWithFullContextPool(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if spare := rt.Ring().ExtSQE(); spare != nil {
-			rt.Ring().PutExtSQE(spare)
-			t.Fatal("expected all ordinary request contexts to be in use")
-		}
+		requireFull(t, rt)
 	}
 	t.Run("listener shutdown", func(t *testing.T) {
 		rt := newLifetimeRuntime(t, nil)
-		armListeners(t, rt, uring.EntriesPico)
+		fillWithListeners(t, rt)
 		if err := rt.Shutdown(); err != nil {
 			t.Fatal(err)
 		}
@@ -73,12 +77,12 @@ func TestRuntimeCancellationWithFullContextPool(t *testing.T) {
 	})
 	t.Run("packet retirement while serving", func(t *testing.T) {
 		rt, packets, _, _ := packetFixture(t, "udp4", urex.DatagramOptions{Receives: 1, Records: 1, MaxPacket: 64})
-		armListeners(t, rt, uring.EntriesPico-1)
+		fillWithListeners(t, rt)
 		packets.Close()
 		pollLifetimeUntil(t, rt, packets.Retired)
-		// The retired packet target funds another ordinary listener. The same
-		// private cancellation context must now be available to the runtime.
-		armListeners(t, rt, 1)
+		// The listeners still hold the whole pool. Shutdown must reuse the
+		// reserved cancellation context that just retired the UDP receive.
+		requireFull(t, rt)
 		if err := rt.Shutdown(); err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +113,7 @@ func lifetimeClient(t *testing.T, rt *urex.Runtime) net.Conn {
 	return client
 }
 
-func pollLifetimeUntil(t *testing.T, rt *urex.Runtime, ready func() bool) {
+func pollLifetimeUntil(t testing.TB, rt *urex.Runtime, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for !ready() {

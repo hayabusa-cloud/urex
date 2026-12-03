@@ -36,18 +36,20 @@ type packetRoute struct {
 func (p *Datagrams) recycle(kind uint8, cqe *uring.ExtCQE) {
 	switch kind {
 	case packetReceive, packetReadReady:
-		if p.rxCancel != 0 {
-			p.rxRetired = cqe.Ext
+		// A closing host can cancel this context and cannot submit another receive.
+		return
+	case packetSend, packetWriteReady:
+		if cqe.Ext == p.queuedTX {
+			// The host owns this context for its lifetime. Only Close can
+			// cancel a queued target, and Close prevents its resubmission.
 			return
 		}
-	case packetSend, packetWriteReady:
 		if p.txCancel != 0 {
 			p.txRetired = cqe.Ext
 			return
 		}
 	case packetCancelRead:
-		p.runtime.settleCancel(cqe, p.rxRetired)
-		p.rxRetired = nil
+		p.runtime.settleCancel(cqe, nil)
 		return
 	case packetCancelWrite:
 		p.runtime.settleCancel(cqe, p.txRetired)
@@ -115,7 +117,7 @@ func (p *Datagrams) pump() bool {
 		return p.pumpAttempts() || progress
 	}
 	if p.txToken == 0 && p.head >= 0 {
-		err := p.send()
+		err := p.submitQueuedHead()
 		if err == nil {
 			progress = true
 		} else if !errors.Is(err, ErrWouldBlock) {
@@ -127,51 +129,47 @@ func (p *Datagrams) pump() bool {
 }
 
 func (p *Datagrams) receive() error {
+	ctx := uring.PackExtended(&p.rxSQE)
 	if p.rxPoll {
-		tok, err := submitBackendOpConcrete(p.runtime.backend, PollAddOp{FD: p.fd, Events: zcall.POLLIN})
-		if err != nil {
+		if err := (PollAddOp{FD: p.fd, Events: zcall.POLLIN}).submit(p.runtime.ring, ctx); err != nil {
 			return err
 		}
-		p.rxToken = tok
-		p.remember(tok, packetReadReady)
+		p.rxToken = tokenFromContext(ctx)
+		p.remember(p.rxToken, packetReadReady)
 		return nil
 	}
-	for i := range p.inputs {
-		b := &p.inputs[i]
-		if b.retained || b.delivering || b.generation == ^uint64(0) {
-			continue
-		}
-		b.buffer.receive()
-		tok, err := submitBackendOpConcrete(p.runtime.backend, ReceiveMsgOp{FD: p.fd, Msg: &b.buffer.msg})
-		if err != nil {
-			return err
-		}
-		b.generation++
-		b.issued = false
-		p.rxToken, p.rxSlot = tok, i
-		p.remember(tok, packetReceive)
-		return nil
+	slot := p.freeInput
+	if slot < 0 {
+		return ErrWouldBlock
 	}
-	return ErrWouldBlock
+	b := &p.inputs[slot]
+	b.buffer.receive()
+	if err := (ReceiveMsgOp{FD: p.fd, Msg: &b.buffer.msg}).submit(p.runtime.ring, ctx); err != nil {
+		return err
+	}
+	p.freeInput = b.next
+	p.rxToken, p.rxSlot = tokenFromContext(ctx), slot
+	p.remember(p.rxToken, packetReceive)
+	return nil
 }
 
-func (p *Datagrams) send() error {
-	var tok takt.Token
+func (p *Datagrams) submitQueuedHead() error {
+	ctx := uring.PackExtended(p.queuedTX)
 	var err error
 	kind := packetSend
 	if p.txPoll {
-		tok, err = submitBackendOpConcrete(p.runtime.backend, PollAddOp{FD: p.fd, Events: zcall.POLLOUT})
+		err = (PollAddOp{FD: p.fd, Events: zcall.POLLOUT}).submit(p.runtime.ring, ctx)
 		kind = packetWriteReady
 	} else {
 		r := &p.records[p.head]
 		r.buffer.send(r.length, r.path)
-		tok, err = submitBackendOpConcrete(p.runtime.backend, SendMsgOp{FD: p.fd, Msg: &r.buffer.msg})
+		err = (SendMsgOp{FD: p.fd, Msg: &r.buffer.msg}).submit(p.runtime.ring, ctx)
 	}
 	if err != nil {
 		return err
 	}
-	p.txToken = tok
-	p.remember(tok, kind)
+	p.txToken = tokenFromContext(ctx)
+	p.remember(p.txToken, kind)
 	return nil
 }
 
@@ -213,6 +211,7 @@ func (p *Datagrams) complete(kind uint8, cqe *uring.ExtCQE) {
 		slot := p.rxSlot
 		b := &p.inputs[slot]
 		p.rxSlot = -1
+		defer p.returnInput(slot)
 		if p.closing {
 			return
 		}
@@ -238,7 +237,8 @@ func (p *Datagrams) complete(kind uint8, cqe *uring.ExtCQE) {
 			return
 		}
 		if p.options.OnPacket != nil {
-			b.delivering = true
+			b.generation++
+			b.delivering, b.issued = true, false
 			p.options.OnPacket(PacketView{p, slot, b.generation})
 			b.delivering = false
 		}

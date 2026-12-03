@@ -24,7 +24,7 @@ func packetState(t *testing.T) *Datagrams {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.runtime = &Runtime{}
+	p.bindRuntime(&Runtime{})
 	p.bound, p.family, p.local = true, sock.AF_INET, netip.MustParseAddrPort("127.0.0.1:9000")
 	return p
 }
@@ -84,33 +84,203 @@ func TestDatagramCompletionResiduals(t *testing.T) {
 	}
 }
 
-func TestDatagramStopKeepsLateProgressAndIdentity(t *testing.T) {
-	p := packetState(t)
-	receipt := packetRecordForTest(t, p, 4)
-	r := &p.records[p.head]
-	p.Close()
-	r.result.Done, r.result.Err = true, ErrClosed
-	p.txToken, p.txCancel = 11, 12
-	p.complete(packetSend, &uring.ExtCQE{Res: 4})
-	s, ok := receipt.Observe()
-	if !ok || s.Err != ErrClosed || !s.Released || s.Written != 4 || s.ObservedAt.IsZero() {
-		t.Fatalf("late result: %+v", s)
+func TestQueuedPacketWriteReadiness(t *testing.T) {
+	h := newPacketWireHarness(t, false)
+	// Service the next FIFO head from the state reached after a send CQE reports EAGAIN.
+	h.host.txPoll = true
+	h.cycle()
+	if h.host.txPoll || h.host.txToken != 0 {
+		t.Fatal("transmit target still live after the peer received the packet")
 	}
-	if p.Retired() {
-		t.Fatal("pending cancellation lost")
+}
+
+func TestDatagramReadReadinessUsesReceiveContext(t *testing.T) {
+	h := newPacketWireHarness(t, false)
+	p := h.host
+	p.rxPoll = true // State after a receive returns EAGAIN.
+	if !p.pump() || p.rxToken == 0 || p.rxToken != loadToken(&p.rxSQE) {
+		t.Fatal("readability wait did not use the host receive context")
 	}
-	if err := receipt.Return(); err != nil {
+	h.cycle()
+	p.pump()
+	if p.rxPoll || p.rxSlot < 0 || p.rxToken != loadToken(&p.rxSQE) {
+		t.Fatal("receive did not rearm on the same context after readability")
+	}
+}
+
+func TestDatagramRetryPreservesLastInputGeneration(t *testing.T) {
+	h := newPacketWireHarness(t, false)
+	p := h.host
+	const last = ^uint64(0)
+	for i := range p.inputs {
+		p.inputs[i].generation = last - 1
+	}
+	echo := p.options.OnPacket
+	p.options.OnPacket = func(v PacketView) {
+		if v.generation != last {
+			t.Errorf("delivered generation %d, want %d", v.generation, last)
+		}
+		echo(v)
+	}
+	h.cycle() // Deliver the first slot's final view.
+	pollNativeUntil(t, h.rt, func() bool { return p.rxSlot >= 0 })
+	// Reap a real receive failure before allowing the runtime to rearm.
+	cancel, err := p.cancel(p.rxToken, packetCancelRead)
+	if err != nil {
 		t.Fatal(err)
 	}
-	p.complete(packetCancelWrite, &uring.ExtCQE{Res: -int32(zcall.ENOENT)})
+	p.rxCancel = cancel
+	pair := collectControlCQEs(t, h.rt.backend, 2)
+	target, control := pair[p.rxToken], pair[cancel]
+	if target.Res != -int32(zcall.ECANCELED) || control.Res != 0 {
+		t.Fatalf("receive %d, cancel %d", target.Res, control.Res)
+	}
+	h.rt.handleExtCQE(t.Context(), &target)
+	h.rt.handleExtCQE(t.Context(), &control)
+	if h.err != zcall.Errno(zcall.ECANCELED) {
+		t.Fatalf("host error = %v", h.err)
+	}
+	h.err = nil
+
+	if err := p.receive(); err != nil {
+		t.Fatalf("canceled receive consumed the last available view: %v", err)
+	}
+	h.cycle()
+	if p.rxToken != 0 || p.receive() != ErrWouldBlock {
+		t.Fatal("a receive was admitted after both final views")
+	}
+}
+
+func TestDatagramOutputGenerationExhaustion(t *testing.T) {
+	p := packetState(t)
+	p.options.Attempts = true
+	const last = ^uint64(0)
+	for i := range p.records {
+		p.records[i].generation = last - 1
+	}
+	first, err := p.Borrow(1)
+	if err != nil || first.generation != last || first.Abort() != nil {
+		t.Fatal("could not issue and return the first record's final draft")
+	}
+	var notified PacketWait
+	var second PacketDraft
+	p.options.OnWritable = func(w PacketWait, wakeErr error) {
+		notified = w
+		if wakeErr != nil {
+			t.Fatal(wakeErr)
+		}
+		second, err = p.Borrow(1)
+		if err != nil {
+			t.Fatalf("storage-ready callback could not borrow the free sibling: %v", err)
+		}
+	}
+	w, err := p.WaitWritable(PacketWaitStorage)
+	if err != nil || !p.pumpAttempts() || notified != w || second.slot == first.slot || second.generation != last {
+		t.Fatal("storage wait did not select the remaining record")
+	}
+	w, err = p.WaitWritable(PacketWaitStorage)
+	if err != nil || second.Abort() != nil {
+		t.Fatal("could not wait across the final return")
+	}
+	if p.pumpAttempts() || notified == w {
+		t.Fatal("exhausted storage woke a parked producer")
+	}
+	if _, err := p.Borrow(1); err != ErrWouldBlock || first.Abort() != ErrClosed || second.Abort() != ErrClosed {
+		t.Fatal("exhausted record or stale draft became usable")
+	}
+	if err := w.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
 	if !p.Retired() {
-		t.Fatal("settled host retained")
+		t.Fatal("final draft return kept the host live")
+	}
+}
+
+func TestDatagramCloseSettlesReceiveAndCancel(t *testing.T) {
+	for _, target := range []uint8{packetReceive, packetReadReady} {
+		for _, cancelFirst := range []bool{false, true} {
+			p := packetState(t)
+			p.runtime.packetRoutes = newBoundedTokenRouteTable[packetRoute](4)
+			p.rxToken = loadToken(&p.rxSQE)
+			if target == packetReceive {
+				p.rxSlot, p.freeInput = 0, p.inputs[0].next
+			}
+			cancel := &p.runtime.cancelSQE
+			p.rxCancel = tokenFromContext(uring.PackExtended(cancel))
+			storeToken(cancel, p.rxCancel)
+			p.remember(p.rxToken, target)
+			p.remember(p.rxCancel, packetCancelRead)
+			p.Close()
+
+			first := uring.ExtCQE{Ext: &p.rxSQE, Res: -int32(zcall.ECANCELED)}
+			last := uring.ExtCQE{Ext: cancel}
+			if cancelFirst {
+				first, last = last, first
+			}
+			p.runtime.handleExtCQE(t.Context(), &first)
+			if p.Retired() {
+				t.Fatalf("target %d, cancel first %v: retired with one completion pending", target, cancelFirst)
+			}
+			p.runtime.handleExtCQE(t.Context(), &last)
+			if !p.Retired() || p.runtime.packetRoutes.Len() != 0 {
+				t.Fatalf("target %d, cancel first %v: failed to retire", target, cancelFirst)
+			}
+		}
+	}
+}
+
+func TestDatagramStopKeepsLateProgressAndIdentity(t *testing.T) {
+	for _, order := range []string{"target-first", "cancel-first"} {
+		t.Run(order, func(t *testing.T) {
+			p := packetState(t)
+			receipt := packetRecordForTest(t, p, 4)
+			p.runtime.packetRoutes = newBoundedTokenRouteTable[packetRoute](4)
+			cancel := &p.runtime.cancelSQE
+			p.txToken = loadToken(p.queuedTX)
+			p.txCancel = tokenFromContext(uring.PackExtended(cancel))
+			storeToken(cancel, p.txCancel)
+			p.remember(p.txToken, packetSend)
+			p.remember(p.txCancel, packetCancelWrite)
+			p.txCancelRequested = true
+			p.Close()
+			p.drain()
+			targetCQE := uring.ExtCQE{Ext: p.queuedTX, Res: 4}
+			cancelCQE := uring.ExtCQE{Ext: cancel, Res: -int32(zcall.ENOENT)}
+			settle := func(cqe *uring.ExtCQE) {
+				p.runtime.handleExtCQE(t.Context(), cqe)
+			}
+			if order == "cancel-first" {
+				settle(&cancelCQE)
+				if s, _ := receipt.Observe(); s.Released || p.Retired() {
+					t.Fatal("cancel released the outstanding target")
+				}
+			}
+			settle(&targetCQE)
+			s, ok := receipt.Observe()
+			if !ok || !s.Done || s.Err != ErrClosed || !s.Released || s.Written != 4 || s.ObservedAt.IsZero() {
+				t.Fatalf("late result: %+v", s)
+			}
+			if err := receipt.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if order == "target-first" {
+				if p.Retired() {
+					t.Fatal("pending cancellation lost")
+				}
+				settle(&cancelCQE)
+			}
+			if !p.Retired() {
+				t.Fatal("settled host retained")
+			}
+		})
 	}
 }
 
 func TestDatagramInputLoanMetadataAndGeneration(t *testing.T) {
 	p := packetState(t)
 	b := &p.inputs[0]
+	p.freeInput = b.next
 	b.generation, b.delivering, b.length = 5, true, 3
 	copy(b.buffer.data, "abc")
 	v := PacketView{p, 0, 5}
