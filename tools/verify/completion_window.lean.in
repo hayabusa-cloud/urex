@@ -1,0 +1,102 @@
+
+namespace Urex.CompletionWindow.Source
+
+structure Raw where
+  userData : UInt64
+  res : Int32
+  flags : UInt32
+  deriving DecidableEq
+
+structure Copied where
+  ext : UInt64
+  res : Int32
+  flags : UInt32
+  deriving DecidableEq
+
+def tag : UInt64 := %s
+def modeMask : UInt64 := %s
+def pointerMask : UInt64 := %s
+
+def pack (a : UInt64) := a ||| tag
+
+def copyEntry (e : Raw) : Copied :=
+  ⟨if e.userData &&& modeMask = tag then e.userData &&& pointerMask else 0, e.res, e.flags⟩
+
+/-- At dispatch, `word` reads the little-endian token in `ExtSQE.UserData[:8]`
+    of the context at the copied address. -/
+def observe (word : UInt64 → UInt64) (e : Copied) : Option Raw :=
+  if e.ext = 0 then none else some ⟨word e.ext, e.res, e.flags⟩
+
+/-- Index into the mapping in units of base CQEs. The wide layout uses two
+    base entries per slot. The shared counter and the addition are 32-bit. -/
+def baseIndex (head k i : Nat) (wide : Bool) : Nat :=
+  ((UInt32.ofNat head + UInt32.ofNat i) &&& UInt32.ofNat (2^k-1)).toNat *
+    (if wide then 2 else 1)
+
+theorem base_index (head k i : Nat) (fits : k ≤ 32) (wide : Bool) :
+    baseIndex head k i wide = (head+i) %% 2^k * (if wide then 2 else 1) := by
+  have bound := Nat.pow_le_pow_right (by decide : 0 < 2) fits
+  have pos : 0 < 2^k := Nat.pow_pos (by decide)
+  have maskFits : 2^k-1 < UInt32.size := by change 2^k-1 < 2^32; omega
+  unfold baseIndex
+  rw [← UInt32.ofNat_add, UInt32.toNat_and, UInt32.toNat_ofNat_of_lt' maskFits,
+    Nat.and_two_pow_sub_one_eq_mod]
+  change (head+i) %% 2^32 %% 2^k * _ = _
+  rw [Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 fits)]
+
+/-- An exclusive claim in a fixed-width ring. Only its prefix can be copied. -/
+structure Window where
+  head : Nat
+  bits : Nat
+  count : Nat
+  wide : Bool
+  fits : bits ≤ 32
+  bounded : count ≤ 2^bits
+
+def Window.index (w : Window) (i : Fin w.count) := baseIndex w.head w.bits i w.wide
+
+theorem distinct_slots (w : Window) (i j : Fin w.count) : w.index i = w.index j ↔ i = j := by
+  have hi := Nat.lt_of_lt_of_le i.isLt w.bounded
+  have hj := Nat.lt_of_lt_of_le j.isLt w.bounded
+  unfold Window.index
+  rw [base_index _ _ _ w.fits, base_index _ _ _ w.fits,
+    Nat.mul_right_cancel_iff (show 0 < (if w.wide then 2 else 1 : Nat) by cases w.wide <;> decide)]
+  constructor
+  · intro h
+    have eq : ((w.head : Int) + i.val) %% ↑(2^w.bits : Nat) = (w.head + (j.val : Int)) %% ↑(2^w.bits : Nat) :=
+      congrArg Int.ofNat h
+    have offsets : (i.val : Int) %% ↑(2^w.bits : Nat) = (j.val : Int) %% ↑(2^w.bits : Nat) :=
+      Int.emod_add_cancel_left.mp eq
+    change Int.ofNat (i.val %% 2^w.bits) = Int.ofNat (j.val %% 2^w.bits) at offsets
+    apply Fin.ext
+    simpa only [Nat.mod_eq_of_lt hi, Nat.mod_eq_of_lt hj, Int.ofNat.injEq] using offsets
+  · rintro rfl
+    rfl
+
+theorem copy_packed (a : UInt64) (valid : a &&& 0xc000000000000000 = 0) (res flags) :
+    copyEntry ⟨pack a,res,flags⟩ = ⟨a,res,flags⟩ := by
+  have distribute (x y z : UInt64) : (x ||| y) &&& z = (x &&& z) ||| (y &&& z) :=
+    UInt64.toBitVec_inj.mp BitVec.and_or_distrib_right
+  have split : a &&& (modeMask ||| pointerMask) = (a &&& modeMask) ||| (a &&& pointerMask) :=
+    UInt64.toBitVec_inj.mp BitVec.and_or_distrib_left
+  change a &&& modeMask = 0 at valid
+  rw [show modeMask ||| pointerMask = -1 by decide, UInt64.and_neg_one, valid, UInt64.zero_or] at split
+  have mode : pack a &&& modeMask = tag := by
+    rw [pack, distribute, valid, UInt64.zero_or]; decide
+  have ptr : pack a &&& pointerMask = a := by
+    rw [pack, distribute, show tag &&& pointerMask = 0 by decide, UInt64.or_zero, ← split]
+  exact congrArg (fun p => Copied.mk p res flags) ((ite_eq_left mode).trans ptr)
+
+/-- Linux has published this entry in the claimed window. Head publication
+    may release its slot after copying. The saved context is observed later. -/
+theorem observed_iff (w : Window) (i : Fin w.count) (ring : Nat → Raw) (word : UInt64 → UInt64) (a : UInt64)
+    (valid : a &&& 0xc000000000000000 = 0) (live : a ≠ 0) (res flags)
+    (entry : ring ((w.head+i) %% 2^w.bits * (if w.wide then 2 else 1)) = ⟨pack a,res,flags⟩) :
+    observe word (copyEntry (ring (w.index i))) = some ⟨pack a,res,flags⟩ ↔
+      word a = pack a := by
+  rw [Window.index,base_index _ _ _ w.fits,entry,copy_packed a valid]
+  simp [observe,live]
+
+#print axioms distinct_slots
+#print axioms observed_iff
+end Urex.CompletionWindow.Source

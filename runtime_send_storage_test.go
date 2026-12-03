@@ -11,6 +11,7 @@ import (
 	"slices"
 	"testing"
 
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
@@ -26,6 +27,74 @@ func (h *reentrantSendHandler) HandleWritten(context.Context, Conn, int) { h.wri
 func (h *reentrantSendHandler) HandleError(context.Context, error) {
 	if h.failed != nil {
 		h.failed()
+	}
+}
+
+func TestRuntimeCopiedCompletionSurvivesSiblingReuse(t *testing.T) {
+	b := newInternalTestBackend(t)
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = pair[0].Close()
+		_ = pair[1].Close()
+	})
+	first, sibling := Conn(pair[0].FD().Raw()), Conn(pair[1].FD().Raw())
+	mux := &ServeMux{}
+	rt := withTestSendStorage(&Runtime{backend: b, ring: b.ring, handler: mux,
+		connBufs: map[Conn][]byte{first: nil, sibling: nil}})
+	if err := rt.Send(first, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Send(sibling, []byte("bb")); err != nil {
+		t.Fatal(err)
+	}
+	// Both replies have left the CQ. Deliver the second borrow first,
+	// independently of kernel completion order.
+	events := collectControlCQEs(t, b, 2)
+	tokens := make(map[Conn]takt.Token)
+	for token := range events {
+		route, ok := rt.routes.Load(token)
+		if !ok || route.kind != runtimeRouteSend {
+			t.Fatal("copied completion has no send route")
+		}
+		tokens[Conn(route.fd)] = token
+	}
+	pending, retiring := events[tokens[first]], events[tokens[sibling]]
+	if pending.Ext == nil || retiring.Ext == nil || pending.Ext == retiring.Ext {
+		t.Fatal("expected two distinct submitted contexts")
+	}
+	holdSpareContexts(t, b)
+	type written struct {
+		conn Conn
+		n    int
+	}
+	var calls []written
+	mux.OnWritten(func(_ context.Context, conn Conn, n int) {
+		calls = append(calls, written{conn, n})
+		if len(calls) == 1 {
+			if loadToken(pending.Ext) != tokens[first] {
+				t.Fatal("returning the sibling cleared the pending completion's token")
+			}
+			refused := &captureBackendOp{err: uring.ErrInvalidParam}
+			if tok, err := b.Submit(refused); err != refused.err || tok != 0 || refused.ext != retiring.Ext {
+				t.Fatal("refused submission did not borrow and return the sibling context")
+			}
+			if err := rt.Send(sibling, []byte("ccc")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	rt.handleExtCQE(t.Context(), &retiring)
+	reused, ok := collectControlCQEs(t, b, 1)[tokens[sibling]]
+	if !ok || reused.Ext != retiring.Ext {
+		t.Fatal("callback send did not reuse the returned sibling context")
+	}
+	rt.handleExtCQE(t.Context(), &pending)
+	rt.handleExtCQE(t.Context(), &reused)
+	if want := []written{{sibling, 2}, {first, 1}, {sibling, 3}}; !slices.Equal(calls, want) {
+		t.Fatalf("written callbacks = %v, want %v", calls, want)
 	}
 }
 

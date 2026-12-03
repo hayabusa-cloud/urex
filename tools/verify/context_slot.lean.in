@@ -1,0 +1,201 @@
+
+namespace Urex.ContextSlot.Source
+open CompletionWindow.Source (pack copyEntry)
+open Receipt.Close Receipt.Reclaim
+
+def stride : Nat := %d
+
+/-- Address-stable backing for one ordinary pool and the token of its separate
+    private cancel context. The regular slot starts with the inline ExtSQE. -/
+structure Pool where
+  base : UInt64
+  count : Nat
+  reserve : UInt64
+  fitsIndex : count ≤ UInt32.size
+  mapped : base.toNat + count * stride ≤ UInt64.size
+
+def Pool.address (p : Pool) (i : Nat) := UInt64.ofNat (i * stride) + p.base
+
+def Pool.index (p : Pool) (ext : UInt64) := UInt32.ofNat ((ext - p.base).toNat / stride)
+
+theorem borrow_return (p : Pool) (i : Fin p.count) : (p.index (p.address i)).toNat = i := by
+  have positive : 0 < stride := by decide
+  have within := Nat.mul_lt_mul_of_pos_right i.isLt positive
+  have mapped := p.mapped
+  rw [Pool.index,Pool.address,UInt64.add_sub_cancel,UInt64.toNat_ofNat_of_lt' (by omega),
+    Nat.mul_div_cancel _ positive,UInt32.toNat_ofNat_of_lt' (Nat.lt_of_lt_of_le i.isLt p.fitsIndex)]
+
+def Pool.Borrowed (p : Pool) (x : Nat) :=
+  ∃ i : Fin p.count, p.address i &&& 0xc000000000000000 = 0 ∧ x = (pack (p.address i)).toNat
+
+/-- An accepted name is the private token or the tagged address of a borrowed slot. -/
+def Pool.Managed (p : Pool) (x : Nat) := x = p.reserve.toNat ∨ p.Borrowed x
+
+/-- Which context actually has its token word cleared when the named pointer
+    is returned. The ordinary branch round-trips through the backing array. -/
+def Pool.clearName (p : Pool) (x : Nat) : Nat :=
+  if Receipt.Reclaim.Source.toPrivate p.reserve.toNat x then p.reserve.toNat else
+    let ext := (copyEntry ⟨UInt64.ofNat x,0,0⟩).ext
+    (pack (p.address (p.index ext).toNat)).toNat
+
+theorem clears_borrowed (p : Pool) {x} (owned : p.Managed x) : p.clearName x = x := by
+  rcases owned with rfl | ⟨i,valid,rfl⟩
+  · simp [Pool.clearName,Receipt.Reclaim.Source.keeps_private_name]
+  · unfold Pool.clearName
+    split
+    · rename_i h
+      exact Eq.symm (by simpa [Receipt.Reclaim.Source.toPrivate] using h)
+    · simp only [UInt64.ofNat_toNat,CompletionWindow.Source.copy_packed _ valid,borrow_return]
+
+def Owned (p : Pool) (a : Table) := ∀ x k, Blocks a x k → p.Managed x
+
+def admittedName : Edit → Option Nat
+  | .issue t | .cancel _ t => some t
+  | _ => none
+
+def Admitted (p : Pool) (ev : Edit) := (admittedName ev).elim True p.Managed
+
+private theorem still_owned {p : Pool} {a ev b} (s : Step exactPeer a ev b)
+    (old : Owned p a) (new : Admitted p ev) : Owned p b := by
+  intro x k block
+  rw [step_blocks s] at block
+  cases s with
+  | issue =>
+    rcases block with prior | ⟨_,rfl⟩
+    · exact old _ _ prior
+    · exact new
+  | cancel hit _ _ _ _ =>
+    rcases block with prior | ⟨_,rfl | rfl⟩
+    · exact old _ _ prior
+    · exact new
+    · exact old _ _ ⟨_,hit,Or.inl rfl⟩
+  | terminal => exact old _ _ block.1
+  | more => exact old _ _ block
+
+/-- Projection of successful stores and terminal clears onto one watched
+    token word. Target and control returns follow the Go call order. -/
+def writeWord (p : Pool) (x : Nat) (old : UInt64) (a : Table) (res : Int) : Edit → Option UInt64
+  | .issue t | .cancel _ t => some (if x = t then UInt64.ofNat t else old)
+  | .more => some old
+  | .terminal t => do
+    let e ← a t
+    let keep := attach Receipt.Source.peerTest (Receipt.Ledger.change a t none) e t
+    let names ← puts Receipt.Reclaim.Source.conditions Receipt.Reclaim.Source.savedTarget e ⟨some t,false,res⟩ keep
+    return if x ∈ names.map p.clearName then 0 else old
+
+private theorem terminal_write {a : Table} (wf : Coherent a) (p : Pool) (owned : Owned p a)
+    {t e} (hit : a t = some e) (x old res) :
+    writeWord p x old a res (.terminal t) =
+      some (if x ∈ (dispatch exactPeer a t t).recycle then 0 else old) := by
+  obtain ⟨names,actual,returned⟩ := Receipt.Reclaim.Source.returned_names wf hit res
+  have members : x ∈ names.map p.clearName ↔ x ∈ (dispatch exactPeer a t t).recycle := by
+    have clear : names.map p.clearName = names.map id :=
+      List.map_congr_left fun n hn => clears_borrowed p (owned _ _ ((returned n).mp hn).1)
+    rw [clear,List.map_id,returned,last_blocker wf hit]
+  simp [writeWord,hit,actual,-List.mem_map,members]
+
+def Matches (a : Table) (x : Nat) (word : UInt64) :=
+  (Free a x → word = 0) ∧ (¬Free a x → word = UInt64.ofNat x)
+
+/-- A pooled submission stores its name before trying the operation. On
+    refusal it returns the borrow without publishing a route. -/
+def refusedWord (p : Pool) (x t : Nat) (before : UInt64) :=
+  let tentative := if x = t then UInt64.ofNat t else before
+  if x = p.clearName t then 0 else tentative
+
+theorem rollback {p a x t before} (slot : Pool.Borrowed p t) (fresh : Free a t) (start : Matches a x before) :
+    refusedWord p x t before = before := by
+  rw [refusedWord,clears_borrowed p (Or.inr slot)]
+  by_cases same : x = t
+  · subst x; simpa using (start.1 fresh).symm
+  · simp [same]
+
+private theorem matches_step {a : Table} {ev b p x before after res}
+    (s : Step exactPeer a ev b) (wf : Coherent a) (owned : Owned p a) (was : Matches a x before)
+    (stored : writeWord p x before a res ev = some after) : Matches b x after := by
+  have update := (pool_step wf (fun _ => Iff.rfl) s x).symm
+  unfold Matches at was ⊢
+  cases s with
+  | @issue t =>
+    simp only [pool] at update
+    rw [update]
+    by_cases same : x = t <;> simp_all [writeWord]
+  | @cancel _ c =>
+    simp only [pool] at update
+    rw [update]
+    by_cases same : x = c <;> simp_all [writeWord]
+  | @terminal t e hit =>
+    rw [terminal_write wf p owned hit] at stored
+    simp only [pool] at update
+    rw [update]
+    by_cases returned : x ∈ (dispatch exactPeer a t t).recycle <;> simp_all
+  | more =>
+    have eq : before = after := Option.some.inj stored
+    exact eq ▸ was
+
+/-- Serialized edits with their physical effect on the saved word. A refused
+    attempt has no route edit and still executes the store and clear. -/
+inductive History (p : Pool) (x : Nat) : Table → UInt64 → List Edit → Table → UInt64 → Prop where
+  | nil (a word) : History p x a word [] a word
+  | cons {a b last before after final ev rest} (res : Int) :
+      Step exactPeer a ev b → Admitted p ev → writeWord p x before a res ev = some after →
+      History p x b after rest last final → History p x a before (ev::rest) last final
+  | refused {a before t rest last final} : p.Borrowed t → Free a t →
+      History p x a (refusedWord p x t before) rest last final → History p x a before rest last final
+
+theorem word_history {p x a before edits last final} (run : History p x a before edits last final)
+    (wf : Coherent a) (owned : Owned p a) (start : Matches a x before) : Matches last x final := by
+  induction run with
+  | nil => exact start
+  | cons _ step admitted stored _ ih =>
+    exact ih (step_coherent step wf) (still_owned step owned admitted) (matches_step step wf owned start stored)
+  | refused slot fresh _ ih => exact ih wf owned (by rwa [rollback slot fresh start])
+
+theorem from_empty {p x edits last word} (run : History p x (fun _ => none) 0 edits last word) :
+    Matches last x word := by
+  apply word_history run initial
+  · simp [Owned,Blocks]
+  · simp [Matches,Free,Blocks]
+
+private theorem pending_step {p x a ev b before after res} (wf : Coherent a) (owned : Owned p a)
+    (live : Blocks a x x) (s : Step exactPeer a ev b) (pending : ev ≠ .terminal x)
+    (stored : writeWord p x before a res ev = some after) :
+    Blocks b x x ∧ after = before ∧ admittedName ev ≠ some x := by
+  rw [step_blocks s]
+  cases s with
+  | @issue t _ fresh =>
+    have ne : x ≠ t := by rintro rfl; exact fresh x live
+    exact ⟨Or.inl live,by simpa [writeWord,ne] using stored.symm,by simp [admittedName,Ne.symm ne]⟩
+  | @cancel _ c _ _ _ _ fresh =>
+    have ne : x ≠ c := by rintro rfl; exact fresh x live
+    exact ⟨Or.inl live,by simpa [writeWord,ne] using stored.symm,by simp [admittedName,Ne.symm ne]⟩
+  | @terminal t _ hit =>
+    have ne : x ≠ t := fun h => pending (h ▸ rfl)
+    have skip : x ∉ (dispatch exactPeer a t t).recycle := fun m => ne (((last_blocker wf hit x).mp m).2 x live)
+    rw [terminal_write wf p owned hit,ite_eq_right skip] at stored
+    exact ⟨⟨live,ne⟩,Option.some.inj stored.symm,by simp [admittedName]⟩
+  | more => exact ⟨live,Option.some.inj stored.symm,by simp [admittedName]⟩
+
+/-- Between copying a live reply and delivering it, callbacks may return and
+    reborrow sibling slots. The watched word survives every such prefix and
+    no new request can acquire its name. -/
+theorem pending_window {p x a before edits last after} (run : History p x a before edits last after)
+    (wf : Coherent a) (owned : Owned p a) (live : Blocks a x x) (pending : Edit.terminal x ∉ edits) :
+    Blocks last x x ∧ after = before ∧ ∀ ev ∈ edits, admittedName ev ≠ some x := by
+  induction run with
+  | nil => exact ⟨live,rfl,by simp⟩
+  | cons _ step admitted stored _ ih =>
+    have here := fun eq => pending (List.mem_cons.mpr (Or.inl eq))
+    have later := fun mem => pending (List.mem_cons.mpr (Or.inr mem))
+    obtain ⟨held,same,fresh⟩ := pending_step wf owned live step (Ne.symm here) stored
+    obtain ⟨held',same',fresh'⟩ := ih (step_coherent step wf) (still_owned step owned admitted) held later
+    exact ⟨held',same'.trans same,fun ev mem => (List.mem_cons.mp mem).elim (fun h => h ▸ fresh) (fresh' ev)⟩
+  | @refused a before t _ _ _ slot fresh _ ih =>
+    have ne : x ≠ t := by rintro rfl; exact fresh x live
+    simpa only [refusedWord,clears_borrowed p (Or.inr slot),ite_eq_right ne] using ih wf owned live pending
+
+#print axioms borrow_return
+#print axioms rollback
+#print axioms from_empty
+#print axioms pending_window
+end Urex.ContextSlot.Source

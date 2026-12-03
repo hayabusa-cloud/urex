@@ -19,34 +19,59 @@ var sendOperandProof string
 //go:embed send_operand.shape
 var sendOperandShape string
 
-// A named Go field and its wire offset are independent facts. Reordering
-// two uint64 fields still builds a 64-byte SQE, but changes what Linux reads.
-func sendABI(p *checkedPackage, sizes types.Sizes) error {
-	obj := p.pkg.Scope().Lookup("ioUringSqe")
+//go:embed completion_window.lean.in
+var completionWindowProof string
+
+//go:embed context_slot.lean.in
+var contextSlotProof string
+
+type abiField struct {
+	name   string
+	offset int64
+	kind   types.BasicKind
+}
+
+// The Go entry can keep its size even when same-width fields trade offsets.
+func entryABI(p *checkedPackage, sizes types.Sizes, name, label string, size int64, layout []abiField) error {
+	obj := p.pkg.Scope().Lookup(name)
 	if obj == nil {
-		return fmt.Errorf("missing Linux submission entry")
+		return fmt.Errorf("missing Linux %s", label)
 	}
 	s, ok := obj.Type().Underlying().(*types.Struct)
-	if !ok || sizes.Sizeof(s) != 64 {
-		return fmt.Errorf("unsupported Linux submission entry size")
+	if !ok || sizes.Sizeof(s) != size {
+		return fmt.Errorf("unsupported Linux %s size", label)
 	}
 	fields := make([]*types.Var, s.NumFields())
 	for i := range fields {
 		fields[i] = s.Field(i)
 	}
 	offsets := sizes.Offsetsof(fields)
-	for _, field := range []struct {
-		name   string
-		offset int64
-		kind   types.BasicKind
-	}{{"opcode", 0, types.Uint8}, {"flags", 1, types.Uint8}, {"ioprio", 2, types.Uint16}, {"fd", 4, types.Int32},
-		{"off", 8, types.Uint64}, {"addr", 16, types.Uint64}, {"len", 24, types.Uint32}, {"uflags", 28, types.Uint32}, {"userData", 32, types.Uint64}} {
+	for _, field := range layout {
 		f, index, _ := types.LookupFieldOrMethod(s, false, p.pkg, field.name)
 		if f == nil || len(index) != 1 || offsets[index[0]] != field.offset || !types.Identical(f.Type(), types.Typ[field.kind]) {
-			return fmt.Errorf("unsupported Linux SQE layout at %s", field.name)
+			return fmt.Errorf("unsupported Linux %s layout at %s", label, field.name)
 		}
 	}
 	return nil
+}
+
+// Extended returns the address of the inline first field. extendedIndex
+// subtracts the backing array base and divides by the entire slot size.
+func contextSlotStride(ring *checkedPackage, sizes types.Sizes) (int64, error) {
+	slot := ring.pkg.Scope().Lookup("pooledExtSQE")
+	ext := ring.pkg.Scope().Lookup("ExtSQE")
+	if slot == nil || ext == nil {
+		return 0, fmt.Errorf("missing extended context slot type")
+	}
+	s, ok := slot.Type().Underlying().(*types.Struct)
+	if !ok || s.NumFields() == 0 || s.Field(0).Name() != "ext" || !types.Identical(s.Field(0).Type(), ext.Type()) {
+		return 0, fmt.Errorf("extended context must be the first inline slot field")
+	}
+	stride := sizes.Sizeof(slot.Type())
+	if sizes.Sizeof(types.Typ[types.Uintptr]) != 8 || stride <= 0 {
+		return 0, fmt.Errorf("unsupported extended context slot layout")
+	}
+	return stride, nil
 }
 
 // The shape includes resolved methods, imports, field types, scalar widths
@@ -136,7 +161,19 @@ func publishedSend(owner, ring *checkedPackage, sizes types.Sizes) (string, erro
 	if ring == nil {
 		return "", fmt.Errorf("missing compiled uring package")
 	}
-	if err := sendABI(ring, sizes); err != nil {
+	if err := entryABI(ring, sizes, "ioUringSqe", "SQE", 64, []abiField{
+		{"opcode", 0, types.Uint8}, {"flags", 1, types.Uint8}, {"ioprio", 2, types.Uint16}, {"fd", 4, types.Int32},
+		{"off", 8, types.Uint64}, {"addr", 16, types.Uint64}, {"len", 24, types.Uint32}, {"uflags", 28, types.Uint32}, {"userData", 32, types.Uint64},
+	}); err != nil {
+		return "", err
+	}
+	if err := entryABI(ring, sizes, "ioUringCqe", "CQE", 16, []abiField{
+		{"userData", 0, types.Uint64}, {"res", 8, types.Int32}, {"flags", 12, types.Uint32},
+	}); err != nil {
+		return "", err
+	}
+	stride, err := contextSlotStride(ring, sizes)
+	if err != nil {
 		return "", err
 	}
 	send, err := owner.declaration("native_runtime.go", "(*"+urexPath+".Framed).send")
@@ -230,5 +267,16 @@ func publishedSend(owner, ring *checkedPackage, sizes types.Sizes) (string, erro
 			return "", fmt.Errorf("unrecognized SEND source %s in %s (resolved SHA-256 %s)", entry[1], file, digest)
 		}
 	}
-	return fmt.Sprintf(sendOperandProof, terms...), nil
+	// PackExtended and the completion reader use these words in opposite
+	// directions. Emit the values selected by this build on both paths.
+	var masks []any
+	for _, name := range []string{"CtxModeExtended", "ctxModeMask", "ctxPtrMask"} {
+		value, ok := ring.pkg.Scope().Lookup(name).(*types.Const)
+		if !ok {
+			return "", fmt.Errorf("missing extended-context constant %s", name)
+		}
+		masks = append(masks, value.Val().ExactString())
+	}
+	return fmt.Sprintf(sendOperandProof, terms...) + fmt.Sprintf(completionWindowProof, masks...) +
+		fmt.Sprintf(contextSlotProof, stride), nil
 }

@@ -20,6 +20,19 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
+func waitForQueuedCQEs(t *testing.T, ring *uring.Uring, count int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for ring.CQPending() < count {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued %d of %d completions", ring.CQPending(), count)
+		}
+		if _, err := ring.WaitExtended(nil); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRuntimeShutdownClosesQueuedAccepts(t *testing.T) {
 	for _, profile := range []string{"default", "policy"} {
 		for _, stop := range []struct {
@@ -66,16 +79,7 @@ func TestRuntimeShutdownClosesQueuedAccepts(t *testing.T) {
 				}
 				// Only accepts are armed. Drive submissions without consuming either
 				// completion so shutdown must settle both accepted descriptors.
-				ring := rt.Ring()
-				deadline := time.Now().Add(2 * time.Second)
-				for ring.CQPending() < len(clients) {
-					if _, err := ring.WaitExtended(nil); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
-						t.Fatal(err)
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("queued %d of %d accepts", ring.CQPending(), len(clients))
-					}
-				}
+				waitForQueuedCQEs(t, rt.Ring(), len(clients))
 				if stop.when == "direct" {
 					if err := rt.Shutdown(); err != nil {
 						t.Fatal(err)

@@ -64,6 +64,40 @@ func TestCodecBindingMessages(t *testing.T) {
 	})
 }
 
+func TestCodecBindingCompletionCopy(t *testing.T) {
+	checkCodecBindings(t, []codecFixture{
+		{"repeat first completion", "uring", "cqe_extended_linux.go", "(h + uint32(i)) & mask", "h & mask", "unrecognized SEND source *ioUring.waitBatchExtended"},
+		{"read result from flags", "uring", "cqe_extended_unix.go", "Res: e.res, Flags: e.flags", "Res: int32(e.flags), Flags: e.flags", "unrecognized SEND source *ioUringCqe.extendedCQE"},
+	})
+}
+
+func TestCodecBindingContextReturn(t *testing.T) {
+	checkCodecBindings(t, []codecFixture{
+		{"clear a preceding slot", "uring", "ctx_pool_unix.go", "/ unsafe.Sizeof(pooledExtSQE{})",
+			"/ (2 * unsafe.Sizeof(pooledExtSQE{}))", "unrecognized SEND source *ContextPools.extendedIndex"},
+		{"discard returned address", "uring", "interface_linux.go", "ur.ctxPools.PutExtended(sqe)",
+			"ur.ctxPools.PutExtended(&ur.ctxPools.extended[0].ext)", "unrecognized SEND source *Uring.PutExtSQE"},
+	})
+}
+
+func TestCodecBindingCompletionLayout(t *testing.T) {
+	checkCodecBindings(t, []codecFixture{
+		{"exchange completion fields", "uring", "entries_unix.go", "res      int32\n\tflags    uint32", "flags    uint32\n\tres      int32", "unsupported Linux CQE layout"},
+		{"ignore wide completion stride", "uring", "io_uring_linux.go", "return &cq.cqes[int(index)*stride]", "return &cq.cqes[int(index)]", "unrecognized SEND source *ioUringCq.cqeAt"},
+	})
+}
+
+func TestCodecBindingCompletionDispatch(t *testing.T) {
+	checkCodecBindings(t, []codecFixture{
+		{"repeat first polled reply", "urex", "runtime.go",
+			"\n\tfor i := range n {\n\t\tr.handleExtCQE(ctx, &r.backend.cqes[i])",
+			"\n\tfor range n {\n\t\tr.handleExtCQE(ctx, &r.backend.cqes[0])", "unrecognized SEND source *Runtime.poll"},
+		{"repeat first drained reply", "urex", "runtime.go",
+			"\n\t\tfor i := range n {\n\t\t\tr.handleExtCQE(ctx, &r.backend.cqes[i])",
+			"\n\t\tfor range n {\n\t\t\tr.handleExtCQE(ctx, &r.backend.cqes[0])", "unrecognized SEND source *Runtime.drainStep"},
+	})
+}
+
 func TestCodecBindingOutcomes(t *testing.T) {
 	checkCodecBindings(t, []codecFixture{
 		{"live equals ended", "framer", "decoder.go", "decoderEnded = iota + 1", "decoderEnded = iota", "decoder terminal states must be distinct"},

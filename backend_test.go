@@ -8,6 +8,7 @@ package urex_test
 
 import (
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -100,6 +101,50 @@ func TestBackendSubmitPollNop(t *testing.T) {
 	res := c.Value.Res
 	if res != 0 {
 		t.Errorf("Nop res = %d, want 0", res)
+	}
+}
+
+func TestBackendCompletionBatchAcrossWrap(t *testing.T) {
+	b := newTestBackend(t)
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+
+	// Leave the head at the final physical slot of the fresh ring.
+	for range b.Ring().Features.CQEntries - 1 {
+		tok, err := b.Submit(urex.NopOp{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := pollOne(t, b, tok); c.Err != nil {
+			t.Fatal(c.Err)
+		}
+	}
+	data := []byte("send")
+	sent, err := b.Submit(urex.SendOp{FD: int32(pair[0].FD().Raw()), Buf: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := b.Submit(urex.CloseOp{FD: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch [2]urex.Completion
+	waitForQueuedCQEs(t, b.Ring(), len(batch))
+	if n, err := b.Poll(batch[:]); err != nil || n != len(batch) {
+		t.Fatalf("Poll returned %d completions, err %v", n, err)
+	}
+	runtime.KeepAlive(data)
+	want := map[takt.Token]int32{sent: int32(len(data)), failed: -int32(zcall.EBADF)}
+	for _, c := range batch {
+		res, ok := want[c.Token]
+		if !ok || c.Value.Res != res || (c.Err != nil) != (res < 0) {
+			t.Fatalf("unexpected completion %+v, remaining %v", c, want)
+		}
+		delete(want, c.Token)
 	}
 }
 
