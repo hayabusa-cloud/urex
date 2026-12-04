@@ -178,6 +178,29 @@ func TestListenAndServeReportsListenSetupError(t *testing.T) {
 	}
 }
 
+func TestListenAndServeRunsAfterSuccessfulListen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var listens, stops int
+	var mux urex.ServeMux
+	mux.OnListen(func(context.Context, urex.Listener) {
+		listens++
+		cancel()
+	})
+	mux.OnStop(func(context.Context) { stops++ })
+
+	err := urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:0", &mux)
+	if listens == 0 && stops == 0 && (errors.Is(err, uring.ErrPermission) || errors.Is(err, uring.ErrNotSupported) || errors.Is(err, iofd.ErrNoMemory)) {
+		t.Skipf("default ring unavailable: %v", err)
+	}
+	if err != context.Canceled {
+		t.Fatalf("ListenAndServe = %v, want context.Canceled", err)
+	}
+	if listens != 1 || stops != 1 {
+		t.Fatalf("listen callbacks = %d, stop callbacks = %d, want one of each", listens, stops)
+	}
+}
+
 func TestListenAndServeShutdownDuringListen(t *testing.T) {
 	for _, name := range []string{"complete", "retained"} {
 		t.Run(name, func(t *testing.T) {
