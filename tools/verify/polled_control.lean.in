@@ -9,6 +9,8 @@ def reject (registered zero same : Bool) := !registered || zero || (if %s then !
 def sweep (settled : Bool) (pending : Nat) := (if %s then !settled else true) && (pending == 0)
 def missingBlocked (ready nativeDue : Bool) := ready || (nativeDue && %s)
 def qualified (valid sameOwner : Bool) := valid && (if %s then sameOwner else true)
+def keepRow (remaining : Nat) := if %s then remaining != 0 else decide (1 < remaining)
+def discharge (pinned : Bool) := if %s then true else !pinned
 def resourceClass : CancelCapacity.Request → CancelCapacity.Request
   | .ordinary => .ordinary
   | .cancel => %s
@@ -43,6 +45,25 @@ theorem complete_cut (routes : Nat) (refs : List Nat) (pos : ∀ n ∈ refs, 0 <
   simp only [Bool.and_eq_true, beq_iff_eq]
   rw [CancelCapacity.empty_ledger refs pos]
 
+theorem ledger_step {ι : Type} [DecidableEq ι] (target : ι → Option ι) :
+    PolledRetention.Ledger.observeWith keepRow discharge target =
+      PolledRetention.Ledger.observe target := by rfl
+
+theorem sealed_ledger {ι : Type} [DecidableEq ι] (target : ι → Option ι)
+    {batch delivered pending : List ι} (perm : (delivered ++ pending).Perm batch) :
+    delivered.foldl (PolledRetention.Ledger.observeWith keepRow discharge target)
+      (batch.foldl (PolledRetention.Ledger.book target) (fun _ => none)) =
+      PolledRetention.Ledger.expected target delivered pending := by
+  rw [ledger_step]
+  exact PolledRetention.Ledger.from_empty target perm
+
+theorem sealed_cut {ι : Type} [DecidableEq ι] (routes : Nat) (target : ι → Option ι)
+    {batch delivered pending : List ι} (perm : (delivered ++ pending).Perm batch) :
+    done routes (PolledRetention.Ledger.keys target batch delivered).length = true ↔
+      routes = 0 ∧ ∀ c ∈ pending, target c = none := by
+  change ((routes == 0) && (_ == 0)) = true ↔ _
+  simp only [Bool.and_eq_true, beq_iff_eq, PolledRetention.Ledger.keys_empty perm]
+
 theorem direct_admission (xs : List CancelCapacity.Request) (pool : Nat) (idle : Bool) :
     CancelCapacity.admit privateWhenIdle xs pool idle = true ↔ CancelCapacity.Allocates xs pool idle := by
   rw [direct_offer]
@@ -55,6 +76,8 @@ theorem selected_admission (xs : List CancelCapacity.Request) (pool : Nat) (idle
   simpa [h] using direct_admission xs pool idle
 
 #print axioms complete_cut
+#print axioms sealed_ledger
+#print axioms sealed_cut
 #print axioms direct_admission
 #print axioms selected_admission
 #print axioms named_sweep

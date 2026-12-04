@@ -209,6 +209,78 @@ func TestPolledControlCanItselfBeATarget(t *testing.T) {
 	takeRecycled(t, b, firstCQE.Ext, secondCQE.Ext)
 }
 
+func TestPolledControlRetentionAtEveryPrefix(t *testing.T) {
+	// Six controls can name one target or form a chain of seven requests.
+	// Deliver the targets of disjoint pairs first and their controls last.
+	for _, tc := range []struct {
+		name     string
+		parents  [6]int
+		order    [7]int
+		matching int
+	}{
+		{"shared target", [6]int{}, [7]int{0, 2, 3, 4, 5, 6, 1}, 1},
+		{"chain", [6]int{0, 1, 2, 3, 4, 5}, [7]int{1, 3, 5, 0, 6, 4, 2}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newInternalTestBackend(t)
+			streamBackendFor(b)
+			var tokens [7]takt.Token
+			var err error
+			tokens[0], err = b.Submit(NopOp{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, parent := range tc.parents {
+				tokens[i+1], err = b.Submit(CancelOp{Target: tokens[parent]})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			events := collectControlCQEs(t, b, len(tokens))
+			holdSpareContexts(t, b)
+			var done, returned [7]bool
+			var one [1]Completion
+			for step, index := range tc.order {
+				b.oneShotPending.push(events[tokens[index]])
+				if n, err := b.Poll(one[:]); n != 1 || err != nil || one[0].Token != tokens[index] {
+					t.Fatalf("delivery %d: Poll = %d, %v, %+v", step+1, n, err, one[0])
+				}
+				done[index] = true
+				var refs [7]int
+				for i, parent := range tc.parents {
+					if !done[i+1] {
+						refs[parent]++
+					}
+				}
+				var released []*uring.ExtSQE
+				held := 0
+				for i, token := range tokens {
+					var saved *uring.ExtSQE
+					if done[i] && refs[i] > 0 {
+						saved = events[token].Ext
+						held++
+					} else if done[i] && !returned[i] {
+						released = append(released, events[token].Ext)
+						returned[i] = true
+					}
+					row, present := b.controlTargets[token]
+					if present != (refs[i] > 0) || row.pending != refs[i] || row.terminal != saved {
+						t.Fatalf("delivery %d, request %d: entry %v, refs %d, saved %p; want refs %d, saved %p",
+							step+1, i, present, row.pending, row.terminal, refs[i], saved)
+					}
+				}
+				takeRecycled(t, b, released...)
+				if idle := loadToken(b.controlSQE) == 0; idle != returned[1] {
+					t.Fatalf("delivery %d: private control idle = %v, want %v", step+1, idle, returned[1])
+				}
+				if want := min(tc.matching, step+1, len(tokens)-step-1); held != want {
+					t.Fatalf("delivery %d: retained %d contexts, want %d", step+1, held, want)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamDrainUsesNamedCancelResult(t *testing.T) {
 	for _, targetFirst := range []bool{false, true} {
 		name := "control first"

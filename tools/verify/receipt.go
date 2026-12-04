@@ -313,6 +313,7 @@ import Urex.SealedRecord
 import Urex.WaitingSend
 import Urex.CallbackAdmission
 import Urex.CancelCapacity
+import Urex.PolledLedger
 import Urex.RetirementWitness
 import Urex.HostQueue
 import Urex.Preparation

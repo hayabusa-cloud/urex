@@ -116,6 +116,8 @@ func polledControlSource(decls map[string]ast.Node) (string, error) {
 		{"*StreamBackend.Drain", "err = b.Cancel(takt.NewRouteID(tok, route.generation))", "!route.cancelled && b.backend.controlTargets[tok].pending == 0", "b.backend.controlTargets[tok].pending == 0"},
 		{"*LoopBackend.Submit", "return 0, iox.ErrWouldBlock", "b.missing != noMissingReply", "b.missing == missingReplyReady"},
 		{"*LoopBackend.Submit", "return 0, err", "!ok || cancel.stream == nil || cancel.stream != b.backend.stream || cancel.id.IsZero()", "!ok || cancel.stream == nil || cancel.id.IsZero()"},
+		{"*Backend.releaseControlTarget", "b.controlTargets[target] = hold", "hold.pending != 0", "hold.pending > 1"},
+		{"*Backend.retirePolledContext", "target := takt.Token(uring.ViewExtSQE(ext).Addr())", "ext.UserData[trackedControlOffset] != 0", "ext.UserData[trackedControlOffset] != 0 && b.controlTargets[loadToken(ext)].pending == 0"},
 	} {
 		fn, ok := decls[site.method].(*ast.FuncDecl)
 		if !ok {

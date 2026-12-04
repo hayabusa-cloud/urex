@@ -21,6 +21,7 @@ import Urex.WaitingSend
 import Urex.TokenPairing
 import Urex.CallbackAdmission
 import Urex.CancelCapacity
+import Urex.PolledLedger
 import Urex.MixedPoll
 import Urex.PacketRetry
 import Urex.GrantHistory
@@ -78,6 +79,12 @@ run_cmd do
     `Urex.MixedPoll.residual_fills, `Urex.MixedPoll.exclusive, `Urex.MixedPoll.least_slots,
     `Urex.MixedPoll.live_cells, `Urex.MixedPoll.shared_write,
     `Urex.CancelCapacity.direct_rounds, `Urex.CancelCapacity.empty_ledger,
+    `Urex.PolledRetention.attainable_iff, `Urex.PolledRetention.named_cut_iff,
+    `Urex.PolledRetention.maximum_exists,
+    `Urex.PolledRetention.retained_upper, `Urex.PolledRetention.worst_order,
+    `Urex.PolledRetention.Ledger.from_empty, `Urex.PolledRetention.Ledger.live_row,
+    `Urex.PolledRetention.Ledger.mem_keys, `Urex.PolledRetention.Ledger.keys_empty,
+    `Urex.PolledRetention.Ledger.worst_replay,
     `Urex.Receipt.Reclaim.Callback.two_probes, `Urex.Receipt.Reclaim.Callback.continuation_iff,
     `Urex.Receipt.Reclaim.Pairing.same_decision,
     `Urex.Receipt.Reclaim.Pairing.identification_lower, `Urex.Receipt.Reclaim.Pairing.identification_upper,
