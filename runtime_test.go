@@ -178,9 +178,53 @@ func TestListenAndServeReportsListenSetupError(t *testing.T) {
 	}
 }
 
+func TestListenAndServeShutdownDuringListen(t *testing.T) {
+	for _, name := range []string{"complete", "retained"} {
+		t.Run(name, func(t *testing.T) {
+			h := new(listenSetupStopHandler)
+			released := name == "complete"
+			driver, err := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stopping bool) urex.DriverState {
+				return urex.DriverState{Retired: stopping && released}
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = urex.ListenAndServe(t.Context(), "tcp4", "127.0.0.1:0", driver.Middleware()(h))
+			if h.rt == nil {
+				if errors.Is(err, uring.ErrPermission) || errors.Is(err, uring.ErrNotSupported) || errors.Is(err, iofd.ErrNoMemory) {
+					t.Skipf("default ring unavailable: %v", err)
+				}
+				t.Fatalf("runtime was not bound: %v", err)
+			}
+			if released {
+				if err != nil || !h.stopped {
+					t.Fatalf("ListenAndServe = %v, stopped = %t", err, h.stopped)
+				}
+				return
+			}
+			released = true
+			if err := driver.Wake(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.rt.Stop)
+			var pending *urex.ShutdownError
+			if !errors.As(err, &pending) || pending.Runtime != h.rt || !errors.Is(err, urex.ErrDrainTimeout) || h.stopped {
+				t.Fatalf("ListenAndServe = %v, stopped = %t, want retained runtime and drain timeout", err, h.stopped)
+			}
+			if err := pending.Runtime.Shutdown(); err != nil || !h.stopped {
+				t.Fatalf("shutdown retry = %v, stopped = %t", err, h.stopped)
+			}
+		})
+	}
+}
+
 type listenSetupStopHandler struct {
-	urex.NoopHandler
+	publicRuntimeBinder
 	stopped bool
+}
+
+func (h *listenSetupStopHandler) HandleListen(context.Context, urex.Listener) {
+	h.rt.Stop()
 }
 
 func (h *listenSetupStopHandler) HandleStop(context.Context) {

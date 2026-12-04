@@ -2467,9 +2467,10 @@ func (r *Runtime) isReading(conn Conn) bool {
 }
 
 // ListenAndServe is a convenience that creates a Runtime, listens on the
-// given address, and runs the event loop until the context is done. If bounded
-// shutdown leaves live ownership, it returns a [ShutdownError] carrying the
-// Runtime so the caller can retry shutdown on the same goroutine.
+// given address, and drives [Runtime.Run] with ctx. If HandleListen requests
+// shutdown, ListenAndServe returns the result of that shutdown attempt.
+// If bounded shutdown leaves live ownership, it returns a [ShutdownError]
+// carrying the Runtime so the caller can retry shutdown on the same goroutine.
 func ListenAndServe(ctx context.Context, network, address string, handler Handler, opts ...RuntimeOptions) error {
 	o := DefaultRuntimeOptions()
 	if len(opts) > 0 {
@@ -2481,12 +2482,17 @@ func ListenAndServe(ctx context.Context, network, address string, handler Handle
 		return err
 	}
 
-	if err := rt.Listen(network, address); err != nil {
-		err = joinRuntimeErrors(err, rt.Shutdown())
-		return retainRuntimeOnIncompleteShutdown(rt, err)
+	// Own the listener dispatch so a callback's deferred shutdown result
+	// reaches the caller that owns the whole service lifecycle.
+	rt.dispatchActive = true
+	err = rt.Listen(network, address)
+	if err != nil {
+		rt.stopRequested = true
 	}
-
-	err = rt.Run(ctx)
+	err = rt.finishDispatch(err)
+	if err == nil && !rt.isStopping() {
+		err = rt.Run(ctx)
+	}
 	return retainRuntimeOnIncompleteShutdown(rt, err)
 }
 

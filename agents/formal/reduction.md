@@ -147,6 +147,10 @@ admitted_ListenFD where deferred_shutdown_fails(error)
   -> HandleError(error) / retain_admission_success
   /\ (incomplete_drain -> retain_Runtime_retry_authority)
 
+ListenAndServe where HandleListen requested shutdown
+  -> finish_dispatch -> return_shutdown_result
+  /\ (incomplete_drain -> return_ShutdownError_with_Runtime)
+
 Poll where not_started
   -> fail(ErrNotStarted)
 
