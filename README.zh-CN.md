@@ -68,7 +68,7 @@ UDP 保留每个数据报的边界和发送方地址，即使载荷为空也是�
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | 处理 TCP 连接、UDP 数据报和定时器。可以使用 `Run`，也可以自行调用 `Start` 和 `Poll`。运行时拥有已接受的套接字。回调应尽快返回。 |
 | [`Backend`](agents/surfaces/backend.md) | 提交单次操作，按令牌匹配完成事件。在观察到目标操作完成前，保持普通 I/O 缓冲区有效。`AcceptOp` 或 `OpenAtOp` 成功后，返回的文件描述符由你移交或关闭。 |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | 单次操作完成时，由 `takt.Loop` 恢复挂起的计算。调用 `Loop.Drain` 后，仍须保留已受理的 I/O 所用的缓冲区，直到从后端收到相应的完成事件。 |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | 单次操作完成时，由 `takt.Loop` 恢复挂起的计算。如需在 I/O 完成前调用 `Loop.Drain`，请记录 `LoopBackend.Submit` 返回的原生令牌，并保留各个缓冲区，直到收到对应操作的完成事件。 |
 | [`StreamBackend`](agents/surfaces/stream.md) | 订阅一次，连续接收新连接或读取结果。即使是最后一个事件（`More == false`），也要检查 `HasValue`。接收结果的 `Value.HasBuffer` 为真时，即使发生错误，也能从结果中取得所选缓冲区的组号和 ID。每次成功接受连接后，都要移交或关闭相应的套接字。 |
 
 与 AI 编程助手协作时，可以按任务查找所选接口的所有权规则和检查项。[任务索引](agents/INDEX.md) · [连接策略](docs/policy.md) · [按用途查找示例](examples/README.md)

@@ -83,20 +83,26 @@ func (ps *Participants[T]) Remove(conn Conn) (*Participant[T], bool) {
 }
 
 // ForEach invokes fn for every participant. If fn returns false, iteration
-// stops early. The callback must not call other Participants methods on the
-// same collection (deadlock risk on the same shard lock).
+// stops early. Each call runs with the current shard locked. If fn panics,
+// ForEach releases the lock and propagates the panic. The callback must not
+// call other Participants methods on the same collection.
 func (ps *Participants[T]) ForEach(fn func(*Participant[T]) bool) {
 	for i := range ps.shards {
-		s := &ps.shards[i]
-		s.mu.Lock()
-		for _, p := range s.conns {
-			if !fn(p) {
-				s.mu.Unlock()
-				return
-			}
+		if !ps.shards[i].forEach(fn) {
+			return
 		}
-		s.mu.Unlock()
 	}
+}
+
+func (s *shard[T]) forEach(fn func(*Participant[T]) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.conns {
+		if !fn(p) {
+			return false
+		}
+	}
+	return true
 }
 
 // Len returns the total number of participants across all shards.

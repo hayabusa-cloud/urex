@@ -6,7 +6,7 @@ The [runner witness](../../examples/runner/README.md) retains target identities 
 
 | Owner | Procedure | Unresolved state |
 |-------|-----------|------------------|
-| Backend / LoopBackend caller | Stop admission; cancel or drain accepted targets; observe target completions; close fds and stop the ring when backing can be released. | Interpreter exit or a cancel result leaves unsettled targets owned by the caller. |
+| Backend / LoopBackend caller | [Record native tokens at submission](../surfaces/loop-backend.md#retirement). Stop admission, cancel or drain accepted targets, and match their terminal completions before closing fds and stopping the ring. | Interpreter exit or a cancel result leaves unsettled targets owned by the caller. |
 | StreamBackend caller | Seal admission and call `Drain()`. On `iox.ErrWouldBlock`, service both pollers, handle all results, then retry. This also recovers native routes after `takt.SubscriptionLoop.Drain`. | A nil drain settles streams and shared token controls. The caller still owns other one-shots, raw operations and acquired resources. |
 | Runtime owner | Call Shutdown for an explicit result; Runtime drains connection, listener and timer targets before close. | ErrDrainTimeout retains the Runtime and resources; retry Shutdown/Stop on the same goroutine. |
 | Driver / Datagrams | Stop admission, drive mandatory retirement, and return caller-held transport capabilities. | A stopped driver or physically closed UDP socket can still have live protocol or storage obligations. |

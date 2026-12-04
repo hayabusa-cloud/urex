@@ -68,7 +68,7 @@ Proactor モデルでは、先に操作を投入し、後からその完了を�
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | TCP 接続、UDP データグラム、タイマーを扱います。`Run` にループを任せることも、自分で `Start` と `Poll` を呼ぶこともできます。受け入れたソケットはランタイムが所有します。コールバックは速やかに戻るようにします。 |
 | [`Backend`](agents/surfaces/backend.md) | 単発の操作を投入し、トークンで完了通知と対応付けます。通常の I/O バッファは、対象操作の完了を確認するまで有効に保ちます。`AcceptOp` や `OpenAtOp` が成功したら、受け取ったファイル記述子を引き渡すか、自分で閉じます。 |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了すると、`takt.Loop` が中断中の計算を再開します。`Loop.Drain` を呼んだ後も、受理済みの I/O の完了をバックエンドで確認するまでは、そのバッファを有効に保ちます。 |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了すると、`takt.Loop` が中断中の計算を再開します。完了を待たずに `Loop.Drain` を呼ぶ場合は、`LoopBackend.Submit` が返すネイティブトークンを記録し、対応する操作の完了を受け取るまで各バッファを保持します。 |
 | [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信結果の `Value.HasBuffer` が真なら、エラー時もバッファのグループと ID が分かります。受け入れたソケットは一つずつ引き渡すか閉じます。 |
 
 コーディングエージェントと作業する場合は、タスク別索引から、選んだ API の所有権の規則と確認項目をたどれます。[タスク別索引](agents/INDEX.md) · [接続ポリシー](docs/policy.md) · [用途別のサンプル](examples/README.md)

@@ -31,6 +31,11 @@ const (
 // requests and stop polling through the former reader. Drive [StreamBackend.Poll]
 // separately for stream events. Use [StreamBackend.CancelExpr] when the loop
 // needs the result of a route cancellation.
+//
+// To support early loop disposal, wrap Submit to retain each accepted native
+// token with its operands. Match terminal completions in the wrapper's Poll
+// before returning the batch to the loop. Loop.Drain also counts work awaiting
+// native admission.
 type LoopBackend struct {
 	backend     *Backend
 	completions []Completion

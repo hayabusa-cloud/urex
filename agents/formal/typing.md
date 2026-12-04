@@ -104,6 +104,8 @@ Gamma(Participants[T]) | Theta
         /\ ForEach_callback does_not_reenter(same_collection)
 ```
 
+`ForEach` holds one shard through its visitor calls. It releases that shard before visiting the next one, returning early or propagating a visitor panic.
+
 ```text
 rawCQEOutcome(cqe) = wouldBlock
 ------------------------------------------

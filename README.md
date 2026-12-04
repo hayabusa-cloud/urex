@@ -68,7 +68,7 @@ In the Proactor model, you submit an operation and handle its completion later. 
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | Handle TCP connections, UDP datagrams, and timers. Let `Run` drive the loop, or call `Start` and `Poll` yourself. The runtime owns accepted sockets. Keep callbacks brief. |
 | [`Backend`](agents/surfaces/backend.md) | Submit one-shot operations and match completions by token. Keep ordinary I/O buffers live until you observe the operation’s completion. A successful `AcceptOp` or `OpenAtOp` gives you a file descriptor to transfer or close. |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a `takt.Loop` resume a suspended computation when a one-shot operation completes. After `Loop.Drain`, keep each accepted request’s buffer live until you collect its completion from the backend. |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a `takt.Loop` resume a suspended computation when a one-shot operation completes. To use `Loop.Drain` early, record native tokens at `LoopBackend.Submit` and keep each buffer live through its target completion. |
 | [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once for repeated accepts or reads. Check `HasValue` even on the final event (`More == false`). A receive with `Value.HasBuffer` reports the buffer group and ID, even on error. Transfer or close every accepted socket. |
 
 When working with a coding agent, use the task index to find the ownership rules and checks for the API you choose. [Task index](agents/INDEX.md) · [Connection policies](docs/policy.md) · [Examples by task](examples/README.md)

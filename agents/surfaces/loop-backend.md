@@ -6,7 +6,7 @@ Choose `NewLoopBackend(b)` to run one-shot continuations through `takt.Loop`. Us
 
 For a computation returning `int32`, use `takt.NewLoop[*urex.LoopBackend, int32](adapter, capacity, options...)`. Supply positive local capacity. Submit admits a computation locally; Poll offers its reached operation and retains proven nonaccepting backpressure. The caller still owns native retirement. The separate [runner example](../../examples/runner/README.md) demonstrates a bounded native owner with held cleanup capacity; it does not change this adapter.
 
-`Loop.Drain` discards the loop’s pending continuations. An accepted read can still write into its buffer afterward. The native owner keeps the buffer live and polls for the target completion. A fresh loop can admit a previously refused expression. [TestLoopBackendDrainKeepsNativeRead](../../backend_test.go#L473)
+`Loop.Drain` counts discarded continuations, including operations awaiting admission. An accepted read can still write into its buffer afterward. A fresh loop can admit an expression refused at local admission. [Retiring accepted reads](#retirement)
 
 ## Owns
 
@@ -43,7 +43,13 @@ func receive(fd int32) kont.Expr[urex.CQEResult] {
 
 ## Retirement
 
-Interpreter completion or continuation disposal does not cancel kernel activity. Preserve the request-resource ledger until target completions settle, including when the interpreter exits on an error. Then retire the caller-owned ring under the [shutdown recipe](../recipes/shutdown.md).
+If the loop can exit with reads outstanding, pass a caller-owned wrapper around `*urex.LoopBackend` to `takt.NewLoop`. The same owner keeps the buffers through ordinary polling, early disposal and loop errors.
+
+- In `Submit`, reserve room for a read before offering it. On success, store the returned native token and the read’s buffer. A refused offer creates no native obligation. Keep its operands available until the loop retries or discards the suspension.
+- In `Poll`, match the entire returned batch to those records before returning it to the loop. The target’s terminal completion ends that read attempt’s use of the buffer. Record each accepted retry as a separate attempt. Token zero identifies the adapter’s local missing-route reply.
+- After `Loop.Drain`, continue servicing the outstanding records with one poller. An empty poll leaves them live. When handing off to direct `Backend.Poll`, transfer the records and match completions there. Release each buffer once its last use ends.
+
+[One-slot read owner and handoff test](../../backend_test.go#L475) · [Shutdown recipe](../recipes/shutdown.md)
 
 ## Costs
 

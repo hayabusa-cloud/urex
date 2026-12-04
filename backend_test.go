@@ -470,66 +470,136 @@ func TestBackendPollRemoveOpRemovesByReturnedToken(t *testing.T) {
 	}
 }
 
+// loopReadOwner is the sole one-shot reader. Its single slot keeps an
+// accepted read's backing reachable across loop disposal.
+type loopReadOwner struct {
+	adapter *urex.LoopBackend
+	token   takt.Token
+	buffer  []byte
+}
+
+func (o *loopReadOwner) Submit(op kont.Operation) (takt.Token, error) {
+	read, ok := op.(urex.ReadOp)
+	if !ok {
+		return 0, urex.ErrInvalidParam
+	}
+	if o.token != 0 {
+		return 0, iox.ErrWouldBlock
+	}
+	tok, err := o.adapter.Submit(op)
+	if err == nil {
+		o.token, o.buffer = tok, read.Buf
+	}
+	return tok, err
+}
+
+func (o *loopReadOwner) observe(token takt.Token) {
+	if token == o.token {
+		o.token, o.buffer = 0, nil
+	}
+}
+
+func (o *loopReadOwner) Poll(out []takt.Completion) (int, error) {
+	n, err := o.adapter.Poll(out)
+	for _, c := range out[:n] {
+		o.observe(c.Token)
+	}
+	return n, err
+}
+
 func TestLoopBackendDrainKeepsNativeRead(t *testing.T) {
-	b := newTestBackend(t)
-	pair, err := sock.UnixSocketPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pair[0].Close()
-	defer pair[1].Close()
-	if err = pair[0].FD().SetNonblock(false); err != nil {
-		t.Fatal(err)
-	}
-	adapter := urex.NewLoopBackend(b)
-	l := takt.NewLoop[*urex.LoopBackend, int32](adapter, 1, takt.WithMaxCompletions(1))
-	var buf [1]byte
-	resumed := false
-	read := kont.ExprSuspend[int32](&kont.EffectFrame[kont.Erased]{Operation: urex.ReadOp{FD: int32(pair[0].FD().Raw()), Buf: buf[:]}, Resume: func(v kont.Erased) kont.Erased { resumed = true; return v.(int32) }, Next: kont.ReturnFrame{}})
-	if _, done, err := l.SubmitExpr(read); err != nil || done {
-		t.Fatal(done, err)
-	}
-	retry := backendNopExpr()
-	if _, _, err := l.SubmitExpr(retry); err != urex.ErrWouldBlock {
-		t.Fatalf("full loop: %v", err)
-	}
-	if got, err := l.Poll(); err != nil || len(got) != 0 {
-		t.Fatal(got, err)
-	}
-	if l.Drain() != 1 || l.Pending() != 0 {
-		t.Fatal("logical continuation remained")
-	}
-	if n, err := pair[1].Write([]byte{0x73}); n != 1 || err != nil {
-		t.Fatal(n, err)
-	}
-	var out [1]urex.Completion
-	until := time.Now().Add(2 * time.Second)
-	for {
-		n, err := b.Poll(out[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n != 0 {
-			break
-		}
-		if time.Now().After(until) {
-			t.Fatal("abandoned target did not settle")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if out[0].Token == 0 || out[0].Err != nil || out[0].Value.Res != 1 || buf[0] != 0x73 || resumed {
-		t.Fatalf("settlement %+v, byte %x, resumed %v", out[0], buf[0], resumed)
-	}
-	if l.Failed() != takt.ErrDisposed {
-		t.Fatal(l.Failed())
-	}
-	fresh := takt.NewLoop[*urex.LoopBackend, int32](adapter, 1, takt.WithMaxCompletions(1))
-	defer fresh.Drain()
-	if _, done, err := fresh.SubmitExpr(retry); done || err != nil {
-		t.Fatal(done, err)
-	}
-	got, err := fresh.Run()
-	if err != nil || len(got) != 1 || got[0] != 0 {
-		t.Fatal(got, err)
+	for _, phase := range []string{"deferred", "in-flight", "completed"} {
+		t.Run(phase, func(t *testing.T) {
+			b := newTestBackend(t)
+			pair, err := sock.UnixSocketPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pair[0].Close()
+			defer pair[1].Close()
+			if err := pair[0].FD().SetNonblock(false); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "deferred" {
+				ring := b.Ring()
+				for ext := ring.ExtSQE(); ext != nil; ext = ring.ExtSQE() {
+					defer ring.PutExtSQE(ext)
+				}
+			}
+
+			owner := &loopReadOwner{adapter: urex.NewLoopBackend(b)}
+			l := takt.NewLoop[*loopReadOwner, int32](owner, 1, takt.WithMaxCompletions(1))
+			defer l.Drain()
+			var buf [1]byte
+			resumed := false
+			read := kont.ExprSuspend[int32](&kont.EffectFrame[kont.Erased]{
+				Operation: urex.ReadOp{FD: int32(pair[0].FD().Raw()), Buf: buf[:]},
+				Resume: func(v kont.Erased) kont.Erased {
+					resumed = true
+					return v.(int32)
+				},
+				Next: kont.ReturnFrame{},
+			})
+			if _, done, err := l.SubmitExpr(read); done || err != nil {
+				t.Fatal(done, err)
+			}
+			retry := backendNopExpr()
+			if _, _, err := l.SubmitExpr(retry); err != urex.ErrWouldBlock {
+				t.Fatalf("full loop: %v", err)
+			}
+			if got, err := l.Poll(); len(got) != 0 || err != nil || l.Pending() != 1 || l.Ready() {
+				t.Fatal("unexpected loop state after offer", got, err, l.Pending(), l.Ready())
+			}
+
+			if phase != "completed" {
+				if n := l.Drain(); n != 1 || l.Pending() != 0 || l.Failed() != takt.ErrDisposed {
+					t.Fatal("unexpected loop state after drain", n, l.Pending(), l.Failed())
+				}
+			}
+			if n, err := pair[1].Write([]byte{0x73}); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+			if phase == "deferred" {
+				if owner.token != 0 || owner.buffer != nil || resumed {
+					t.Fatal("refused read retained or resumed")
+				}
+				if err := pair[0].FD().SetNonblock(true); err != nil {
+					t.Fatal(err)
+				}
+				var unread [1]byte
+				if n, err := pair[0].Read(unread[:]); n != 1 || err != nil || unread[0] != 0x73 {
+					t.Fatal("peer byte was not available", n, err, unread)
+				}
+				return
+			}
+			if owner.token == 0 || len(owner.buffer) != 1 || &owner.buffer[0] != &buf[0] {
+				t.Fatal("accepted read lost its token or buffer")
+			}
+			if phase == "completed" {
+				got, err := l.Run()
+				if err != nil || len(got) != 1 || got[0] != 1 || !resumed || buf[0] != 0x73 {
+					t.Fatal("live loop read", got, err, resumed, buf)
+				}
+				if n := l.Drain(); n != 0 || owner.token != 0 || owner.buffer != nil {
+					t.Fatal("completed read retained", n, owner.token)
+				}
+				return
+			}
+
+			c := pollOne(t, b, owner.token)
+			owner.observe(c.Token)
+			if c.Err != nil || c.Value.Res != 1 || buf[0] != 0x73 || resumed || owner.buffer != nil {
+				t.Fatal("read after handoff", c, buf, resumed)
+			}
+			fresh := takt.NewLoop[*urex.LoopBackend, int32](owner.adapter, 1, takt.WithMaxCompletions(1))
+			defer fresh.Drain()
+			if _, done, err := fresh.SubmitExpr(retry); done || err != nil {
+				t.Fatal(done, err)
+			}
+			got, err := fresh.Run()
+			if err != nil || len(got) != 1 || got[0] != 0 {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }
