@@ -8,7 +8,6 @@ package urex
 
 import (
 	"context"
-	"errors"
 	"runtime"
 	"slices"
 	"testing"
@@ -151,8 +150,8 @@ func TestRuntimeRunIdleCancellation(t *testing.T) {
 	rt := newInternalTestRuntime(t, NoopHandler{})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := rt.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("idle Run = %v, want deadline exceeded", err)
+	if err := rt.Run(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("idle Run = %v, want plain deadline exceeded", err)
 	}
 	if !rt.stopComplete {
 		t.Fatal("idle cancellation did not finish shutdown")

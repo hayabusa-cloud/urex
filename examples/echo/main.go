@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log"
 	"time"
 
@@ -12,22 +11,22 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	rt, err := urex.NewRuntime(urex.NewEchoHandler(nil), urex.DefaultRuntimeOptions())
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := run(rt); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run() error {
-	rt, err := urex.NewRuntime(urex.NewEchoHandler(nil), urex.DefaultRuntimeOptions())
-	if err != nil {
-		return err
-	}
-
+func run(rt *urex.Runtime) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 
-	if err := rt.Run(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-		return err
+	err := rt.Run(ctx)
+	if err == context.DeadlineExceeded {
+		return nil
 	}
-	return nil
+	return err
 }

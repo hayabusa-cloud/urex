@@ -59,7 +59,7 @@ The built-in handler attempts one send per input chunk. If the queue is full, th
 
 ## Let a context stop an idle runtime
 
-The repository also includes a smaller example of the lifecycle alone. `NewRuntime` binds the same handler, and `Run` drives an idle loop until its one-millisecond context expires. Run it from the repository root. It exits silently on success. [Example source](main.go)
+The repository also includes a smaller example of the lifecycle alone. `NewRuntime` binds the same handler, and `Run` drives an idle loop until its one-millisecond context expires. The command exits silently on a clean deadline and reports any shutdown error. Run it from the repository root. [Example source](main.go)
 
 ```sh
 go run ./examples/echo

@@ -1015,6 +1015,9 @@ func (w *runtimeWait) reset() {
 // Scheduler delay is outside this polling budget; it is not a timer-delivery
 // guarantee. Run blocks until the event loop exits. Caller-driven Poll does
 // not apply this wait policy.
+//
+// When the loop observes context cancellation, Run returns the context error
+// if shutdown succeeds. If shutdown also fails, the result wraps both errors.
 func (r *Runtime) Run(ctx context.Context) error {
 	if err := r.Start(ctx); err != nil {
 		return err
