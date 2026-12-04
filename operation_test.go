@@ -8,14 +8,19 @@ package urex_test
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"unsafe"
 
+	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
 )
 
 func TestNopOpZeroSize(t *testing.T) {
@@ -151,6 +156,7 @@ func completeFileOp(t *testing.T, b *urex.Backend, op kont.Operation) int32 {
 		t.Fatalf("Submit(%T): %v", op, err)
 	}
 	c := pollOne(t, b, tok)
+	runtime.KeepAlive(op)
 	if c.Err != nil {
 		t.Fatalf("%T completion: %v", op, c.Err)
 	}
@@ -280,16 +286,159 @@ func TestFileOpsRejectOffsetBelowFilePosition(t *testing.T) {
 		urex.ReadFixedOp{FD: fd, BufIndex: 0, Offset: -2},
 		urex.WriteFixedOp{FD: fd, BufIndex: 0, N: 1, Offset: -2},
 	}
-	// A rejected submission returns its request context: these rejections
-	// outnumber the backend's contexts.
-	for range 64 {
-		for _, op := range ops {
-			if tok, err := b.Submit(op); tok != 0 || !errors.Is(err, urex.ErrInvalidParam) {
-				t.Fatalf("Submit(%T) = %d, %v, want 0, ErrInvalidParam", op, tok, err)
-			}
+	var held []*uring.ExtSQE
+	for ext := b.Ring().ExtSQE(); ext != nil; ext = b.Ring().ExtSQE() {
+		held = append(held, ext)
+	}
+	if len(held) == 0 {
+		t.Fatal("fresh ring has no request contexts")
+	}
+	defer func() {
+		for _, ext := range held {
+			b.Ring().PutExtSQE(ext)
+		}
+	}()
+	for _, op := range ops {
+		if tok, err := b.Submit(op); tok != 0 || !errors.Is(err, urex.ErrWouldBlock) {
+			t.Errorf("Submit(%T) with full pool = %d, %v, want 0, ErrWouldBlock", op, tok, err)
+		}
+	}
+	// Every refusal must return the only available context to the next caller.
+	last := len(held) - 1
+	b.Ring().PutExtSQE(held[last])
+	held = held[:last]
+	for _, op := range ops {
+		if tok, err := b.Submit(op); tok != 0 || !errors.Is(err, urex.ErrInvalidParam) {
+			t.Fatalf("Submit(%T) = %d, %v, want 0, ErrInvalidParam", op, tok, err)
 		}
 	}
 	if n := completeFileOp(t, b, urex.ReadOp{FD: fd, Buf: buf}); string(buf[:n]) != "abcd" {
 		t.Fatalf("read after rejections = %q, want %q", buf[:n], "abcd")
+	}
+}
+
+func TestFilePositionAcrossOpenDescriptions(t *testing.T) {
+	b := newTestBackend(t)
+	f, fd := newOffsetFile(t)
+	original := iofd.FD(fd)
+	alias, err := original.Dup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alias.Close()
+
+	dir, err := os.Open(filepath.Dir(f.Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	separate := iofd.FD(completeFileOp(t, b, urex.OpenAtOp{
+		FD:        int32(dir.Fd()),
+		Pathname:  filepath.Base(f.Name()),
+		OpenFlags: uint32(os.O_RDONLY),
+	}))
+	defer separate.Close()
+	if _, err := f.Seek(-2, io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	var buf [4]byte
+	read := func(fd int32, want string) {
+		t.Helper()
+		n := completeFileOp(t, b, urex.ReadOp{FD: fd, Buf: buf[:], Offset: -1})
+		if n != int32(len(want)) || string(buf[:n]) != want {
+			t.Fatalf("read fd %d = %d, %q, want %q", fd, n, buf, want)
+		}
+	}
+	read(alias.Raw(), "op")
+	read(fd, "")
+	read(separate.Raw(), "abcd")
+
+	tok, err := b.Submit(urex.WriteOp{FD: separate.Raw(), Buf: buf[:], Offset: -1})
+	if err != nil || tok == 0 {
+		t.Fatalf("submit write to read-only file = %d, %v", tok, err)
+	}
+	c := pollOne(t, b, tok)
+	if !errors.Is(c.Err, zcall.Errno(zcall.EBADF)) || c.Value.Res != -int32(zcall.EBADF) {
+		t.Fatalf("write completion = %+v, want EBADF", c)
+	}
+	read(separate.Raw(), "efgh")
+	read(alias.Raw(), "")
+}
+
+func TestFileWritesOnAppendFile(t *testing.T) {
+	b := newTestBackend(t)
+	f, _ := newOffsetFile(t)
+	app, err := os.OpenFile(f.Name(), os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	fd := int32(app.Fd())
+	buffer := b.Ring().RegisteredBuffer(0)
+	if len(buffer) < 1 {
+		t.Fatal("missing registered write buffer")
+	}
+	buffer[0] = 'Z'
+	completeFileOp(t, b, urex.WriteOp{FD: fd, Buf: []byte("X"), Offset: 1})
+	completeFileOp(t, b, urex.WriteVOp{FD: fd, IOVs: [][]byte{[]byte("Y")}})
+	completeFileOp(t, b, urex.WriteFixedOp{FD: fd, BufIndex: 0, N: 1, Offset: 2})
+	if pos, err := app.Seek(0, io.SeekCurrent); err != nil || pos != 0 {
+		t.Fatalf("cursor after positional append = %d, %v, want 0", pos, err)
+	}
+	completeFileOp(t, b, urex.WriteOp{FD: fd, Buf: []byte("W"), Offset: -1})
+	if res := completeFileOp(t, b, urex.SyncOp{FD: fd}); res != 0 {
+		t.Fatalf("fsync = %d, want 0", res)
+	}
+	data, err := os.ReadFile(f.Name())
+	if err != nil || string(data) != offsetFileData+"XYZW" {
+		t.Fatalf("append contents = %q, %v", data, err)
+	}
+	if pos, err := app.Seek(0, io.SeekCurrent); err != nil || pos != int64(len(data)) {
+		t.Fatalf("cursor after current-position append = %d, %v, want %d", pos, err, len(data))
+	}
+}
+
+func TestFileSpliceAndTee(t *testing.T) {
+	b := newTestBackend(t)
+	f, fd := newOffsetFile(t)
+	if _, err := f.Seek(-3, io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	pipe := func() (*os.File, *os.File) {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = r.Close()
+			_ = w.Close()
+		})
+		return r, w
+	}
+	src, srcWriter := pipe()
+	dst, dstWriter := pipe()
+	splice := urex.SpliceOp{FDIn: fd, FDOut: int32(srcWriter.Fd()), N: 8}
+	if n := completeFileOp(t, b, splice); n != 3 {
+		t.Fatalf("splice at end of file = %d, want 3", n)
+	}
+	if n := completeFileOp(t, b, splice); n != 0 {
+		t.Fatalf("splice at EOF = %d, want 0", n)
+	}
+	if err := srcWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tee := urex.TeeOp{FDIn: int32(src.Fd()), FDOut: int32(dstWriter.Fd()), Length: 2}
+	if n := completeFileOp(t, b, tee); n != 2 {
+		t.Fatalf("tee = %d, want 2", n)
+	}
+	if err := dstWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(dst); err != nil || string(data) != "no" {
+		t.Fatalf("tee destination = %q, %v, want no", data, err)
+	}
+	if data, err := io.ReadAll(src); err != nil || string(data) != "nop" {
+		t.Fatalf("tee source = %q, %v, want nop", data, err)
 	}
 }

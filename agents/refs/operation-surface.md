@@ -16,7 +16,11 @@ Choose the operation by who owns the request. `Backend` submits one-shot request
 
 ## File positions
 
-`ReadOp`, `WriteOp`, `ReadFixedOp` and `WriteFixedOp` carry an `Offset int64`. Zero selects absolute file offset zero, a positive value selects that absolute offset, and `-1` uses and advances the file's current position. Values below `-1` fail submission with `ErrInvalidParam`. Let one `-1` operation on a file complete before submitting the next; overlapping operations start at an unspecified position. `ReadVOp` and `WriteVOp` always start at offset zero.
+`ReadOp`, `WriteOp`, `ReadFixedOp` and `WriteFixedOp` carry an `Offset int64`. On a seekable file, a nonnegative offset requests an absolute byte position and leaves the shared file position unchanged. The default requests byte zero. `ReadVOp` and `WriteVOp` always submit offset zero. On a regular file opened with `O_APPEND`, Linux places ordinary, vectored and fixed-buffer writes at EOF even with an explicit offset. [Linux append handling](https://github.com/torvalds/linux/blob/v6.18/fs/read_write.c#L1633-L1654) · [Positional writes](https://man7.org/linux/man-pages/man2/pread.2.html#BUGS)
+
+An offset of `-1` uses the current position of the open file description and updates it to the end of a successful transfer. Duplicated descriptors share that position. A separate open of the same file has its own position. When order matters, wait for each current-position operation to complete before submitting the next on the same description. [io_uring file positions](https://man7.org/linux/man-pages/man3/io_uring_prep_write.3.html#DESCRIPTION)
+
+`Backend.Submit` first acquires a request context. An exhausted pool returns `ErrWouldBlock`. With a context available, an offset below `-1` returns `ErrInvalidParam`. Both errors leave the request unsubmitted. [Submission](../../backend.go) · [Offset tests](../../operation_test.go)
 
 ## Poll control
 

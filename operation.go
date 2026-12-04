@@ -25,9 +25,9 @@ type AcceptOp struct {
 	ListenerFD int32
 }
 
-// AcceptMultiShotOp performs multi-shot accept.
-// Submit it through [StreamBackend] or [Runtime]; generic [Backend.Submit]
-// rejects multishot operations because [takt.Loop] is one-shot.
+// AcceptMultiShotOp accepts connections on a listener through [StreamBackend.Subscribe].
+// [Backend.Submit] accepts only one-shot operations. [Runtime.Listen] and
+// [Runtime.ListenFD] manage their own accept subscriptions.
 type AcceptMultiShotOp struct {
 	ListenerFD int32
 }
@@ -41,11 +41,14 @@ type ConnectOp struct {
 // ReadOp reads from a file descriptor into a buffer.
 // Caller must keep Buf valid until the target completion is observed.
 //
-// For seekable files, offset zero selects absolute file offset zero, a positive
-// offset selects that absolute position, and -1 uses and advances the file's
-// current position. Values below -1 fail submission with [ErrInvalidParam].
-// Caller must let one -1 operation on a file complete before submitting the
-// next; overlapping ones start at an unspecified position.
+// On a seekable file, a nonnegative Offset requests that byte position and
+// leaves the shared file position unchanged. The zero value requests byte zero.
+// Offset -1 uses the current position of the open file description and updates
+// it on success. Serialize current-position operations on that description,
+// including through duplicated descriptors, when their order matters.
+// [Backend.Submit] needs a request context before it validates Offset.
+// It returns [ErrWouldBlock] if the pool is full and [ErrInvalidParam] for
+// values below -1 once a context is available.
 type ReadOp struct {
 	FD     int32
 	Buf    []byte
@@ -54,7 +57,8 @@ type ReadOp struct {
 
 // WriteOp writes a buffer to a file descriptor.
 // Caller must keep Buf valid until the target completion is observed.
-// Offset follows the [ReadOp] rules.
+// Offset follows [ReadOp]. On a regular file opened with O_APPEND, Linux
+// places writes at EOF even when Offset is nonnegative.
 type WriteOp struct {
 	FD     int32
 	Buf    []byte
@@ -70,8 +74,8 @@ type ReadVOp struct {
 	IOVs [][]byte
 }
 
-// WriteVOp performs vectored write to a file descriptor, starting at file
-// offset zero.
+// WriteVOp performs a vectored write with a submitted offset of zero.
+// On a regular file opened with O_APPEND, Linux places the write at EOF.
 // Caller must keep IOVs and their backing buffers valid until the target
 // completion is observed.
 type WriteVOp struct {
@@ -92,7 +96,7 @@ type ReadFixedOp struct {
 // WriteFixedOp writes from a registered buffer at the given index.
 // The registered buffer table must remain valid until the target completion is
 // observed.
-// Offset follows the [ReadOp] rules.
+// Offset and append placement follow [WriteOp].
 type WriteFixedOp struct {
 	FD       int32
 	BufIndex int
@@ -110,9 +114,8 @@ type ReceiveOp struct {
 	Buf []byte
 }
 
-// ReceiveMultiShotOp performs multi-shot receive.
-// Submit it through [StreamBackend]; generic [Backend.Submit] rejects
-// multishot operations because [takt.Loop] is one-shot.
+// ReceiveMultiShotOp requests repeated socket receives through [StreamBackend.Subscribe].
+// [Backend.Submit] accepts only one-shot operations.
 // Buf must be nil: io_uring multishot receive requires buffer selection from a
 // kernel-provided buffer ring. Stream completions expose the selected buffer
 // identity through [CQEResult].
@@ -170,7 +173,9 @@ type ListenOp struct {
 	Backlog int
 }
 
-// SpliceOp performs zero-copy data transfer between two file descriptors.
+// SpliceOp transfers up to N bytes from FDIn to FDOut through the kernel.
+// At least one descriptor must be a pipe. A regular file uses and advances
+// its current position by the number of bytes transferred.
 type SpliceOp struct {
 	FDOut int32
 	FDIn  int32
@@ -184,12 +189,13 @@ type TeeOp struct {
 	Length int
 }
 
-// SyncOp submits an fsync for the file descriptor in SQEContext.
+// SyncOp submits an fsync for FD.
 type SyncOp struct {
 	FD int32
 }
 
-// OpenAtOp opens a file relative to a directory file descriptor.
+// OpenAtOp resolves a relative Pathname against directory FD.
+// A successful completion returns a caller-owned file descriptor in [CQEResult.Res].
 type OpenAtOp struct {
 	FD        int32
 	Pathname  string

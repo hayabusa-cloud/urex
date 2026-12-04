@@ -155,6 +155,17 @@ func TestBackendDefaultOptions(t *testing.T) {
 	}
 }
 
+func TestBackendRejectsInvalidRingOptions(t *testing.T) {
+	opts := urex.DefaultBackendOptions()
+	opts.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = 0 }}
+	if b, err := urex.NewBackend(opts); b != nil || !errors.Is(err, urex.ErrInvalidParam) {
+		t.Fatalf("NewBackend with zero entries = %v, %v", b, err)
+	}
+	if s, err := urex.NewStreamBackend(opts); s != nil || !errors.Is(err, urex.ErrInvalidParam) {
+		t.Fatalf("NewStreamBackend with zero entries = %v, %v", s, err)
+	}
+}
+
 func TestBackendSubmitUnknownOpReturnsError(t *testing.T) {
 	b := newTestBackend(t)
 
@@ -168,11 +179,56 @@ func TestBackendSubmitUnknownOpReturnsError(t *testing.T) {
 func TestBackendSubmitRejectsMultishotOps(t *testing.T) {
 	b := &urex.Backend{}
 
-	if _, err := b.Submit(urex.AcceptMultiShotOp{ListenerFD: 7}); !errors.Is(err, takt.ErrUnsupportedMultishot) {
-		t.Fatalf("AcceptMultiShotOp err = %v, want %v", err, takt.ErrUnsupportedMultishot)
+	if tok, err := b.Submit(urex.AcceptMultiShotOp{ListenerFD: 7}); tok != 0 || !errors.Is(err, takt.ErrUnsupportedMultishot) {
+		t.Fatalf("submit multishot accept = %d, %v, want 0, ErrUnsupportedMultishot", tok, err)
 	}
-	if _, err := b.Submit(urex.ReceiveMultiShotOp{FD: 8}); !errors.Is(err, takt.ErrUnsupportedMultishot) {
-		t.Fatalf("ReceiveMultiShotOp err = %v, want %v", err, takt.ErrUnsupportedMultishot)
+	if tok, err := b.Submit(urex.ReceiveMultiShotOp{FD: 8}); tok != 0 || !errors.Is(err, takt.ErrUnsupportedMultishot) {
+		t.Fatalf("submit multishot receive = %d, %v, want 0, ErrUnsupportedMultishot", tok, err)
+	}
+}
+
+func TestStreamBackendReceiveAfterRefusal(t *testing.T) {
+	s := drainStream(t, 1)
+	defer s.Ring().Stop()
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+
+	op := urex.ReceiveMultiShotOp{FD: pair[0].FD().Raw(), Buf: []byte{}}
+	if id, err := s.Subscribe(op); !id.IsZero() || !errors.Is(err, urex.ErrInvalidParam) {
+		t.Fatalf("subscribe with non-nil empty buffer = %v, %v", id, err)
+	}
+	op.Buf = nil
+	id, err := s.Subscribe(op)
+	if err != nil || id.IsZero() {
+		t.Fatalf("subscribe with buffer selection = %v, %v", id, err)
+	}
+	if err := pair[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForQueuedCQEs(t, s.Ring(), 1)
+	if n, err := s.Poll(nil); n != 0 || err != nil {
+		t.Fatalf("empty poll with EOF queued = %d, %v", n, err)
+	}
+	var out [1]takt.StreamCompletion[urex.CQEResult]
+	if n, err := s.Poll(out[:]); n != 1 || err != nil {
+		t.Fatalf("poll for EOF = %d, %v", n, err)
+	}
+	c := out[0]
+	if c.ID != id || c.More || !c.HasValue || c.Value.Res != 0 || c.EventErr != nil {
+		t.Fatalf("terminal receive for %v = %+v", id, c)
+	}
+	if err := s.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ring().Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Poll(out[:]); n != 0 || !errors.Is(err, uring.ErrClosed) {
+		t.Fatalf("poll after ring stop = %d, %v, want 0, ErrClosed", n, err)
 	}
 }
 
