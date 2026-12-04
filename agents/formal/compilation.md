@@ -51,6 +51,6 @@ observe(world)        -> RuntimeWorld snapshot or guard check
 ## Forbidden Compilations
 
 - Preserve each outcome and its retry owner. Track each one-shot retry by the token its submission returns. The caller must leave an accepted `Runtime.Send` with the runtime even when it reports `iox.ErrWouldBlock`.
-- Keep context explicit, finalization with the runner, wire encoding with the protocol and SQE/CQE encoding with `uring`. Claim terminal settlement only with route or `Phi` evidence.
+- Keep context explicit, finalization with the runner, payload encoding with the protocol and SQE/CQE encoding with `uring`. Claim terminal settlement only with route or `Phi` evidence.
 - Retain live targets and their backing through descriptor close requests, cancellation acknowledgments and drain timeouts. Discard completions for obsolete tokens. Deliver each completion to its polling surface and report a non-idle wait error on the call that observes it.
 - Preserve selected-buffer identity. Use `StreamCompletion.More` for route liveness and `CQEResult.BufferMore` for the buffer. Give a successor suspension ownership of retained receive bytes and cap a delegated message slice at its length.

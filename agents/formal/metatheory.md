@@ -49,7 +49,9 @@ poll_wait_error_delivery:
 
 fd_retirement_order:
   retire(fd)
-  => every_live_target(fd) has_target_terminal_CQE_before close(fd)
+  => every_live_target(fd) has_its_terminal_CQE_consumed_before close(fd)
+  /\ (connection(fd) /\ profile in {Framed, ByteStream}
+      => every_accepted_cancel(fd) has_its_CQE_consumed_before close(fd))
   /\ synchronous_close(fd) completes_before fd_may_be_reused
 
 cancel_target_split:
@@ -69,7 +71,7 @@ timer_retirement_order:
   => terminal(timer_read_route[g]) before close(timer.fd)
 
 connection_affinity:
-  connection_effect(op, cc) => op.Conn = cc.Conn
+  dispatch_connection_effect(op, cc) => op.Conn = cc.Conn
 
 runtime_start_affinity:
   successful_Start(ctx) => later_Start_does_not_replace(ctx)

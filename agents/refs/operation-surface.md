@@ -32,7 +32,7 @@ For a `PollAddOp`, `Backend.Submit` returns the correlation token. `CancelOp` ca
 
 `SendDataOp`, `RecvDataOp`, `CloseConnOp` and `ThrowProtocol` (`kont.Throw[ProtocolError]`) act on an existing connection. `DialOp` and `AcceptConnOp` acquire a connection.
 
-The modeled operation row covers one-shot, multishot stream, connection, and connection-acquisition operations. In `EffHandler` and `EffMiddleware`, `ThrowProtocol` checks ambient `Conn` affinity (`ErrConnectionAffinity` and ambient close on mismatch), reports `*ProtocolError`, discards the continuation, and closes the connection. Unhandled `kont` operations, including `DialOp` and `AcceptConnOp`, report `ErrUnsupportedEffect`, discard the continuation, and close the ambient connection. Acquisition requires its own interpreter. Runtime policy can wrap an operation while preserving its contract.
+In a runtime-bound `EffHandler` or `EffMiddleware`, a matching `ThrowProtocol` reports `*ProtocolError`. A foreign connection operand reports `ErrConnectionAffinity`. Unhandled operations, including `DialOp` and `AcceptConnOp`, report `ErrUnsupportedEffect`. In each case the bridge discards the old continuation and requests close only if the original ambient connection is still open after `HandleError` returns. [Effect bridge](../guide/code-rules.md#effect-bridge)
 
 The direct backend borrows caller-owned buffers until completion. `Runtime.Send` keeps a bounded copy until completion or terminal cleanup. If submission pressure makes it return `iox.ErrWouldBlock`, the runtime has accepted the copy and owns the retry. Repeating the call can duplicate the send. [Runtime implementation](../../runtime.go)
 

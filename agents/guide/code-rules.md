@@ -106,9 +106,11 @@ Delivered Close resumes its effect waiter once: a pure tail may finish, while an
 
 ## Effect Bridge
 
-`EffHandler` and `EffMiddleware` instantiate protocols on `HandleAccept`, reifying with `kont.Reify` and stepping with `kont.StepExpr`. `SendDataOp`, `RecvDataOp`, `CloseConnOp`, and `ThrowProtocol` (`kont.Throw[ProtocolError]`) must name the ambient `ConnContext.Conn`. A target mismatch reports `ErrConnectionAffinity`, discards the suspension, and closes the ambient connection; a matching `ThrowProtocol` reports `*ProtocolError`, discards the suspension, and closes that connection. Reject `DialOp`, `AcceptConnOp`, and any other unhandled operation with `ErrUnsupportedEffect`, discarding the suspension and closing the ambient connection. The runtime owns the suspension and resumes it on the event loop.
+`EffHandler` and `EffMiddleware` start protocols on `HandleAccept` with `kont.Reify` and `kont.StepExpr`. The runtime owns each suspension and resumes it on the event loop. `SendDataOp`, `RecvDataOp`, `CloseConnOp` and `ThrowProtocol` must name the ambient `ConnContext.Conn`.
 
-`HandleData` lends bytes only for the current call. A direct receive copies the payload before a suspended successor can retain it. Input that arrives behind a non-receive effect enters a per-connection FIFO of owned copies. `WithEffPendingDataLimit` sets its positive byte bound. Overflow reports `ErrEffPendingDataFull` and closes the connection. Retirement releases the queue.
+A matching `ThrowProtocol` reports `*ProtocolError`. A foreign connection operand reports `ErrConnectionAffinity`. `DialOp`, `AcceptConnOp` and other unhandled operations report `ErrUnsupportedEffect`. For these errors, the runtime-bound bridge saves the ambient admission, calls `HandleError` and discards the original suspension. It requests close only if that admission is still open when the callback returns. A callback can close the connection and admit another with the same fd. [Effect dispatch](../../effhandler.go) · [Admission check](../../runtime_bind.go) · [Descriptor reuse test](../../conn_lifetime_test.go)
+
+`HandleData` lends bytes only for the current call. A direct receive copies the payload before a suspended successor can retain it. Input that arrives behind a non-receive effect enters a per-connection FIFO of owned copies. `WithEffPendingDataLimit` sets its positive byte bound. Overflow follows the same abort path with `ErrEffPendingDataFull`. Retirement releases the queue.
 
 ## Session Bridge
 

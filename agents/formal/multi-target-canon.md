@@ -10,4 +10,4 @@ Start from one source term. Each target mapping must preserve its meaning and ex
 
 Map the term to its Go execution in `urex`. If it also has a client or peer on another target, give that target its own mapping from the same term.
 
-`urex` guidance may describe the formal source and its Go runtime mapping. Cross-target runtimes keep their own mapping and verification records. Wire format laws belong to the protocol package that owns the codec.
+Each target keeps its own mapping and verification records. Peers must agree on the protocol’s payload encoding and the selected transport’s framing. [Wire contract](cross-target-parity.md#local-boundary)

@@ -45,7 +45,8 @@ Copying `CQEResult` copies scalar evidence. It neither duplicates descriptor own
 ## Ownership Laws
 
 - Track connection and listener descriptors, outstanding targets, runtime and accepted-send buffers, token and timer routes, session endpoints, effect suspensions and copied middleware data. Release each resource exactly once at its terminal boundary. Bound retained data and state the overload policy.
-- On close, stop new submissions, cancel or drain outstanding work, observe each target’s terminal CQE, then close before fd reuse. On a drain timeout, retain live routes and backing. Successful `ListenFD` transfers the listener to `Runtime`, which closes it at retirement. After `HandleStop` returns, the runtime invokes its cancel function and stops the ring.
+- Stop new submissions and settle each target before closing its fd. A raw handler connection can close while an accepted cancellation still pins the target’s request context. For a `Framed` or `ByteStream` connection, Runtime also waits for every accepted cancellation reply for that fd. A caller-held loan can survive the close. [Connection retirement](../../runtime.go) · [Both completion orders](../../native_receipt_ledger_test.go)
+- On a drain timeout, retain live routes and backing. Successful `ListenFD` transfers the listener to Runtime, which closes it at retirement.
 - `ConnFinalizer` retires framing state before optional `HandleDisconnect` delivery so a new admission cannot inherit old bytes. Kernel backing has its own lifetime. Validate graph owners before binding. Each bound instance has one lifetime runtime owner.
 - Borrow `HandleData` input only for the callback and `ReadPool.Buffer(conn)` only until `Release(conn)`. `Participants` synchronizes collection operations. Each element belongs to the event loop. A `ForEach` callback may not reenter the same collection.
 

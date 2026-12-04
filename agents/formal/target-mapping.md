@@ -24,4 +24,4 @@ The target has no pending poll-error state. Queued output is returned first, and
 
 Preserve the meaning of the operation, its outcomes and effects, resource ownership, and the boundary at which the runner takes over. Keep selected-buffer identity and the owning poller identifiable on a shared ring. State the bounds on the target’s costs.
 
-`urex` must not map protocol codecs into runtime policy. Higher protocol packages own wire-format mappings.
+The protocol maps actions to payload bytes. Both peers must also implement the framing of the selected transport. [Cross-target wire contract](cross-target-parity.md#local-boundary)

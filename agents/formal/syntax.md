@@ -101,4 +101,4 @@ Obs_urex[E] = P_urex x Ctrl[E]
 
 Map every Go-facing term to an existing API and define each derived term here. Tie context to the `cove` interfaces and runner terms to backend or runtime evidence. A selected-buffer completion must keep its buffer identity. Each shared-ring completion has one owning poller and each routed event needs the evidence attached to its token.
 
-Bound accepted copies. A successor suspension owns surviving receive data and a shared message slice ends at its capacity boundary before the next message. Settle targets before retiring descriptors and before descriptor reuse after close. Expose every runtime-aware handler node through the public binding contract. Wire codecs belong to the protocol.
+Bound accepted copies. A successor suspension owns surviving receive data and a shared message slice ends at its capacity boundary before the next message. Settle targets before retiring descriptors and before descriptor reuse after close. Expose every runtime-aware handler node through the public binding contract. Payload codecs belong to the application protocol.

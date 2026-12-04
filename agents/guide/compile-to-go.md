@@ -9,7 +9,7 @@ Choose the Go operation that supplies the authority required by the term. For th
 | `perform send(conn, data)` | `PerformSend`, `SendThen`, `Runtime.Send` |
 | `perform recv(conn)` | `PerformRecv`, `RecvBind`, runtime data event |
 | `perform close(conn)` | `PerformClose`, `CloseThen`, `Runtime.Close` |
-| `perform throwProtocol(conn, err)` | `ThrowProtocol` (`kont.Throw[ProtocolError]`); aborts and closes `conn` in `EffHandler` / `EffMiddleware` |
+| `perform throwProtocol(conn, err)` | `ThrowProtocol` (`kont.Throw[ProtocolError]`) aborts the continuation. Only the original ambient admission is eligible for close after the error callback. |
 | `perform dial(network, address)` | `PerformDial`, `DialBind`, `DialWith`; rejected by connection-scoped `EffHandler` / `EffMiddleware` |
 | `perform accept(listener)` | `PerformAccept`, `AcceptBind`, `AcceptWith`; rejected by connection-scoped `EffHandler` / `EffMiddleware` |
 | `handleShallow Event` | Per-event middleware proven affine, no-escape, and terminally discharging on every zero-call branch |

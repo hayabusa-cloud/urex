@@ -193,7 +193,7 @@ func requireLiveReplacement(t *testing.T, rt *urex.Runtime, conn urex.Conn) {
 }
 
 func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
-	for _, mode := range []string{"mux", "combined", "effect", "session", "filter-accept", "filter-reject", "tracking"} {
+	for _, mode := range []string{"mux", "combined", "effect", "effect-throw", "session", "filter-accept", "filter-reject", "tracking"} {
 		t.Run(mode, func(t *testing.T) {
 			peer := lifetimePeer(t)
 			var rt *urex.Runtime
@@ -222,6 +222,23 @@ func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
 					replace(conn)
 					return urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
 				})(next)
+			case "effect-throw":
+				var ambient urex.Conn
+				cause := errors.New("protocol failed")
+				handler = urex.EffMiddleware(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+					ambient = conn
+					return urex.ThrowProtocol(conn, cause)
+				})(next)
+				next.OnError(func(_ context.Context, err error) {
+					pe, ok := err.(*urex.ProtocolError)
+					if !ok || pe == nil || pe.Conn != ambient || pe.Err != cause {
+						t.Fatalf("protocol report = %v, want connection %d and cause %v", err, ambient, cause)
+					}
+					if replaced {
+						t.Fatal("reported the protocol error twice")
+					}
+					replace(ambient)
+				})
 			case "session":
 				handler = urex.SessionMiddleware(func(conn urex.Conn, _ *sess.Endpoint) kont.Eff[struct{}] {
 					replace(conn)

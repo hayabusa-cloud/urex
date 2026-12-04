@@ -8,6 +8,6 @@ Both implementations must preserve session duality, outcome cases, route livenes
 
 ## Local Boundary
 
-For a generated client, show that its endpoint state machine follows the projected protocol. Runtime events describe execution. The protocol owner defines the bytes on the wire.
+For a generated client, check both its endpoint state machine and the bytes exchanged with its peer. The application protocol defines payload fields, tags and their byte order.
 
-`urex` does not prescribe byte order, field layout, framing, tags, or length encoding. A protocol package that owns a wire format must define and verify those laws in its own formal system.
+A peer using native `Framed` must read and write the big-endian BinaryStream length prefix before each payload. For example, `Framed` writes `fe 00 fe` before a 254-byte payload. With `ByteStream`, the application chooses the framing and handles partial or coalesced reads. [Native wire format](../../docs/native.md) · [TestNativeShortCommitHeaderBoundary](../../native_test.go)

@@ -26,6 +26,6 @@ uring.CQEView        -> Shadow[Ring]
 
 ## Closure
 
-The mapping must preserve outcome cases, resource scope, route identity, handler order and the conditions for affine middleware. Check the source for queued completions and wait errors on both polling surfaces, progress from `Runtime.Poll`, middleware GoDoc, direct effect receive ownership and the capacity of slices passed to message handlers. Keep wire encoding with the protocol.
+The mapping must preserve outcome cases, resource scope, route identity, handler order and the conditions for affine middleware. Check the source for queued completions and wait errors on both polling surfaces, progress from `Runtime.Poll`, middleware GoDoc, direct effect receive ownership and the capacity of slices passed to message handlers. The application protocol owns payload encoding.
 
 A mapping needs a source check for the operation it describes. For example, the queue-first rule applies to both polling surfaces. [Poll control](../notes/verification-boundary.md#poll-control)

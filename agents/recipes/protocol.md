@@ -1,11 +1,11 @@
 # Protocol or peer
 
-Choose a transport on the [Runtime owner](../surfaces/runtime.md). The protocol supplies framing where needed, wire meaning, acknowledgment, recovery, and any rule for suppressing duplicates.
+Choose a transport on the [Runtime owner](../surfaces/runtime.md). The application protocol defines payload encoding, acknowledgment, recovery, and any rule for suppressing duplicates.
 
 | Protocol needs | Use | First owner action |
 |----------------|-----|--------------------|
 | Ordered TCP bytes with protocol-defined framing | [ByteStream](../../docs/transports.md#raw-streams) | Initialize provisioned state in `OnOpen` and wake a driver if needed. Accept/connect notifications are optional. Parse partial and coalesced input with a finite bound. |
-| Complete length-prefixed messages | [Framed and Inbox](native.md) | Set message and backing limits before acquiring input. Return each taken message after its final use. |
+| Complete BinaryStream messages | [Framed and Inbox](native.md) | Use the BinaryStream length prefix on both peers. Set message and backing limits before acquiring input. Return each taken message after its final use. |
 | Addressed UDP packets with FIFO sends and automatic retry on `EAGAIN` | [Queued Datagrams](#udp-sends) | Leave `Attempts` false. Successful `TrySend` transfers the packet to the host queue and returns a receipt. |
 | Addressed UDP packets with protocol-controlled retries | [Datagrams in attempt mode](../../docs/transports.md#explicit-attempts) | Enable `DatagramOptions.Attempts` and configure `OnWritable` if the producer will park. A successful `TrySubmit` transfers the sealed packet to a `PacketAttempt`. |
 | Bounded protocol service on the same owner | [Driver](../../docs/transports.md#bounded-protocol-service) | Wake for available work or request a deadline. Recheck the protocol guard in the step that can act. |
@@ -35,6 +35,6 @@ An accepted attempt can also report `ErrWouldBlock` when its target completes wi
 
 ## Peer workflows
 
-For a peer workflow, specify the local actions and their duals. Use `sess` for endpoint exchanges, `kont` for suspensions, and `cove` for the guard on the action that will actually run. Supply the wire mapping and own any data retained across callbacks. A connection-scoped effect can use the ambient connection. Dial and accept need an interpreter that owns acquisition. [Composition](../compose.md) · [Client duality](../guide/client-duality.md)
+Specify the local actions and their duals. Use `sess` for endpoint exchanges, `kont` for suspensions, and `cove` for the guard on the action that will actually run. Map actions to payloads and own any data retained across callbacks. A connection-scoped effect can use the ambient connection. Dial and accept need an interpreter that owns acquisition. [Composition](../compose.md) · [Client duality](../guide/client-duality.md)
 
 Check an empty message, partial and coalesced input, oversized input, guard revocation, peer disconnect, and shutdown with an operation in flight. The [effect](../../examples/effect-protocol/main.go) and [session](../../examples/session-workflow/main.go) examples show how the handlers are constructed.

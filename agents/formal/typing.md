@@ -56,10 +56,13 @@ Gamma | Theta(fd, live_targets(fd)) |- beginClose(fd) @ Runtime : Unit
 Gamma | Theta(fd, closing(fd), live_targets(fd))
   |- settle(live_targets(fd)) @ Runtime : Unit
   | {settle_inflight_target} -> Theta(fd, closing(fd))
-  where every_target_has_terminal_CQE(live_targets(fd))
+  where all_target_terminal_CQEs_consumed(fd)
 
 Gamma | Theta(fd, closing(fd)) |- close(fd) @ Runtime : Unit
   | {synchronous_fd_close} -> Theta_without(fd)
+  where all_target_terminal_CQEs_consumed(fd)
+        /\ ((connection(fd) /\ profile in {Framed, ByteStream})
+            => all_accepted_cancel_CQEs_consumed(fd))
 ```
 
 ```text
@@ -67,13 +70,14 @@ Gamma | Theta(conn,suspension) |- ConnectionOp(Conn = conn) @ EffHandler : Resul
   | {SendDataOp | RecvDataOp | CloseConnOp} -> Theta'
   where conn = ambient_ConnContext.Conn
 
-Gamma | Theta(conn,suspension)
+Gamma | Theta(conn,admission,suspension)
   |- kont.Throw[ProtocolError](ProtocolError{Conn = target, Err = err}) @ EffHandler : Unit
-  | {kont.Throw[ProtocolError]} -> Theta(conn, closing(conn))
-  where conn = ambient_ConnContext.Conn
+  | {kont.Throw[ProtocolError]} -> Theta'
+  where Runtime is bound /\ conn = ambient_ConnContext.Conn
         /\ discard(suspension)
-        /\ (target = conn => report(ProtocolError{Conn = conn, Err = err}))
+        /\ (target = conn => report(&ProtocolError{Conn = conn, Err = err}))
         /\ (target != conn => report(ErrConnectionAffinity))
+        /\ (request_close(conn) iff still_open_after_report(conn, admission))
 ```
 
 ```text
@@ -145,6 +149,8 @@ terminal(rawCQEOutcome(cqe))
 ------------------------------------------
 release_once(Theta_owned_by(route)) /\ retire(route)
 ```
+
+An accepted cancellation can still hold the retired target’s request context. The owner returns that context after consuming both the target’s terminal completion and the last cancellation reply that names it. [Ownership laws](../refs/resource-ownership.md#ownership-laws)
 
 ## Typing Obligations
 

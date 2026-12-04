@@ -9,7 +9,7 @@ Start from the server’s normalized protocol. Pair send with receive, select wi
 ## Projection Steps
 
 1. Identify which server events perform a protocol action and which are local runtime notifications. A local `HandleWritten` alone tells the peer nothing about message delivery.
-2. Map the dual actions to the client’s runtime, make effect polarity explicit, and keep the codec in the protocol layer.
+2. Map the dual actions to the client’s runtime and make effect polarity explicit. Encode the protocol’s payloads with the framing expected by the peer. [Wire contract](../formal/cross-target-parity.md#local-boundary)
 3. Preserve the progress and ownership represented by each outcome. `sess` transport admits `nil` and `iox.ErrWouldBlock`. A retried operation can acquire a new token. An outer stream carries liveness separately and can project it to `errMore` where its contract admits that case.
 
 ## Generation Boundary

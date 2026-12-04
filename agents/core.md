@@ -35,7 +35,9 @@ For a framed send, `Done` fixes `Err`. At that point `Written` counts locally ob
 
 Route by token and stream generation. Reject unknown or retired tokens. A live `RouteID` can report the same fd number in two successive acquisitions if the first fd was closed. Process each report once. A binding that accepts copied reports and promises to reject stale claims must distinguish the individual acquisitions.
 
-Stop admission, then cancel or drain the operations using a connection, listener or timer. Observe each target’s terminal completion before closing its fd. `takt.Loop.Drain` can leave `Pending() == 0` while a native request is still live, so its owner must continue polling. Settle the identity of an ordinary terminal completion before its callbacks. An outstanding cancel that still names the target keeps its context. Keep payload backing live until host use and caller borrows end. After `ErrDrainTimeout`, retry shutdown on the same owner.
+Stop admission, then cancel or drain the operations using a connection, listener or timer. Observe each target’s terminal completion before closing its fd. For a `Framed` or `ByteStream` connection, Runtime also waits for every accepted cancellation reply for that fd. An outstanding cancellation pins its target’s request context. Payload backing stays live until host use and caller borrows end. [Ownership laws](refs/resource-ownership.md#ownership-laws)
+
+Settle the identity of an ordinary terminal completion before its callbacks. `takt.Loop.Drain` can leave `Pending() == 0` while a native request is still live, so its owner must continue polling. After `ErrDrainTimeout`, retry shutdown on the same owner.
 
 ## Bounds and Waiting
 

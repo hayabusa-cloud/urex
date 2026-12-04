@@ -90,14 +90,15 @@ Runtime_retire :
     -> Theta_without(fd, live_targets(fd))
   ; Mu(cancel_or_drain(live_targets(fd)), target_terminal_CQEs,
        synchronous_fd_close(fd))
-  ; Phi(target_terminal_before_fd_close,
+  ; Phi(target_terminal_CQEs_consumed_before_fd_close,
+        accepted_cancel_CQEs_consumed_before_Framed_or_ByteStream_connection_close,
         fd_not_reusable_before_close,
         unknown_token_not_dispatched)
 ```
 
 ## Laws
 
-- **Effects and sessions.** An operation signature defines the request. A handler interprets it, middleware can intercept the event, and the runner records its execution. `RuntimeWorld` provides an observation. A local session supplies endpoint actions. The protocol owner supplies the wire encoding. Connection effects must match the ambient `ConnContext.Conn`. Acquisition needs a separate interpreter.
+- **Effects and sessions.** An operation signature defines the request. A handler interprets it, middleware can intercept the event, and the runner records its execution. `RuntimeWorld` provides an observation. A local session supplies endpoint actions. The protocol owner supplies the payload encoding. Connection effects must match the ambient `ConnContext.Conn`. Acquisition needs a separate interpreter.
 - **Completions.** On a shared ring, identify the owning poller and bound the queues between them. Deliver queued completions before waiting. A non-idle wait error returns immediately with zero completions. Preserve selected-buffer identity in `CQEResult`. `BufferMore` describes buffer consumption and `StreamCompletion.More` describes route liveness.
 - **Retained input and output.** Bound copied per-connection state, accepted send bytes and records, and effect input queued in arrival order. Specify overload handling. `ErrSendQueueFull` rejects before copying and leaves retry with the caller. A successor suspension owns any direct receive bytes that survive `HandleData`. Cap a delegated message slice at its length to protect the suffix.
 - **Binding and retirement.** Expose every runtime-aware handler through a public binding path and reject nil children. `Start` binds the context once. Settle each target before closing its descriptor and settle a listener’s accept routes before closing it. Retain live routes and backing across a drain timeout, defer descriptor reuse until synchronous close, and dispatch only for a live token.

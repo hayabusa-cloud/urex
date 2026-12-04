@@ -176,10 +176,10 @@ for each route(token) in live_targets(fd):
   cancel_or_policy_drain(route(token))
   -> await(target_terminal_CQE(token))
 
-all_target_terminal(fd)
-  -> synchronous_close(fd)
+closing_connection(fd) /\ all_target_terminal_CQEs_consumed(fd)
+  /\ (profile in {Framed, ByteStream} => all_accepted_cancel_CQEs_consumed(fd))
+  -> synchronous_close_once(fd)
   -> emit(HandleClose(fd))
-  -> release_once(fd)
 
 removeTimer(timer[g])
   -> disarm(timer[g])
@@ -196,10 +196,12 @@ retireListener(listener[g])
 dispatch(accept_CQE(listener, fd, more)) where fd >= 0 /\ runtime_stopping
   -> close(fd) /\ no_connection_admission(fd) /\ no_connection_callbacks(fd)
 
-drainTimeout(live_targets)
-  -> retain(route_authority(live_targets), backing_authority(live_targets))
-  -> await(each_target_terminal_CQE(live_targets))
-  -> release_once(route_and_backing_authority(live_targets))
+drainTimeout(live_routes)
+  -> retain(live_routes, outstanding_request_backing)
+  -> resume_drain_on_owner_retry
+
+target_terminal_CQE_consumed(token) /\ every_accepted_cancel_naming(token) is settled
+  -> return_target_request_context_once(token)
 
 complete(route(token), cqe) where route_table.lookup(token) = none
   -> no_runtime_dispatch /\ recycle_completion_memory_when_terminal
@@ -241,13 +243,19 @@ queueWhileWaiting(data_view, non_receive_effect)
   -> drain_in_arrival_order_when_receive_authority_returns
 
 stepEffects(cc, kont.Throw[ProtocolError](pe)) where pe.Conn = cc.Conn
-  -> report(&pe) -> discard(cc.suspension) -> beginClose(cc.Conn)
+  -> abort(cc, &pe, close_ambient)
 
-stepEffects(cc, kont.Throw[ProtocolError](pe)) where pe.Conn != cc.Conn
-  -> report(ErrConnectionAffinity) -> discard(cc.suspension) -> beginClose(cc.Conn)
+stepEffects(cc, op) where op in {SendDataOp, RecvDataOp, CloseConnOp, kont.Throw[ProtocolError]}
+                     /\ connection_operand(op) != cc.Conn
+  -> abort(cc, ErrConnectionAffinity, close_ambient)
 
 stepEffects(cc, op) where op not in {SendDataOp, RecvDataOp, CloseConnOp, kont.Throw[ProtocolError]}
-  -> report(ErrUnsupportedEffect) -> discard(cc.suspension) -> beginClose(cc.Conn)
+  -> abort(cc, ErrUnsupportedEffect, close_ambient)
+
+abort(cc, err, close_ambient) on a bound Runtime
+  -> save(conn = cc.Conn, a = cc.admission)
+  -> HandleError(err) -> discard(cc.suspension)
+  -> if still_open(conn, a) then request_close(conn) else done
 ```
 
 ## Preservation
