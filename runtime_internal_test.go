@@ -43,6 +43,9 @@ func TestRuntimeReadPoolFollowsInputProvider(t *testing.T) {
 				t.Fatal(err)
 			}
 			opts.MaxConnections = 2
+			opts.Options = []func(*uring.Options){func(o *uring.Options) {
+				o.LockedBufferMem = uring.BufferSizeLarge
+			}}
 			rt, err := NewRuntime(nil, opts)
 			if err != nil {
 				t.Fatal(err)

@@ -26,6 +26,20 @@ func assemblyWire(payload []byte) []byte {
 	return append(append([]byte(nil), header[:n]...), payload...)
 }
 
+func takeAssemblyMessage(t *testing.T, rt *urex.Runtime, q urex.Inbox) urex.Message {
+	t.Helper()
+	var m urex.Message
+	pollLifetimeUntil(t, rt, func() bool {
+		var err error
+		m, err = q.Take()
+		if err != nil && err != urex.ErrWouldBlock {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	return m
+}
+
 func assertMessage(t *testing.T, m urex.Message, data []byte) {
 	t.Helper()
 	off := 0
@@ -55,27 +69,15 @@ func TestAssemblyTCPRetentionAndGracefulEOF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	take := func() urex.Message {
-		var m urex.Message
-		pollLifetimeUntil(t, rt, func() bool {
-			var err error
-			m, err = q.Take()
-			if err != nil && err != urex.ErrWouldBlock {
-				t.Fatal(err)
-			}
-			return err == nil
-		})
-		return m
-	}
 	payload := bytes.Repeat([]byte{0x35, 0x97}, 7500)
 	if _, err := peer.Write(assemblyWire(payload)); err != nil {
 		t.Fatal(err)
 	}
-	first := take()
+	first := takeAssemblyMessage(t, rt, q)
 	if _, err := peer.Write([]byte{0}); err != nil {
 		t.Fatal(err)
 	}
-	second := take()
+	second := takeAssemblyMessage(t, rt, q)
 	if second.Len() != 0 {
 		t.Fatal("empty message lost")
 	}
@@ -92,7 +94,7 @@ func TestAssemblyTCPRetentionAndGracefulEOF(t *testing.T) {
 	if err := second.Return(); err != nil {
 		t.Fatal(err)
 	}
-	third := take()
+	third := takeAssemblyMessage(t, rt, q)
 	assertMessage(t, third, []byte("next"))
 	if err := third.Return(); err != nil {
 		t.Fatal(err)
@@ -180,13 +182,7 @@ func TestAssemblyMessageReturnDuringReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i := range messages {
-				pollLifetimeUntil(t, rt, func() bool {
-					messages[i], err = q.Take()
-					if err != nil && err != urex.ErrWouldBlock {
-						t.Fatal(err)
-					}
-					return err == nil
-				})
+				messages[i] = takeAssemblyMessage(t, rt, q)
 			}
 			assertMessage(t, messages[0], payload)
 			assertMessage(t, messages[2], nil)
@@ -377,14 +373,8 @@ func TestAssemblyDisjointRetainedSpans(t *testing.T) {
 		}
 	})
 	empties := 0
-	pollLifetimeUntil(t, rt, func() bool {
-		m, err := q.Take()
-		if err == urex.ErrWouldBlock {
-			return false
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
+	for range padding + messages {
+		m := takeAssemblyMessage(t, rt, q)
 		if m.Len() == 0 {
 			if m.Segments() != 0 {
 				t.Fatal("empty frame retained backing")
@@ -393,14 +383,13 @@ func TestAssemblyDisjointRetainedSpans(t *testing.T) {
 				t.Fatal(err)
 			}
 			empties++
-			return false
+			continue
 		}
 		if m.Segments() != spans || len(m.Bytes(0)) != 1 || len(m.Bytes(1)) != block || len(m.Bytes(2)) != block-1 {
 			t.Fatalf("unexpected retained segmentation: %d spans", m.Segments())
 		}
 		held = append(held, m)
-		return len(held) == messages
-	})
+	}
 	if empties != padding || p.Stats().Used.Blocks != messages*spans {
 		t.Fatalf("empty frames %d/%d, held backing %d", empties, padding, p.Stats().Used.Blocks)
 	}

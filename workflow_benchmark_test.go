@@ -172,6 +172,10 @@ func TestWorkflowFirstAndReusedIOAllocations(t *testing.T) {
 }
 func workflowAllocations(t *testing.T, mode string) {
 	h := newWorkflowHarness(t, mode)
+	// The test peer sleeps when I/O is delayed. Provision its goroutine's
+	// sleep timer before measuring the first request on the fresh workflow.
+	h.backoff.Wait()
+	h.backoff.Reset()
 	if n := urex.FirstUseAllocs(h.cycle); n != 0 {
 		t.Fatalf("first I/O allocations %v", n)
 	}

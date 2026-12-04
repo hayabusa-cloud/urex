@@ -120,13 +120,24 @@ func TestPolicyInboundOutboundLocalAndRetainedCapacity(t *testing.T) {
 func TestPolicyDeadlineWithoutTrafficOrTick(t *testing.T) {
 	for _, run := range []bool{false, true} {
 		t.Run(map[bool]string{false: "poll", true: "run"}[run], func(t *testing.T) {
-			p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 2, Outbound: 2, Lifetime: 10 * time.Millisecond, MaxExpired: 1})
+			p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 2, Outbound: 2, Lifetime: time.Hour, MaxExpired: 1})
 			if err != nil {
 				t.Fatal(err)
 			}
 			h := new(urex.ServeMux)
 			var rt *urex.Runtime
-			expired := 0
+			connected, expired := 0, 0
+			h.OnConnect(func(_ context.Context, conn urex.Conn) {
+				e, ok := rt.Endpoint(conn)
+				if !ok || p.NextDeadline().IsZero() {
+					t.Fatal("connected endpoint has no policy deadline")
+				}
+				// Start the short deadline once the connection can sit idle.
+				if err := p.Deadline(e, time.Now().Add(10*time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				connected++
+			})
 			h.OnError(func(_ context.Context, err error) {
 				if errors.Is(err, urex.ErrDeadline) {
 					expired++
@@ -140,12 +151,6 @@ func TestPolicyDeadlineWithoutTrafficOrTick(t *testing.T) {
 				}
 			})
 			rt = policyRuntime(t, p, h, !run)
-			if run {
-				h.OnTicked(func(context.Context, int, time.Time) bool { return false })
-				if _, err := rt.RegisterTimer(time.Millisecond); err != nil {
-					t.Fatal(err)
-				}
-			}
 			peer := lifetimePeer(t)
 			for range 2 {
 				if _, err := rt.Connect("tcp4", peer.Addr().String()); err != nil {
@@ -161,15 +166,15 @@ func TestPolicyDeadlineWithoutTrafficOrTick(t *testing.T) {
 			} else {
 				pollLifetimeUntil(t, rt, func() bool { return p.Stats().Residents == 0 })
 			}
-			if expired != 2 || p.Stats().Expired != 2 {
-				t.Fatalf("expiry not serviced independently: %d %+v", expired, p.Stats())
+			if connected != 2 || expired != 2 || p.Stats().Expired != 2 {
+				t.Fatalf("connected=%d deadline errors=%d stats=%+v", connected, expired, p.Stats())
 			}
 		})
 	}
 }
 
 func TestPolicyRawIdleUsesReapedProgressBeforeExpiry(t *testing.T) {
-	p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1, Inbound: 1, IdleTimeout: 10 * time.Millisecond})
+	p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1, Inbound: 1, IdleTimeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,14 +187,18 @@ func TestPolicyRawIdleUsesReapedProgressBeforeExpiry(t *testing.T) {
 	if _, err := client.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	// Deliberately resume the owner after idle elapsed, with positive raw I/O
-	// already queued. Host facts observed in this turn refresh raw idle first.
-	time.Sleep(30 * time.Millisecond)
-	if err := rt.Poll(); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
+	// Leave the receive queued until the deadline that admission armed has elapsed.
+	waitForQueuedCQEs(t, rt.Ring(), 1)
+	due := p.NextDeadline()
+	if due.IsZero() {
+		t.Fatal("missing idle deadline")
+	}
+	time.Sleep(time.Until(due))
+	if err := rt.Poll(); err != nil {
 		t.Fatal(err)
 	}
-	if data != 1 || p.Stats().Expired != 0 {
-		t.Fatalf("reaped progress lost to idle expiry: data=%d stats=%+v", data, p.Stats())
+	if data != 1 || p.Stats().Expired != 0 || !p.NextDeadline().After(due) {
+		t.Fatalf("receive failed to refresh idle: data=%d due=%v next=%v stats=%+v", data, due, p.NextDeadline(), p.Stats())
 	}
 }
 
