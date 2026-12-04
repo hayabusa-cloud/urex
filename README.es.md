@@ -58,6 +58,8 @@ El manejador de eco comunica `ErrSendQueueFull` a `HandleError` y descarta ese b
 
 `Framed.TrySend` solo adquiere el `Record` sellado si acepta el envío. Al consultar el `Receipt` con `Observe`, `Done` indica que el resultado local (`Err`) es definitivo. `Written` cuenta los bytes de carga útil y puede seguir aumentando hasta que `Released` indica que el runtime ha liberado los bloques. Llama a `Receipt.Return` cuando se cumplan ambas condiciones. Incluso si el envío falla con `Written == 0`, el otro extremo puede haber recibido un mensaje vacío. [Recibos de envío](docs/native.md#output) · [Qué puede recibir el otro extremo](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
+<a name="design-principles"></a>
+
 ## Elegir una API de E/S
 
 En el modelo Proactor, envías una operación y atiendes su finalización más adelante. Elige la interfaz según quién dirija el bucle y cómo deba recibir tu código el resultado. [El patrón Proactor](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf)
@@ -65,15 +67,15 @@ En el modelo Proactor, envías una operación y atiendes su finalización más a
 | API | Función |
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | Gestiona conexiones TCP, datagramas UDP y temporizadores. Usa `Run` o controla el bucle con `Start` y `Poll`. El runtime conserva la propiedad de los sockets aceptados. Procura que los callbacks sean breves. |
-| [`Backend`](agents/surfaces/backend.md) | Envía operaciones de un solo resultado y reconoce cada finalización por su token. Conserva los búferes de E/S ordinaria hasta que observes la finalización de la operación. Si `AcceptOp` tiene éxito, recibes un descriptor que debes transferir o cerrar. |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | Permite que un `takt.Loop` reanude un cálculo suspendido cuando termine una operación de un solo resultado. |
-| [`StreamBackend`](agents/surfaces/stream.md) | Recibe conexiones o lecturas sucesivas con una sola suscripción. Comprueba `HasValue` incluso en el último evento (`More == false`). Puede contener un búfer con datos recibidos o un socket aceptado que debes transferir o cerrar. |
+| [`Backend`](agents/surfaces/backend.md) | Envía operaciones de un solo resultado y reconoce cada finalización por su token. Conserva los búferes de E/S ordinaria hasta que observes la finalización de la operación. Si `AcceptOp` u `OpenAtOp` tiene éxito, recibes un descriptor que debes transferir o cerrar. |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | Deja que un `takt.Loop` reanude un cálculo suspendido al completarse una operación de un solo resultado. Después de llamar a `Loop.Drain`, conserva el búfer de cada operación aceptada hasta que el backend te comunique su finalización. |
+| [`StreamBackend`](agents/surfaces/stream.md) | Recibe conexiones o lecturas sucesivas con una sola suscripción. Comprueba `HasValue` incluso en el último evento (`More == false`). Si `Value.HasBuffer` es verdadero, la recepción indica el grupo y el identificador del búfer, incluso en caso de error. Transfiere o cierra cada socket aceptado. |
 
 Si trabajas con un agente de programación, el índice de tareas te permite localizar las reglas de propiedad y las comprobaciones de la API que elijas. [Índice de tareas](agents/INDEX.md) · [Políticas de conexión](docs/policy.md) · [Ejemplos por tarea](examples/README.md)
 
 ## De un callback a un protocolo
 
-Para recibir, enviar y cerrar en ese orden, pasa a `NewEffHandler` una función por conexión que devuelva un `kont.Eff`. Dentro de ella, `RecvBind` te da los bytes recibidos y `SendThen` permite cerrar cuando termine la escritura. [Devolver un bloque y cerrar](examples/effect-protocol/README.md)
+Para recibir, enviar y cerrar en ese orden, pasa a `NewEffHandler` una función que devuelva un `kont.Eff` por cada conexión que acepte el servidor. Dentro de ella, `RecvBind` te da los bytes recibidos y `SendThen` permite cerrar cuando termine la escritura. [Devolver un bloque y cerrar](examples/effect-protocol/README.md)
 
 Imagina un servicio TCP que consulta lecturas de sensores guardadas en memoria. El cliente envía una clave de dos bytes y cierra su lado de escritura. Un tercer byte invalidaría la petición, de modo que el servidor espera al EOF de entrada para hacer la consulta. Con `ByteStream` aún puede responder. Si tiene que esperar a que se libere un búfer, vuelve a comprobar el permiso de envío al reintentar.
 

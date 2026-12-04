@@ -58,7 +58,7 @@ The built-in echo handler reports `ErrSendQueueFull` to `HandleError` and drops 
 
 `Framed.TrySend` takes ownership of a sealed `Record` only on success. On the returned `Receipt`, `Observe` reports `Done` when the local outcome (`Err`) is final. `Written` counts payload bytes and can still increase until `Released`, when the runtime releases the payload blocks. Call `Receipt.Return` once both flags are set. A failed send with `Written == 0` can still have delivered an empty message. [Send receipts](docs/native.md#output) · [What the peer can receive](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
-<a id="design-principles"></a>
+<a name="design-principles"></a>
 
 ## Choosing an I/O API
 
@@ -67,15 +67,15 @@ In the Proactor model, you submit an operation and handle its completion later. 
 | API | What your code controls |
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | Handle TCP connections, UDP datagrams, and timers. Let `Run` drive the loop, or call `Start` and `Poll` yourself. The runtime owns accepted sockets. Keep callbacks brief. |
-| [`Backend`](agents/surfaces/backend.md) | Submit one-shot operations and match completions by token. Keep ordinary I/O buffers live until you observe the operation’s completion. A successful `AcceptOp` gives you a file descriptor to transfer or close. |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | Have a `takt.Loop` resume a suspended computation when a one-shot operation completes. |
-| [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once for repeated accepts or reads. Check `HasValue` even on the final event (`More == false`). It can carry a received buffer or an accepted socket you must transfer or close. |
+| [`Backend`](agents/surfaces/backend.md) | Submit one-shot operations and match completions by token. Keep ordinary I/O buffers live until you observe the operation’s completion. A successful `AcceptOp` or `OpenAtOp` gives you a file descriptor to transfer or close. |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a `takt.Loop` resume a suspended computation when a one-shot operation completes. After `Loop.Drain`, keep each accepted request’s buffer live until you collect its completion from the backend. |
+| [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once for repeated accepts or reads. Check `HasValue` even on the final event (`More == false`). A receive with `Value.HasBuffer` reports the buffer group and ID, even on error. Transfer or close every accepted socket. |
 
 When working with a coding agent, use the task index to find the ownership rules and checks for the API you choose. [Task index](agents/INDEX.md) · [Connection policies](docs/policy.md) · [Examples by task](examples/README.md)
 
 ## From a callback to a protocol
 
-To receive, send, and close in order, give `NewEffHandler` a per-connection function that returns a `kont.Eff`. Inside it, `RecvBind` gives you the bytes and `SendThen` lets you close after the write completes. [Echo one chunk, then close](examples/effect-protocol/README.md)
+To receive, send, and close in order, give `NewEffHandler` a function that returns a `kont.Eff` for each connection the server accepts. Inside it, `RecvBind` gives you the bytes and `SendThen` lets you close after the write completes. [Echo one chunk, then close](examples/effect-protocol/README.md)
 
 In a sensor lookup service, the client sends a two-byte key over TCP and closes its write side. A third byte would invalidate the request, so the server waits for input EOF before looking up the reading in memory. `ByteStream` lets it reply after EOF. If the reply has to wait for a buffer, the server rechecks its send permission when it retries.
 

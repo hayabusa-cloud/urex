@@ -58,6 +58,8 @@ UDP 保留每个数据报的边界和发送方地址，即使载荷为空也是�
 
 `Framed.TrySend` 仅在成功时接管已封存的 `Record`。对返回的 `Receipt` 调用 `Observe`，`Done` 表示本地发送结果（`Err`）已确定。`Written` 只统计载荷字节，在 `Released` 表示运行时已释放载荷数据块之前仍可能增加。两个标志均为真时，调用 `Receipt.Return` 归还记录槽位。即使发送失败且 `Written == 0`，对端也可能已经收到了一个空消息。[发送回执](docs/native.md#output) · [对端可能收到什么](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
+<a name="design-principles"></a>
+
 ## 选择 I/O 接口
 
 在 Proactor 模式中，先提交操作，稍后处理完成事件。选择接口时，需要考虑由谁驱动事件循环，以及代码如何接收结果。[Proactor 模式原文](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf)
@@ -65,15 +67,15 @@ UDP 保留每个数据报的边界和发送方地址，即使载荷为空也是�
 | 接口 | 适用场景 |
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | 处理 TCP 连接、UDP 数据报和定时器。可以使用 `Run`，也可以自行调用 `Start` 和 `Poll`。运行时拥有已接受的套接字。回调应尽快返回。 |
-| [`Backend`](agents/surfaces/backend.md) | 提交单次操作，按令牌匹配完成事件。在观察到目标操作完成前，保持普通 I/O 缓冲区有效。`AcceptOp` 成功后，返回的文件描述符由你移交或关闭。 |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | 在单次操作完成时，由 `takt.Loop` 恢复挂起的计算。 |
-| [`StreamBackend`](agents/surfaces/stream.md) | 订阅一次，连续接收新连接或读取结果。即使是最后一个事件（`More == false`），也要检查 `HasValue`。它可能携带接收缓冲区，也可能带回一个需要你移交或关闭的已接受套接字。 |
+| [`Backend`](agents/surfaces/backend.md) | 提交单次操作，按令牌匹配完成事件。在观察到目标操作完成前，保持普通 I/O 缓冲区有效。`AcceptOp` 或 `OpenAtOp` 成功后，返回的文件描述符由你移交或关闭。 |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | 单次操作完成时，由 `takt.Loop` 恢复挂起的计算。调用 `Loop.Drain` 后，仍须保留已受理的 I/O 所用的缓冲区，直到从后端收到相应的完成事件。 |
+| [`StreamBackend`](agents/surfaces/stream.md) | 订阅一次，连续接收新连接或读取结果。即使是最后一个事件（`More == false`），也要检查 `HasValue`。接收结果的 `Value.HasBuffer` 为真时，即使发生错误，也能从结果中取得所选缓冲区的组号和 ID。每次成功接受连接后，都要移交或关闭相应的套接字。 |
 
 与 AI 编程助手协作时，可以按任务查找所选接口的所有权规则和检查项。[任务索引](agents/INDEX.md) · [连接策略](docs/policy.md) · [按用途查找示例](examples/README.md)
 
 ## 从回调到协议
 
-要在一条连接上依次接收、发送并关闭，可以给 `NewEffHandler` 传入一个按连接调用、返回 `kont.Eff` 的函数。在函数里用 `RecvBind` 取得收到的字节，再用 `SendThen` 安排写入完成后的关闭操作。[回显一段数据后关闭连接](examples/effect-protocol/README.md)
+要依次接收、发送并关闭，可以给 `NewEffHandler` 传入一个函数，为服务器接受的每个连接返回一个 `kont.Eff`。在函数里用 `RecvBind` 取得收到的字节，再用 `SendThen` 安排写入完成后的关闭操作。[回显一段数据后关闭连接](examples/effect-protocol/README.md)
 
 以一个通过 TCP 查询内存中传感器读数的服务为例。客户端发送两字节的键，然后关闭写方向。如果还有第三个字节，请求就无效，因此服务端要等到输入 EOF 才查询。`ByteStream` 此时仍可发送回复。如果发送缓冲区暂时没有空位，重试时还要再次确认发送权限。
 

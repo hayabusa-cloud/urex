@@ -58,6 +58,8 @@ Le gestionnaire d’écho signale `ErrSendQueueFull` à `HandleError` et abandon
 
 `Framed.TrySend` ne prend possession du `Record` scellé que si l’envoi est accepté. Sur le `Receipt` renvoyé, `Observe` indique par `Done` que le résultat local (`Err`) est définitif. `Written` compte les octets de charge utile et peut encore augmenter jusqu’à ce que `Released` signale la libération des blocs. Appelez `Receipt.Return` une fois les deux indicateurs actifs pour libérer l’emplacement. Même si l’envoi échoue avec `Written == 0`, le destinataire peut avoir reçu un message vide. [Suivi d’un envoi](docs/native.md#output) · [Ce que le destinataire peut recevoir](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
+<a name="design-principles"></a>
+
 ## Choisir une API d’E/S
 
 Dans le modèle Proactor, vous soumettez une opération, puis traitez sa notification d’achèvement. Le choix de l’interface dépend du code qui pilote la boucle et de la manière dont vous souhaitez recevoir le résultat. [Le modèle Proactor](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf)
@@ -65,15 +67,15 @@ Dans le modèle Proactor, vous soumettez une opération, puis traitez sa notific
 | API | Rôle |
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | Gère les connexions TCP, les datagrammes UDP et les temporisateurs. Utilisez `Run` ou pilotez la boucle avec `Start` et `Poll`. Le moteur reste propriétaire des sockets acceptés. Gardez les callbacks courts. |
-| [`Backend`](agents/surfaces/backend.md) | Soumettez des opérations à résultat unique et associez chaque résultat à son jeton. Gardez les tampons d’E/S ordinaires valides jusqu’à réception du résultat de l’opération. Un `AcceptOp` réussi vous donne un descripteur de fichier à transférer ou à fermer. |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | Permet à une `takt.Loop` de reprendre un calcul suspendu à l’achèvement d’une opération à résultat unique. |
-| [`StreamBackend`](agents/surfaces/stream.md) | Un seul abonnement fournit plusieurs connexions acceptées ou résultats de lecture. Vérifiez `HasValue` même pour le dernier événement (`More == false`). Il peut contenir un tampon de réception ou un socket accepté qu’il vous revient de transférer ou de fermer. |
+| [`Backend`](agents/surfaces/backend.md) | Soumettez des opérations à résultat unique et associez chaque résultat à son jeton. Gardez les tampons d’E/S ordinaires valides jusqu’à réception du résultat de l’opération. En cas de succès, `AcceptOp` et `OpenAtOp` vous confient un descripteur de fichier à transférer ou à fermer. |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | Laissez une boucle `takt.Loop` reprendre un calcul suspendu à la fin d’une opération à résultat unique. Après un appel à `Loop.Drain`, conservez le tampon de chaque opération acceptée jusqu’à ce que vous en récupériez le résultat auprès du backend. |
+| [`StreamBackend`](agents/surfaces/stream.md) | Un seul abonnement fournit plusieurs connexions acceptées ou résultats de lecture. Vérifiez `HasValue` même pour le dernier événement (`More == false`). Si `Value.HasBuffer` est vrai, la réception indique le groupe et l’identifiant du tampon, même en cas d’erreur. Transférez ou fermez chaque socket accepté. |
 
 Si vous travaillez avec un agent de programmation, l’index par tâche vous indique les règles de propriété et les vérifications propres à l’API choisie. [Index par tâche](agents/INDEX.md) · [Politiques de connexion](docs/policy.md) · [Exemples par tâche](examples/README.md)
 
 ## Du callback au protocole
 
-Pour recevoir, envoyer puis fermer une connexion, passez à `NewEffHandler` une fonction appelée pour chaque connexion et qui renvoie un `kont.Eff`. Dans cette fonction, `RecvBind` vous donne les octets reçus et `SendThen` permet de fermer la connexion une fois l’écriture terminée. [Renvoyer un bloc puis fermer](examples/effect-protocol/README.md)
+Pour recevoir, envoyer puis fermer une connexion, passez à `NewEffHandler` une fonction qui renvoie un `kont.Eff` pour chaque connexion acceptée par le serveur. Dans cette fonction, `RecvBind` vous donne les octets reçus et `SendThen` permet de fermer la connexion une fois l’écriture terminée. [Renvoyer un bloc puis fermer](examples/effect-protocol/README.md)
 
 Prenons un service TCP qui permet de consulter des mesures de capteurs stockées en mémoire. Le client envoie une clé de deux octets et ferme la connexion en écriture. Un troisième octet rendrait la requête invalide. Le serveur attend donc la fin du flux d’entrée (EOF) pour consulter la mesure. Avec `ByteStream`, il peut encore répondre. S’il doit attendre qu’un tampon se libère, il vérifie de nouveau son autorisation d’envoi au moment de réessayer.
 

@@ -58,6 +58,8 @@ UDP では、ペイロードが空でもデータグラムの境界と送信元�
 
 `Framed.TrySend` は、送信を受理したときだけ確定済みの `Record` の所有権を引き取ります。返された `Receipt` を `Observe` で確認すると、`Done` はローカルの送信結果（`Err`）が確定したことを示します。`Written` が数えるのはペイロードのバイト数で、`Released` がブロックの解放を示すまでは増えることがあります。両方のフラグが立ったら `Receipt.Return` でスロットを返します。送信が失敗して `Written == 0` でも、空のメッセージが相手に届いている場合があります。[送信結果の読み方](docs/native.md#output) · [受信側で観測できること](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
+<a name="design-principles"></a>
+
 ## I/O API の選び方
 
 Proactor モデルでは、先に操作を投入し、後からその完了を処理します。ループをどのコードが駆動し、結果をどう受け取るかに応じて API を選びます。[Proactor パターンの原論文](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf)
@@ -65,15 +67,15 @@ Proactor モデルでは、先に操作を投入し、後からその完了を�
 | API | 用途 |
 |---|---|
 | [`Runtime`](agents/surfaces/runtime.md) | TCP 接続、UDP データグラム、タイマーを扱います。`Run` にループを任せることも、自分で `Start` と `Poll` を呼ぶこともできます。受け入れたソケットはランタイムが所有します。コールバックは速やかに戻るようにします。 |
-| [`Backend`](agents/surfaces/backend.md) | 単発の操作を投入し、トークンで完了通知と対応付けます。通常の I/O バッファは、対象操作の完了を確認するまで有効に保ちます。`AcceptOp` が成功したら、受け取ったファイル記述子を引き渡すか、自分で閉じます。 |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了した時点で、`takt.Loop` が中断中の計算を再開します。 |
-| [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信バッファや、引き渡しまたはクローズが必要な受け入れたソケットが返ることがあります。 |
+| [`Backend`](agents/surfaces/backend.md) | 単発の操作を投入し、トークンで完了通知と対応付けます。通常の I/O バッファは、対象操作の完了を確認するまで有効に保ちます。`AcceptOp` や `OpenAtOp` が成功したら、受け取ったファイル記述子を引き渡すか、自分で閉じます。 |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了すると、`takt.Loop` が中断中の計算を再開します。`Loop.Drain` を呼んだ後も、受理済みの I/O の完了をバックエンドで確認するまでは、そのバッファを有効に保ちます。 |
+| [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信結果の `Value.HasBuffer` が真なら、エラー時もバッファのグループと ID が分かります。受け入れたソケットは一つずつ引き渡すか閉じます。 |
 
 コーディングエージェントと作業する場合は、タスク別索引から、選んだ API の所有権の規則と確認項目をたどれます。[タスク別索引](agents/INDEX.md) · [接続ポリシー](docs/policy.md) · [用途別のサンプル](examples/README.md)
 
 ## コールバックからプロトコルへ
 
-一つの接続で受信、送信、クローズを順に行うには、`kont.Eff` を返す接続ごとの関数を `NewEffHandler` に渡します。その関数で `RecvBind` を使ってデータを受け取り、`SendThen` で書き込みが完了した後のクローズを指定できます。[一回分を送り返して接続を閉じる](examples/effect-protocol/README.md)
+受信、送信、クローズを順に行うには、サーバーが受け入れた接続ごとに `kont.Eff` を返す関数を `NewEffHandler` に渡します。その関数で `RecvBind` を使ってデータを受け取り、`SendThen` で書き込みが完了した後のクローズを指定できます。[一回分を送り返して接続を閉じる](examples/effect-protocol/README.md)
 
 メモリに保存したセンサーの測定値を TCP 経由で検索するサービスを考えます。クライアントは 2 バイトのキーを送って書き込み側を閉じます。3 バイト目があれば要求は無効なので、サーバーは入力の EOF を待ってから検索します。`ByteStream` ではその後も応答を送れます。送信バッファに空きがなくて待った場合は、再試行の時点で送信権限を確かめ直します。
 
