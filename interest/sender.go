@@ -49,7 +49,7 @@ type Sender struct {
 	watch              locus.Subscription
 	cut, last          Cut
 	pinned             bool
-	through, closed    locus.Version
+	through            locus.Version
 	group              locus.Version // Spatial version of the last applied change.
 	rows               []locus.Change
 	head, count        int
@@ -101,7 +101,7 @@ func (s *Sender) release() {
 }
 
 func (s *Sender) discard() error {
-	if s.watch.Version() == 0 {
+	if s.through == 0 && s.watch.Version() == 0 {
 		return nil
 	}
 	clear(s.inside)
@@ -111,7 +111,7 @@ func (s *Sender) discard() error {
 	clear(s.rows[s.head : s.head+n])
 	clear(s.rows[:s.count-n])
 	s.head, s.count = 0, 0
-	s.closed, s.through, s.group = 0, 0, 0
+	s.through, s.group = 0, 0
 	s.cursor = 0
 	return s.cancelWatch()
 }
@@ -164,7 +164,7 @@ func (s *Sender) geometry() error {
 		s.phase = project
 		return nil
 	}
-	if s.closed != 0 {
+	if s.watch.Version() == 0 {
 		return locus.ErrClosed
 	}
 	return s.prefetch()
@@ -173,7 +173,7 @@ func (s *Sender) geometry() error {
 // Reserve a contiguous span before consuming the watch. The completed frontier
 // and the versions on individual rows are independent.
 func (s *Sender) prefetch() error {
-	if s.closed != 0 || s.count == len(s.rows) {
+	if s.watch.Version() == 0 || s.count == len(s.rows) {
 		return iox.ErrWouldBlock
 	}
 	tail := (s.head + s.count) % len(s.rows)
@@ -183,8 +183,12 @@ func (s *Sender) prefetch() error {
 	if err != nil && err != iox.ErrMore && err != iox.ErrWouldBlock {
 		return err
 	}
-	s.through, s.closed = batch.Through, batch.Closed
+	s.through = batch.Through
 	s.count += batch.Count
+	if batch.Closed != 0 {
+		// Read released the watch. Its final rows still belong to their cuts.
+		s.watch = locus.Subscription{}
+	}
 	if err == iox.ErrWouldBlock && batch.Count == 0 && s.through == before {
 		return iox.ErrWouldBlock
 	}
@@ -244,6 +248,8 @@ func (s *Sender) capture(id locus.ID) error {
 // means retry when the source or sink can progress. A gap or denial while
 // projecting a cut releases its pin and schedules an anonymous reset.
 // A repeated failure during recovery is terminal.
+// After the watch closes, Step returns locus.ErrClosed for a cut beyond its
+// final completed spatial version.
 func (s *Sender) Step(admit func(Offer) error) error {
 	if s.stopped {
 		return ErrClosed

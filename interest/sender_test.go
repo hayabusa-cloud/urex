@@ -142,8 +142,13 @@ type baseline struct {
 }
 
 func (b *baseline) Open() (locus.Subscription, Cut, error) {
+	if b.watch.Version() == 0 {
+		return b.world.Open()
+	}
+	watch := b.watch
+	b.watch = locus.Subscription{}
 	b.pin = b.history[0].Cut
-	return b.watch, b.pin, nil
+	return watch, b.pin, nil
 }
 
 func TestRegistrationFrontier(t *testing.T) {
@@ -219,6 +224,69 @@ func TestCloseReleasesPinnedCut(t *testing.T) {
 	}
 	if s.source != nil || s.rows != nil || s.inside != nil || s.prev != nil || s.next != nil {
 		t.Fatal("closed sender retained its source or projection storage")
+	}
+}
+
+func TestFinalWatchBatch(t *testing.T) {
+	for _, path := range []string{"drain", "reset"} {
+		t.Run(path, func(t *testing.T) {
+			w := newWorld(t, 1)
+			resident, arrival := insert(t, w, 0), insert(t, w, 20)
+			values := map[locus.ID]Value{resident: {Key: 1}, arrival: {Key: 2, Data: []byte("a")}}
+			watch, err := w.space.Watch(w.region)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.publish(watch.Version(), values)
+			near, _ := locus.Point(1, 0)
+			frontier, err := w.space.Replace(arrival, near)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed, err := watch.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s := senderFor(t, &baseline{w, watch}, 2)
+			r := receiverFor(t, 2, 1)
+			apply := func(o Offer) error { return r.Apply(o.Event) }
+			until(t, s, apply, func() bool { return r.Position() == (Position{1, 1}) })
+			// No successor is available yet. Read the arrival and close together.
+			if err := s.Step(apply); err != nil {
+				t.Fatal(err)
+			}
+			if s.watch != (locus.Subscription{}) {
+				t.Error("sender retained the watch after its final read")
+			}
+			if _, _, ok := r.Lookup(2); ok {
+				t.Fatal("read-ahead published the arrival")
+			}
+			if err := s.Step(apply); err != iox.ErrWouldBlock {
+				t.Fatalf("waiting for the next source cut after watch closure: %v", err)
+			}
+
+			w.publish(frontier, values)
+			generation := uint64(1)
+			if path == "reset" {
+				s.Reset()
+				generation++
+			}
+			until(t, s, apply, func() bool { return r.Position() == (Position{generation, 2}) })
+			obs := lookup(t, r, 2, "a")
+			w.publish(s.last.Spatial, map[locus.ID]Value{resident: {Key: 1}, arrival: {Key: 2, Version: 1, Data: []byte("b")}})
+			until(t, s, apply, func() bool { return r.Position() == (Position{generation, 3}) })
+			if lookup(t, r, 2, "b") != obs {
+				t.Fatal("payload-only update changed the observation")
+			}
+			if path == "drain" {
+				w.publish(closed, nil)
+				until(t, s, apply, func() bool { return w.pin.Revision == 4 })
+				if err := s.Step(apply); err != locus.ErrClosed || w.pin != (Cut{}) {
+					t.Fatalf("cut beyond the final watch version: err %v, pin %v", err, w.pin)
+				}
+			}
+		})
 	}
 }
 
