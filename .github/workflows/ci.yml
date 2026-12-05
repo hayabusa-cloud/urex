@@ -34,16 +34,25 @@ jobs:
           go version
           files=$(gofmt -l .)
           if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
-          for module in . tools/workflow tools/verify; do
+          for module in . interest tools/workflow tools/verify; do
             go -C "$module" mod tidy -diff
             go -C "$module" vet ./...
           done
+      - name: Check interest core dependencies
+        run: |
+          deps=$(go -C interest list -mod=readonly -deps -f '{{if .Module}}{{.Module.Path}}{{else}}{{.ImportPath}}{{end}}' .)
+          if grep -Ex 'net(/.*)?|code\.hybscloud\.com/(framer|sox|urex|uring)' <<< "$deps"; then
+            echo 'The spatial interest core imports a network or runtime package.' >&2
+            exit 1
+          fi
       - name: Cross-build packages and tests for supported Linux targets
         run: |
           for arch in amd64 arm64 riscv64 loong64; do
             export GOOS=linux GOARCH="$arch" CGO_ENABLED=0
-            go build -mod=readonly ./...
-            go test -mod=readonly -c -o /dev/null ./...
+            for module in . interest; do
+              go -C "$module" build -mod=readonly ./...
+              go -C "$module" test -mod=readonly -c -o /dev/null ./...
+            done
           done
       - name: Check offline tools and generated example
         run: |
@@ -148,6 +157,8 @@ jobs:
           if [[ "$EXPECT_COVERAGE" == true ]]; then
             run_suite ./coverage.test coverage "-test.coverprofile=$logs/coverage.out"
             grep -q '^code\.hybscloud\.com/urex/' "$logs/coverage.out"
+            run_suite ./interest-coverage.test interest-coverage "-test.coverprofile=$logs/interest-coverage.out"
+            grep -q '^code\.hybscloud\.com/urex/interest/' "$logs/interest-coverage.out"
           fi
       - uses: actions/upload-artifact@v7.0.2
         if: always()
@@ -158,10 +169,16 @@ jobs:
           retention-days: 7
 
   coverage:
-    name: Publish root package coverage
+    name: Publish ${{ matrix.package }} package coverage
     needs: native
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {package: root, profile: coverage.out}
+          - {package: interest, profile: interest-coverage.out}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -177,7 +194,7 @@ jobs:
       - uses: codecov/codecov-action@v7.1.1
         with:
           use_oidc: true
-          files: ${{ runner.temp }}/urex-results/coverage.out
+          files: ${{ runner.temp }}/urex-results/${{ matrix.profile }}
           disable_search: true
-          flags: linux-amd64-root
+          flags: linux-amd64-${{ matrix.package }}
           fail_ci_if_error: true

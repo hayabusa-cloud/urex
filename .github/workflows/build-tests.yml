@@ -49,14 +49,18 @@ jobs:
         if: inputs.benchmarks == false
         run: |
           mkdir "$BUNDLE/race"
-          go test -mod=readonly -c -o "$BUNDLE/normal/" ./...
-          go test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
+          for module in . interest; do
+            go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" ./...
+            go -C "$module" test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
+          done
       - name: Compile root benchmarks
         if: inputs.benchmarks
         run: go test -mod=readonly -c -o "$BUNDLE/normal/urex.test" .
-      - name: Compile root coverage suite
+      - name: Compile coverage suites
         if: inputs.coverage
-        run: go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
+        run: |
+          go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
+          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"
