@@ -1,0 +1,29 @@
+# Spatial interest
+
+`code.hybscloud.com/urex/interest` maintains the values visible to one observer. Each application revision combines a spatial version with the eligibility and payload of each entity. An entity can leave the observer's view while standing still if its eligibility changes.
+
+A `Sender` offers complete `Enter`, `Update` and `Leave` events followed by a `Checkpoint`. A `Receiver` stages the changes and publishes them together at that checkpoint. Reentry gets a fresh observation number. An empty cut still has a checkpoint.
+
+## Applying a cut
+
+A sender and receiver can exchange events directly in memory. Both objects have a single owner. One call to `Step` may advance the source or offer one event.
+
+```go
+err := sender.Step(func(o interest.Offer) error {
+	return receiver.Apply(o.Event)
+})
+```
+
+Call `Step` again after progress. On `iox.ErrWouldBlock`, resume when the source or sink can advance. A backpressured offer preserves the event and any source pin for retry. An adapter that accepts an offer must own any bytes it retains and preserve event order. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
+
+`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. [Executable example](example_test.go)
+
+## Supplying the world
+
+`Source.Open` transfers an unread `locus.Subscription` and pins a baseline for that watch's region. Its positive spatial version can be the registration version, its immediate predecessor, or a later version covered by the watch. `Source.Next` pins the next consecutive application revision, including changes to policy or payload alone. Values must stay readable through `Release`. The sender waits for spatial coverage through the cut before it projects the entities. Size `NewSender` for the maximum spatial membership, including ineligible entities.
+
+The final watch batch can contain crossings through the version immediately before closure. The sender keeps those crossings for the cuts that use them. Later revisions can still change eligibility or payload at that spatial version. If a cut requires a newer spatial version, `Step` returns `locus.ErrClosed`.
+
+For an entity that stays visible, the sender uses `Value.Version` to decide whether to offer an update. Keep the version when reusing the value. Change it whenever the bytes change. A version change offers the whole value even if the bytes are equal.
+
+During normal delivery, a source history gap (`ErrGap`) or a denied offer (`ErrDenied`) starts recovery. `Step` releases any pinned cut before returning. Calling `Sender.Reset` explicitly also releases the cut immediately. A subsequent `Step` offers an anonymous reset. The receiver keeps its last checkpoint until it applies the reset, then publishes a fresh baseline at the next checkpoint. If recovery fails, end the receiver and close the sender. Retry `Close` when cancellation returns `iox.ErrWouldBlock`. [Source and event contract](interest.go) · [Projection and publication laws](../proofs/Urex/Interest.lean)

@@ -30,7 +30,7 @@ jobs:
       GOWORK: 'off'
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Set up intrinsics Go
@@ -49,19 +49,23 @@ jobs:
         if: inputs.benchmarks == false
         run: |
           mkdir "$BUNDLE/race"
-          go test -mod=readonly -c -o "$BUNDLE/normal/" ./...
-          go test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
+          for module in . interest; do
+            go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" ./...
+            go -C "$module" test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
+          done
       - name: Compile root benchmarks
         if: inputs.benchmarks
         run: go test -mod=readonly -c -o "$BUNDLE/normal/urex.test" .
-      - name: Compile root coverage suite
+      - name: Compile coverage suites
         if: inputs.coverage
-        run: go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
+        run: |
+          go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
+          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"
           find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/urex-binaries/

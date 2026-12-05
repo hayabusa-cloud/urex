@@ -34,12 +34,15 @@ import Urex.OutputMemory
 import Urex.DraftView
 import Urex.DirectionalAdmission
 import Urex.Packing
+import Urex.Interest
 import Lean
 
 open Lean Elab Command in
 run_cmd do
   let environment ← getEnv
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
+    `Urex.Interest.spatial_envelope_iff, `Urex.Interest.checkpoint_iff, `Urex.Interest.projection_exact,
+    `Urex.Interest.unpublished, `Urex.Interest.published_cut, `Urex.Interest.stale_after_gap,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,
