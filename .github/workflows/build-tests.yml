@@ -30,7 +30,7 @@ jobs:
       GOWORK: 'off'
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Set up intrinsics Go
@@ -65,7 +65,7 @@ jobs:
         run: |
           cd "$BUNDLE"
           find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/urex-binaries/

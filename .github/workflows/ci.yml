@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Set up qualified intrinsics Go
@@ -65,7 +65,7 @@ jobs:
           for family in $families; do
             go test -timeout 120s -run "^${family}$" ./...
           done
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           repository: hayabusa-cloud/tempo
           ref: b1e78e06a938f091b826d05204385ef2c1d06e43
@@ -85,7 +85,7 @@ jobs:
           sh .verification-tempo/proofs/run.sh
           go -C tools/verify run . -tempo "$GITHUB_WORKSPACE/.verification-tempo" -out "$RUNNER_TEMP/urex-proof-evidence"
           jq 'map({Name, Status, States, Transitions})' "$RUNNER_TEMP/urex-proof-evidence/results.json" > "$RUNNER_TEMP/results.json"
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: urex-proof-evidence
           path: ${{ runner.temp }}/results.json
@@ -114,7 +114,7 @@ jobs:
     strategy: *native-matrix
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
           path: ${{ runner.temp }}/urex-tests
@@ -160,7 +160,7 @@ jobs:
             run_suite ./interest-coverage.test interest-coverage "-test.coverprofile=$logs/interest-coverage.out"
             grep -q '^code\.hybscloud\.com/urex/interest/' "$logs/interest-coverage.out"
           fi
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: urex-results-${{ matrix.target.arch }}-${{ matrix.go-version }}
@@ -184,14 +184,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: urex-results-amd64-1.27.x
           path: ${{ runner.temp }}/urex-results
-      - uses: codecov/codecov-action@v7.1.1
+      - uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           files: ${{ runner.temp }}/urex-results/${{ matrix.profile }}
