@@ -18,7 +18,7 @@ type entry struct {
 type Receiver struct {
 	generation        uint64
 	lastRevision      uint64 // Last published checkpoint across all generations.
-	pendingRevision   uint64
+	pendingRevision   uint64 // Zero means no edits await publication and both tables agree.
 	highest           uint64
 	published, staged []entry
 	storage           []byte
@@ -115,9 +115,11 @@ func (r *Receiver) apply(e Event) error {
 		if !anonymous {
 			return ErrSequence
 		}
-		copy(r.published, r.staged)
+		if r.pendingRevision != 0 {
+			copy(r.published, r.staged)
+			r.pendingRevision = 0
+		}
 		r.lastRevision, r.hasCheckpoint = e.Revision, true
-		r.pendingRevision = 0
 		return nil
 	}
 	r.pendingRevision = e.Revision
