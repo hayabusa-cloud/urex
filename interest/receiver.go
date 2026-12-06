@@ -16,11 +16,14 @@ type entry struct {
 // Receiver publishes complete checkpoints from a single ordered sequence of events.
 // Construct a fresh receiver per observer and serialize all calls.
 type Receiver struct {
-	pos               Position
-	revision, highest uint64
+	generation        uint64
+	lastRevision      uint64 // Last published checkpoint across all generations.
+	pendingRevision   uint64
+	highest           uint64
 	published, staged []entry
 	storage           []byte
 	stride            int
+	hasCheckpoint     bool // The current generation has published a view.
 	ended             bool
 }
 
@@ -31,13 +34,19 @@ func NewReceiver(entities, maxPayload int) (*Receiver, error) {
 		maxPayload != 0 && entities > math.MaxInt/2/maxPayload {
 		return nil, ErrInvalid
 	}
-	return &Receiver{pos: Position{Generation: 1}, published: make([]entry, entities),
+	return &Receiver{generation: 1, published: make([]entry, entities),
 		staged: make([]entry, entities), storage: make([]byte, entities*2*maxPayload),
 		stride: maxPayload}, nil
 }
 
-// Position reports the last published checkpoint. Revision zero means no view.
-func (r *Receiver) Position() Position { return r.pos }
+// Position reports the current generation and its last published revision.
+// Revision zero means this generation has no published view.
+func (r *Receiver) Position() Position {
+	if !r.hasCheckpoint {
+		return Position{Generation: r.generation}
+	}
+	return Position{Generation: r.generation, Revision: r.lastRevision}
+}
 
 func entryIndex(set []entry, key uint64) int {
 	for i := range set {
@@ -88,28 +97,30 @@ func (r *Receiver) Apply(e Event) error {
 func (r *Receiver) apply(e Event) error {
 	anonymous := e.Key == 0 && e.Observation == 0 && len(e.Data) == 0
 	if e.Kind == Reset {
-		if !anonymous || e.Revision != 0 || e.Generation == 0 || e.Generation != r.pos.Generation+1 {
+		if !anonymous || e.Revision != 0 || e.Generation == 0 || e.Generation != r.generation+1 {
 			return ErrSequence
 		}
 		clear(r.published)
 		clear(r.staged)
-		r.pos, r.revision, r.highest = e.Position, 0, 0
+		r.generation, r.hasCheckpoint = e.Generation, false
+		r.pendingRevision, r.highest = 0, 0
 		return nil
 	}
-	if e.Generation != r.pos.Generation || e.Revision == 0 ||
-		r.pos.Revision != 0 && e.Revision != r.pos.Revision+1 ||
-		r.revision != 0 && e.Revision != r.revision {
+	if e.Generation != r.generation || e.Revision == 0 || e.Revision < r.lastRevision ||
+		r.hasCheckpoint && e.Revision != r.lastRevision+1 ||
+		r.pendingRevision != 0 && e.Revision != r.pendingRevision {
 		return ErrSequence
 	}
-	r.revision = e.Revision
 	if e.Kind == Checkpoint {
 		if !anonymous {
 			return ErrSequence
 		}
 		copy(r.published, r.staged)
-		r.pos, r.revision = e.Position, 0
+		r.lastRevision, r.hasCheckpoint = e.Revision, true
+		r.pendingRevision = 0
 		return nil
 	}
+	r.pendingRevision = e.Revision
 	if e.Key == 0 || e.Observation == 0 {
 		return ErrSequence
 	}

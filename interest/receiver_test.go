@@ -88,7 +88,7 @@ func TestReceiverInvalidatesRejectedInput(t *testing.T) {
 func TestReceiverResetRejectsOldCut(t *testing.T) {
 	r := receiverFor(t, 1, 0)
 	for _, e := range []Event{
-		{Enter, Position{1, 9}, 1, 1, nil},
+		{Enter, Position{1, 10}, 1, 1, nil},
 		{Kind: Reset, Position: Position{2, 0}},
 		{Enter, Position{2, 9}, 1, 1, nil},
 		{Kind: Checkpoint, Position: Position{2, 9}},
@@ -100,6 +100,44 @@ func TestReceiverResetRejectsOldCut(t *testing.T) {
 	lookup(t, r, 1, "")
 	if err := r.Apply(Event{Kind: Checkpoint, Position: Position{1, 10}}); err != ErrSequence {
 		t.Fatalf("stale checkpoint returned %v", err)
+	}
+}
+
+func TestReceiverRecoveryBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event Event
+		want  error
+	}{
+		{"older checkpoint", Event{Kind: Checkpoint, Position: Position{4, 8}}, ErrSequence},
+		{"older edit", Event{Enter, Position{4, 8}, 1, 1, nil}, ErrSequence},
+		{"repeat published", Event{Kind: Checkpoint, Position: Position{4, 9}}, nil},
+		{"advance past published", Event{Kind: Checkpoint, Position: Position{4, 11}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receiverFor(t, 1, 0)
+			for _, e := range []Event{
+				{Kind: Checkpoint, Position: Position{1, 5}},
+				{Kind: Reset, Position: Position{2, 0}},
+				{Kind: Checkpoint, Position: Position{2, 9}},
+				{Kind: Reset, Position: Position{3, 0}},
+				{Enter, Position{3, 12}, 1, 1, nil},
+				{Kind: Reset, Position: Position{4, 0}},
+			} {
+				if err := r.Apply(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := r.Position(); got != (Position{4, 0}) {
+				t.Fatalf("after reset: position %v", got)
+			}
+			if err := r.Apply(tc.event); err != tc.want {
+				t.Fatalf("Apply(%+v) = %v, want %v", tc.event, err, tc.want)
+			}
+			if tc.want == nil && r.Position() != tc.event.Position {
+				t.Fatalf("published %v, want %v", r.Position(), tc.event.Position)
+			}
+		})
 	}
 }
 
