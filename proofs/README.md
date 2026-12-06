@@ -19,6 +19,10 @@ The audit requires the central theorems and inspects every theorem in the import
 
 ## Model guide
 
+### Spatial interest checkpoints
+
+For one observer, a cut selects the entities inside its region that have an eligible value. With complete membership lists, `projection_exact` shows that replay yields the target view if and only if every visible value selected for reuse agrees with its predecessor. This lets the sender use a source version to decide which values to replace. `published_cut` shows that the checkpoint publishes this view. Earlier edits preserve the previous publication. [Model](Urex/Interest.lean) · [Core contract](../interest/README.md) · [Projection tests](../interest/sender_test.go)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |
