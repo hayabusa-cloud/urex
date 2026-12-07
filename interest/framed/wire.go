@@ -30,25 +30,28 @@ type Fragment struct {
 }
 
 func (f Fragment) valid() bool {
-	if f.Generation == 0 || len(f.Data) > MaxMessageSize-HeaderSize {
+	if f.Offset > f.Total || len(f.Data) > MaxMessageSize-HeaderSize {
 		return false
 	}
 	n := uint32(len(f.Data))
+	return n <= f.Total-f.Offset && (n != 0 || f.Total == 0) && f.validEventFields()
+}
+
+func (f Fragment) validEventFields() bool {
+	if f.Generation == 0 {
+		return false
+	}
 	named := f.Key != 0 && f.Observation != 0
 	anonymous := f.Key == 0 && f.Observation == 0
-	empty := f.Total == 0 && f.Offset == 0 && n == 0
 	switch f.Kind {
 	case interest.Enter, interest.Update:
-		if f.Offset > f.Total || n > f.Total-f.Offset || n == 0 && f.Total != 0 {
-			return false
-		}
 		return named && f.Revision != 0
 	case interest.Leave:
-		return named && f.Revision != 0 && empty
+		return named && f.Revision != 0 && f.Total == 0
 	case interest.Checkpoint:
-		return anonymous && f.Revision != 0 && empty
+		return anonymous && f.Revision != 0 && f.Total == 0
 	case interest.Reset:
-		return anonymous && f.Revision == 0 && empty
+		return anonymous && f.Revision == 0 && f.Total == 0
 	}
 	return false
 }

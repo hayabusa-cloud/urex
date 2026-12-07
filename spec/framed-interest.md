@@ -17,6 +17,8 @@ An Enter or Update carries a whole replacement value. The first fragment starts 
 
 Leave carries the generation, revision, key and observation number. Checkpoint carries only the generation and revision. Reset carries only the successor generation. All unused fields are zero, and these three events have no fragment bytes.
 
-In Go, `framed.Fragment.Encode` writes one message directly into the two spans of a Framed draft. `framed.Decode` reads a complete message and returns a fragment whose data borrows the payload. After assembling a full Enter or Update value, the receiver can apply it as one interest event. [Fragment codec](../interest/framed/wire.go)
+Call `framed.Split` with offset zero and the available message size, including the header. It borrows the next bytes from the event. If admission succeeds, advance by the fragment’s data length or finish the event when `last` is true. On refusal, retry from the same offset. A 41-byte limit carries empty values and control events. [Sender fragmentation](../interest/framed/split.go)
+
+`framed.Fragment.Encode` writes one message directly into the two spans of a Framed draft. `framed.Decode` reads a complete message and returns a fragment whose data borrows the payload. After assembling a full Enter or Update value, the receiver can apply it as one interest event. [Fragment codec](../interest/framed/wire.go)
 
 Framed may split the header or payload across callbacks. Apply a checkpoint or reset only at the message’s `End`, even when the final callback has no bytes. For one complete message, the wire model checks the advertised size and recovers the header and exact payload suffix across every such split. Event ordering and publication follow the receiver contract. [Wire model](../proofs/Urex/InterestWire.lean) · [Receiver contract](../interest/README.md)

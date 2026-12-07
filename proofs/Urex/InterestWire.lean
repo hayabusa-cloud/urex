@@ -208,4 +208,33 @@ theorem packet_iff (size : Nat) (spans : List (List UInt8)) (h : Header) (data :
   · rintro ⟨bytes, rfl, fits⟩
     exact packet_exact h data spans bytes fits
 
+/-- End of the next fragment of a well-formed event. The limit includes the
+    header. An empty event has one final header at offset zero. -/
+def nextOffset (total offset limit : Nat) : Option Nat :=
+  if total < 2^32 ∧ 41 ≤ limit ∧ limit ≤ 16384 ∧
+      ((offset < total ∧ 41 < limit) ∨ (total = 0 ∧ offset = 0)) then
+    some (offset + min (total - offset) (limit - 41))
+  else none
+
+/-- Accepting the offered bytes extends the exact prefix. Each nonfinal
+    fragment fills the available room, and only an empty event can finish
+    without advancing the byte offset. -/
+theorem split_prefix (value : List UInt8) {offset limit stop : Nat}
+    (step : nextOffset value.length offset limit = some stop) :
+    let part := (value.drop offset).take (stop - offset)
+    value.take offset ++ part = value.take stop ∧
+      offset + part.length = stop ∧ stop ≤ value.length ∧
+      41 + part.length ≤ limit ∧ (stop < value.length → 41 + part.length = limit) ∧
+      (stop = offset ↔ value.length = 0) := by
+  unfold nextOffset at step
+  split at step
+  · rename_i valid
+    have bound := Option.some.inj step
+    dsimp only
+    constructor
+    · rw [← List.take_add, show offset + (stop - offset) = stop by omega]
+    · simp only [List.length_take, List.length_drop]
+      omega
+  · contradiction
+
 end Urex.Interest.Wire

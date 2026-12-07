@@ -63,6 +63,11 @@ func TestHeaderOnlyEvents(t *testing.T) {
 		if err != nil || f.Kind != tc.kind || len(f.Data) != 0 || cap(f.Data) != 0 {
 			t.Fatalf("kind %d: decoded %+v, %v", tc.kind, f, err)
 		}
+		e := interest.Event{Kind: f.Kind, Position: f.Position, Key: f.Key, Observation: f.Observation}
+		f, last, err := framed.Split(e, 0, framed.HeaderSize)
+		if err != nil || !last || cap(f.Data) != 0 {
+			t.Fatalf("kind %d: split %+v, last %t, err %v", tc.kind, f, last, err)
+		}
 		dst := bytes.Repeat([]byte{0xdd}, 42)
 		if n, err := f.Encode(dst, nil); err != nil || n != 41 || !bytes.Equal(dst[:41], tc.wire[:]) || dst[41] != 0xdd {
 			t.Fatalf("kind %d: encoded %x, n = %d, err = %v", tc.kind, dst, n, err)
@@ -95,11 +100,15 @@ func TestMaximumFragment(t *testing.T) {
 }
 
 func TestCodecAllocations(t *testing.T) {
-	f := framed.Fragment{Kind: interest.Enter, Position: interest.Position{Generation: 1, Revision: 7},
-		Key: 37, Observation: 11, Total: 1, Data: []byte("x")}
+	e := interest.Event{Kind: interest.Enter, Position: interest.Position{Generation: 1, Revision: 7},
+		Key: 37, Observation: 11, Data: []byte("x")}
 	for _, split := range []int{20, 41, 42} {
 		allocs := testing.AllocsPerRun(100, func() {
 			var wire [42]byte
+			f, last, err := framed.Split(e, 0, len(wire))
+			if err != nil || !last {
+				t.Fatal("event did not fit the message")
+			}
 			n, err := f.Encode(wire[:split:split], wire[split:])
 			if err != nil {
 				t.Fatal(err)
