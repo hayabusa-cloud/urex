@@ -61,6 +61,7 @@ jobs:
         run: |
           go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
           go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
+          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"

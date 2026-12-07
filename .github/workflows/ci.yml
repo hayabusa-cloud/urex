@@ -159,6 +159,8 @@ jobs:
             grep -q '^code\.hybscloud\.com/urex/' "$logs/coverage.out"
             run_suite ./interest-coverage.test interest-coverage "-test.coverprofile=$logs/interest-coverage.out"
             grep -q '^code\.hybscloud\.com/urex/interest/' "$logs/interest-coverage.out"
+            run_suite ./framed-interest-coverage.test framed-interest-coverage "-test.coverprofile=$logs/framed-interest-coverage.out"
+            grep -q '^code\.hybscloud\.com/urex/interest/framed/' "$logs/framed-interest-coverage.out"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
@@ -179,6 +181,7 @@ jobs:
         include:
           - {package: root, profile: coverage.out}
           - {package: interest, profile: interest-coverage.out}
+          - {package: framed-interest, profile: framed-interest-coverage.out}
     timeout-minutes: 5
     permissions:
       contents: read
