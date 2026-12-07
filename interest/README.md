@@ -16,7 +16,7 @@ err := sender.Step(func(o interest.Offer) error {
 
 Call `Step` again after progress. On `iox.ErrWouldBlock`, resume when the source or sink can advance. A backpressured offer preserves the event and any source pin for retry. An adapter that accepts an offer must own any bytes it retains and preserve event order. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
 
-`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. [Executable example](example_test.go)
+`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. A checkpoint with no edits advances `Position` in constant time. [Executable example](example_test.go)
 
 ## Supplying the world
 
@@ -26,4 +26,14 @@ The final watch batch can contain crossings through the version immediately befo
 
 For an entity that stays visible, the sender uses `Value.Version` to decide whether to offer an update. Keep the version when reusing the value. Change it whenever the bytes change. A version change offers the whole value even if the bytes are equal.
 
-During normal delivery, a source history gap (`ErrGap`) or a denied offer (`ErrDenied`) starts recovery. `Step` releases any pinned cut before returning. Calling `Sender.Reset` explicitly also releases the cut immediately. A subsequent `Step` offers an anonymous reset. The receiver keeps its last checkpoint until it applies the reset, then publishes a fresh baseline at the next checkpoint. If recovery fails, end the receiver and close the sender. Retry `Close` when cancellation returns `iox.ErrWouldBlock`. [Source and event contract](interest.go) · [Projection and publication laws](../proofs/Urex/Interest.lean)
+During normal delivery, a source history gap (`ErrGap`) or a denied offer (`ErrDenied`) starts recovery. `Step` releases any pinned cut before returning. Calling `Sender.Reset` explicitly also releases the cut immediately. A subsequent `Step` offers an anonymous reset.
+
+Applying the reset clears the receiver's view. The next baseline may repeat the last published revision or advance to a later one. Only a published checkpoint raises this lower bound. If recovery fails, end the receiver and close the sender. Retry `Close` when cancellation returns `iox.ErrWouldBlock`. [Source and event contract](interest.go) · [Projection and publication laws](../proofs/Urex/Interest.lean)
+
+## Measuring checkpoints
+
+From this module, compare applying a checkpoint alone with applying a one-byte update followed by a checkpoint. Both workloads keep one entity visible and vary the number of reserved slots. Timing excludes construction.
+
+```sh
+GOWORK=off go test -mod=readonly -run='^$' -bench='^BenchmarkReceiverCheckpoint$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
+```

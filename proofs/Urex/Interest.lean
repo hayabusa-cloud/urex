@@ -99,21 +99,19 @@ theorem projection_exact [DecidableEq K] (old target : K → Option V)
         | true => exact (diff (sound k absent h)).elim
       simp [edits, newKeys k absent, replace]
 
-/-- Staged edits preserve the published view. A reset forgets both
-    views, and starts an empty observation history in its successor epoch. -/
+/-- The last published application revision survives a reset of both views. -/
 structure Receiver (K V : Type) where
   epoch : Nat
+  lastRevision : Nat
+  pendingRevision : Nat
   published : Option (K → Option V)
   staged : K → Option V
 
 def stage (r : Receiver K V) (f : (K → Option V) → K → Option V) :
     Receiver K V := {r with staged := f r.staged}
 
-def receive (r : Receiver K V) (e : Nat) (f : (K → Option V) → K → Option V) :
-    Option (Receiver K V) := if e = r.epoch then some (stage r f) else none
-
 def gap (r : Receiver K V) : Receiver K V :=
-  ⟨r.epoch + 1, none, fun _ => none⟩
+  {r with epoch := r.epoch + 1, pendingRevision := 0, published := none, staged := fun _ => none}
 
 theorem unpublished (r : Receiver K V) (es : List ((K → Option V) → K → Option V)) :
     (es.foldl stage r).published = r.published := by
@@ -131,18 +129,48 @@ theorem staged_replay [DecidableEq K] (r : Receiver K V) (es : List (K × Option
   | nil => rfl
   | cons e es ih => exact ih (applyEdit r e)
 
-def publish (r : Receiver K V) : Receiver K V := {r with published := some r.staged}
+def publish (r : Receiver K V) (revision : Nat) : Receiver K V :=
+  {r with lastRevision := revision, pendingRevision := 0, published := some r.staged}
 
 /-- A completed cut publishes the target when reused observations keep their values. -/
-theorem published_cut [DecidableEq K] (r : Receiver K V)
+theorem published_cut [DecidableEq K] (r : Receiver K V) (revision : Nat)
     (target : K → Option V) (prior next : List K) (reuse : K → Bool)
     (oldKeys : ∀ k, r.staged k ≠ none → k ∈ prior) (newKeys : ∀ k, target k ≠ none → k ∈ next)
     (sound : ∀ k, target k ≠ none → reuse k = true → r.staged k = target k) :
-    (publish ((replacements target (edits target prior next reuse)).foldl applyEdit r)).published =
+    (publish ((replacements target (edits target prior next reuse)).foldl applyEdit r) revision).published =
       some target := by
   simp only [publish, staged_replay, (projection_exact _ _ _ _ _ oldKeys newKeys).mpr sound]
 
-theorem stale_after_gap (r : Receiver K V) (f : (K → Option V) → K → Option V) :
-    receive (gap r) r.epoch f = none := by simp [receive, gap]
+inductive CutEvent (K V : Type) where
+  | edit (f : (K → Option V) → K → Option V)
+  | checkpoint
+
+/-- Revision checks shared by well-formed edits and checkpoint markers. -/
+def receive (r : Receiver K V) (epoch revision : Nat) (event : CutEvent K V) :
+    Option (Receiver K V) :=
+  if epoch = r.epoch ∧ 0 < revision ∧ r.lastRevision ≤ revision ∧
+      (r.published.isSome = true → revision = r.lastRevision + 1) ∧
+      (r.pendingRevision = 0 ∨ revision = r.pendingRevision) then
+    some (match event with
+      | .edit f => {stage r f with pendingRevision := revision}
+      | .checkpoint => publish r revision)
+  else none
+
+theorem stale_after_gap (r : Receiver K V) (revision : Nat) (event : CutEvent K V) :
+    receive (gap r) r.epoch revision event = none := by simp [receive, gap]
+
+theorem edit_preserves_revision (r next : Receiver K V) (epoch revision : Nat)
+    (f : (K → Option V) → K → Option V) (h : receive r epoch revision (.edit f) = some next) :
+    next.lastRevision = r.lastRevision := by
+  unfold receive at h
+  split at h
+  · rw [← Option.some.inj h]
+    rfl
+  · cases h
+
+theorem recovery_baseline_iff (r : Receiver K V) (revision : Nat) (event : CutEvent K V) :
+    (receive (gap r) (r.epoch + 1) revision event).isSome = true ↔
+      0 < revision ∧ r.lastRevision ≤ revision := by
+  by_cases h : 0 < revision ∧ r.lastRevision ≤ revision <;> simp [receive, gap, h]
 
 end Urex.Interest
