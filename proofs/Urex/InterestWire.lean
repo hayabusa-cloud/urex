@@ -1,0 +1,211 @@
+/- ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+   Use of this source code is governed by a MIT-style license in LICENSE. -/
+import Std
+
+namespace Urex.Interest.Wire
+
+private def put : Nat → Nat → List UInt8
+  | 0, _ => []
+  | n + 1, v => put n (v / 256) ++ [UInt8.ofNat v]
+
+private def word (xs : List UInt8) : Nat :=
+  xs.foldl (fun acc b => acc * 256 + b.toNat) 0
+
+@[simp] private theorem length_put (n v : Nat) : (put n v).length = n := by
+  induction n generalizing v <;> simp [put, *]
+
+private theorem word_put (n v : Nat) (fits : v < 256 ^ n) : word (put n v) = v := by
+  induction n generalizing v with
+  | zero => simp [put, word]; symm; simpa using fits
+  | succ n ih =>
+    have small : v / 256 < 256 ^ n := (Nat.div_lt_iff_lt_mul (by decide)).2
+      (by simpa only [Nat.pow_succ] using fits)
+    change word (put n (v / 256) ++ [UInt8.ofNat v]) = v
+    simp only [word, List.foldl_append, List.foldl_cons, List.foldl_nil, UInt8.toNat_ofNat']
+    change word (put n (v / 256)) * 256 + v % 256 = v
+    rw [ih _ small]
+    omega
+
+private def readWord (n : Nat) (xs : List UInt8) : Option (Nat × List UInt8) :=
+  if n ≤ xs.length then some (word (xs.take n), xs.drop n) else none
+
+private theorem read_put (n v : Nat) (tail : List UInt8) (fits : v < 256 ^ n) :
+    readWord n (put n v ++ tail) = some (v, tail) := by
+  have take := List.take_left (l₁ := put n v) (l₂ := tail)
+  have drop := List.drop_left (l₁ := put n v) (l₂ := tail)
+  rw [length_put] at take drop
+  simp [readWord, take, drop, word_put n v fits]
+
+private theorem read64 (v : UInt64) (tail : List UInt8) :
+    readWord 8 (put 8 v.toNat ++ tail) = some (v.toNat, tail) :=
+  read_put _ _ _ v.toNat_lt
+
+private theorem read32 (v : UInt32) (tail : List UInt8) :
+    readWord 4 (put 4 v.toNat ++ tail) = some (v.toNat, tail) :=
+  read_put _ _ _ v.toNat_lt
+
+structure Header where
+  kind : UInt8
+  generation : UInt64
+  revision : UInt64
+  key : UInt64
+  observation : UInt64
+  total : UInt32
+  offset : UInt32
+  deriving DecidableEq
+
+private def fields (h : Header) : List UInt8 :=
+  h.kind :: (put 8 h.generation.toNat ++ put 8 h.revision.toNat ++
+    put 8 h.key.toNat ++ put 8 h.observation.toNat ++ put 4 h.total.toNat)
+
+def encode (h : Header) : List UInt8 := fields h ++ put 4 h.offset.toNat
+
+@[simp] theorem header_length (h : Header) : (encode h).length = 41 := by
+  simp [encode, fields]
+
+/-- Read the leading header, preserving the exact payload suffix. -/
+def decode : List UInt8 → Option (Header × List UInt8)
+  | [] => none
+  | k :: xs => do
+    let (g, xs) ← readWord 8 xs
+    let (r, xs) ← readWord 8 xs
+    let (i, xs) ← readWord 8 xs
+    let (o, xs) ← readWord 8 xs
+    let (t, xs) ← readWord 4 xs
+    let (p, xs) ← readWord 4 xs
+    return (⟨k, .ofNat g, .ofNat r, .ofNat i, .ofNat o, .ofNat t, .ofNat p⟩, xs)
+
+theorem decode_encode (h : Header) (payload : List UInt8) :
+    decode (encode h ++ payload) = some (h, payload) := by
+  cases h
+  simp [encode, fields, decode, List.append_assoc, read64, read32]
+
+-- A peer byte vector fixes the field order independently of the encoder.
+example : decode
+    [2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+      17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+      37, 38, 39, 40, 33, 34, 35, 36, 0xfa, 0xfb, 0xfc] =
+    some (⟨2, 0x0102030405060708, 0x090a0b0c0d0e0f10, 0x1112131415161718,
+      0x191a1b1c1d1e1f20, 0x25262728, 0x21222324⟩, [0xfa, 0xfb, 0xfc]) := by decide
+
+private def splitSpan (width : Nat) (s : List UInt8 × List UInt8) (xs : List UInt8) :=
+  let room := width - s.1.length
+  (s.1 ++ xs.take room, s.2 ++ xs.drop room)
+
+/-- Fill the fixed header scratch first and carry every later byte into the
+    payload, independently of where an ordered native callback ends. -/
+theorem split_exact (width : Nat) (before : List UInt8) (spans : List (List UInt8)) :
+    spans.foldl (splitSpan width) (before.take width, before.drop width) =
+      ((before ++ spans.flatten).take width, (before ++ spans.flatten).drop width) := by
+  induction spans generalizing before with
+  | nil => simp
+  | cons s ss ih =>
+    have room : width - min width before.length = width - before.length := by omega
+    have step : splitSpan width (before.take width, before.drop width) s =
+        ((before ++ s).take width, (before ++ s).drop width) := by
+      simp [splitSpan, List.length_take, room, List.take_append, List.drop_append]
+    simp only [List.foldl_cons, step, ih, List.flatten_cons, List.append_assoc]
+
+/-- One ordered Begin/End envelope with a common advertised native length. -/
+def packet (size : Nat) (spans : List (List UInt8)) : Option (Header × List UInt8) := do
+  let (scratch, data) := spans.foldl (splitSpan 41) ([], [])
+  if size < 41 || 16384 < size || scratch.length + data.length != size then none
+  else
+    let (h, tail) ← decode scratch
+    if tail.isEmpty then some (h, data) else none
+
+theorem packet_exact (h : Header) (payload : List UInt8) (spans : List (List UInt8))
+    (bytes : spans.flatten = encode h ++ payload) (fits : 41 + payload.length ≤ 16384) :
+    packet (41 + payload.length) spans = some (h, payload) := by
+  have cut := split_exact 41 [] spans
+  simp only [List.take_nil, List.drop_nil, List.nil_append, bytes] at cut
+  have take : (encode h ++ payload).take 41 = encode h := header_length h ▸ List.take_left
+  have drop : (encode h ++ payload).drop 41 = payload := header_length h ▸ List.drop_left
+  have parsed := decode_encode h []
+  simp only [List.append_nil] at parsed
+  simp [packet, cut, take, drop, parsed, show ¬ (41 + payload.length < 41) by omega,
+    Nat.not_lt_of_ge fits]
+
+/-- Every string of n octets has one n-octet big-endian representation,
+    including values with leading zeroes. -/
+private theorem put_word (xs : List UInt8) :
+    word xs < 256 ^ xs.length ∧ put xs.length (word xs) = xs := by
+  suffices rev : ∀ ys : List UInt8, word ys.reverse < 256 ^ ys.reverse.length ∧
+      put ys.reverse.length (word ys.reverse) = ys.reverse by simpa using rev xs.reverse
+  intro ys
+  induction ys with
+  | nil => decide
+  | cons b ys ih =>
+    have byte : b.toNat < 256 := b.toNat_lt
+    have step : word (ys.reverse ++ [b]) = word ys.reverse * 256 + b.toNat := by
+      simp [word, List.foldl_append]
+    have low : UInt8.ofNat (word ys.reverse * 256 + b.toNat) = b := by
+      apply UInt8.toNat_inj.mp
+      rw [UInt8.toNat_ofNat']
+      change (word ys.reverse * 256 + b.toNat) % 256 = b.toNat
+      omega
+    have high : (word ys.reverse * 256 + b.toNat) / 256 = word ys.reverse := by omega
+    rw [List.reverse_cons, step]
+    simp only [List.length_append, List.length_cons, List.length_nil, Nat.zero_add]
+    exact ⟨by rw [Nat.pow_succ]; omega, by rw [put, high, ih.2, low]⟩
+
+private theorem peel (n : Nat) (xs : List UInt8) (fits : n ≤ xs.length) :
+    ∃ v tail, v < 256 ^ n ∧ xs = put n v ++ tail ∧ tail.length = xs.length - n := by
+  have image := put_word (xs.take n)
+  rw [List.length_take, Nat.min_eq_left fits] at image
+  exact ⟨_, xs.drop n, image.1, by rw [image.2, List.take_append_drop], List.length_drop⟩
+
+private theorem peel64 (xs : List UInt8) (fits : 8 ≤ xs.length) :
+    ∃ (v : UInt64) (tail : List UInt8), xs = put 8 v.toNat ++ tail ∧ tail.length = xs.length - 8 := by
+  obtain ⟨v, tail, limit, bytes, len⟩ := peel 8 xs fits
+  exact ⟨.ofNat v, tail, by rwa [UInt64.toNat_ofNat_of_lt' limit], len⟩
+
+private theorem peel32 (xs : List UInt8) (fits : 4 ≤ xs.length) :
+    ∃ (v : UInt32) (tail : List UInt8), xs = put 4 v.toNat ++ tail ∧ tail.length = xs.length - 4 := by
+  obtain ⟨v, tail, limit, bytes, len⟩ := peel 4 xs fits
+  exact ⟨.ofNat v, tail, by rwa [UInt32.toNat_ofNat_of_lt' limit], len⟩
+
+private theorem decompose (xs : List UInt8) (fits : 41 ≤ xs.length) :
+    ∃ h data, xs = encode h ++ data := by
+  cases xs with
+  | nil => contradiction
+  | cons k xs =>
+    change 41 ≤ xs.length + 1 at fits
+    obtain ⟨g, a, hg, la⟩ := peel64 xs (by omega)
+    obtain ⟨r, b, hr, lb⟩ := peel64 a (by omega)
+    obtain ⟨id, c, hi, lc⟩ := peel64 b (by omega)
+    obtain ⟨o, d, ho, ld⟩ := peel64 c (by omega)
+    obtain ⟨t, e, ht, le⟩ := peel32 d (by omega)
+    obtain ⟨p, tail, hp, _⟩ := peel32 e (by omega)
+    exact ⟨⟨k, g, r, id, o, t, p⟩, tail, by
+      simp only [hg, hr, hi, ho, ht, hp, encode, fields, List.cons_append, List.append_assoc]⟩
+
+/-- An arbitrary native message has a unique header and suffix exactly when
+    the whole advertised byte count is present within the profile bound. -/
+theorem packet_iff (size : Nat) (spans : List (List UInt8)) (h : Header) (data : List UInt8) :
+    packet size spans = some (h, data) ↔
+      spans.flatten = encode h ++ data ∧ size = 41 + data.length ∧ size ≤ 16384 := by
+  constructor
+  · intro got
+    have cut := split_exact 41 [] spans
+    simp only [List.take_nil, List.drop_nil, List.nil_append] at cut
+    have counts := congrArg List.length (List.take_append_drop 41 spans.flatten)
+    rw [List.length_append] at counts
+    have bounds : 41 ≤ size ∧ size ≤ 16384 ∧ size = spans.flatten.length := by
+      simp only [packet, cut] at got
+      split at got
+      · contradiction
+      · rename_i present
+        simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, not_or, Nat.not_lt] at present
+        omega
+    obtain ⟨actual, body, bytes⟩ := decompose spans.flatten (by omega)
+    have len := congrArg List.length bytes
+    rw [List.length_append, header_length] at len
+    have sizeEq : size = 41 + body.length := by omega
+    rw [sizeEq, packet_exact actual body spans bytes (by omega), Option.some.injEq] at got
+    cases got
+    exact ⟨bytes, sizeEq, bounds.2.1⟩
+  · rintro ⟨bytes, rfl, fits⟩
+    exact packet_exact h data spans bytes fits
+
+end Urex.Interest.Wire

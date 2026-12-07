@@ -1,0 +1,20 @@
+# Framed spatial interest messages
+
+Each BinaryStream message begins with an interest header followed by the bytes of one fragment. The message payload is 41 to 16,384 bytes, including the interest header. Byte offsets in the table start immediately after the BinaryStream length prefix. All multibyte fields are unsigned and big-endian. [Framed transport](../docs/native.md) · [Interest events](../interest/interest.go)
+
+| Bytes (inclusive) | Field |
+|---|---|
+| 0 | Kind (`1` Enter, `2` Update, `3` Leave, `4` Checkpoint, `5` Reset) |
+| 1–8 | Generation |
+| 9–16 | Application revision |
+| 17–24 | Entity key |
+| 25–32 | Observation number |
+| 33–36 | Total byte length of the complete value |
+| 37–40 | Byte offset of this fragment in that value |
+| 41 onward | Fragment bytes |
+
+An Enter or Update carries a whole replacement value. The first fragment starts at offset zero. Each subsequent fragment starts where the previous one ended and repeats the kind, generation, revision, key, observation number and total length. Each fragment of a nonempty value carries at least one byte. An empty value uses one header with zero total length and offset.
+
+Leave carries the generation, revision, key and observation number. Checkpoint carries only the generation and revision. Reset carries only the successor generation. All unused fields are zero, and these three events have no fragment bytes.
+
+Framed may split the header or payload across callbacks. Apply a checkpoint or reset only at the message’s `End`, even when the final callback has no bytes. For one complete message, the wire model checks the advertised size and recovers the header and exact payload suffix across every such split. Event ordering and publication follow the receiver contract. [Wire model](../proofs/Urex/InterestWire.lean) · [Receiver contract](../interest/README.md)
