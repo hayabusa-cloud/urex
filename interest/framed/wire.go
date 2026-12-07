@@ -29,11 +29,11 @@ type Fragment struct {
 	Data             []byte
 }
 
-func (f Fragment) valid() bool {
-	if f.Offset > f.Total || len(f.Data) > MaxMessageSize-HeaderSize {
+func (f Fragment) validSize(dataLen int) bool {
+	if f.Offset > f.Total || dataLen > MaxMessageSize-HeaderSize {
 		return false
 	}
-	n := uint32(len(f.Data))
+	n := uint32(dataLen)
 	return n <= f.Total-f.Offset && (n != 0 || f.Total == 0) && f.validEventFields()
 }
 
@@ -72,7 +72,7 @@ func (f Fragment) putHeader(p *[HeaderSize]byte) {
 // span. A malformed fragment returns interest.ErrSequence. Insufficient space
 // returns io.ErrShortBuffer. Both errors leave the destinations untouched.
 func (f Fragment) Encode(first, second []byte) (int, error) {
-	if !f.valid() {
+	if !f.validSize(len(f.Data)) {
 		return 0, interest.ErrSequence
 	}
 	size := HeaderSize + len(f.Data)
@@ -100,21 +100,25 @@ func Decode(message []byte) (Fragment, error) {
 	if len(message) < HeaderSize || len(message) > MaxMessageSize {
 		return Fragment{}, interest.ErrSequence
 	}
-	b := binary.BigEndian
-	f := Fragment{
-		Kind: interest.Kind(message[0]),
-		Position: interest.Position{
-			Generation: b.Uint64(message[1:9]),
-			Revision:   b.Uint64(message[9:17]),
-		},
-		Key:         b.Uint64(message[17:25]),
-		Observation: b.Uint64(message[25:33]),
-		Total:       b.Uint32(message[33:37]),
-		Offset:      b.Uint32(message[37:41]),
-		Data:        message[HeaderSize:len(message):len(message)],
-	}
-	if !f.valid() {
+	f := readHeader((*[HeaderSize]byte)(message))
+	if !f.validSize(len(message) - HeaderSize) {
 		return Fragment{}, interest.ErrSequence
 	}
+	f.Data = message[HeaderSize:len(message):len(message)]
 	return f, nil
+}
+
+func readHeader(p *[HeaderSize]byte) Fragment {
+	b := binary.BigEndian
+	return Fragment{
+		Kind: interest.Kind(p[0]),
+		Position: interest.Position{
+			Generation: b.Uint64(p[1:9]),
+			Revision:   b.Uint64(p[9:17]),
+		},
+		Key:         b.Uint64(p[17:25]),
+		Observation: b.Uint64(p[25:33]),
+		Total:       b.Uint32(p[33:37]),
+		Offset:      b.Uint32(p[37:41]),
+	}
 }
