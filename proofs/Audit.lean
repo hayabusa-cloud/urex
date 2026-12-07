@@ -46,6 +46,8 @@ run_cmd do
     `Urex.Interest.unpublished, `Urex.Interest.published_cut, `Urex.Interest.stale_after_gap,
     `Urex.Interest.edit_preserves_revision, `Urex.Interest.recovery_baseline_iff,
     `Urex.Interest.Wire.decode_encode, `Urex.Interest.Wire.packet_iff, `Urex.Interest.Wire.split_prefix,
+    `Urex.Interest.Wire.marker_iff, `Urex.Interest.Wire.reset_at_end_iff,
+    `Urex.Interest.Wire.recovery_checkpoint_iff, `Urex.Interest.Wire.no_prefix_marker,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,

@@ -21,4 +21,6 @@ Call `framed.Split` with offset zero and the available message size, including t
 
 `framed.Fragment.Encode` writes one message directly into the two spans of a Framed draft. `framed.Decode` reads a complete message and returns a fragment whose data borrows the payload. After assembling a full Enter or Update value, the receiver can apply it as one interest event. [Fragment codec](../interest/framed/wire.go)
 
-Framed may split the header or payload across callbacks. Apply a checkpoint or reset only at the message’s `End`, even when the final callback has no bytes. For one complete message, the wire model checks the advertised size and recovers the header and exact payload suffix across every such split. Event ordering and publication follow the receiver contract. [Wire model](../proofs/Urex/InterestWire.lean) · [Receiver contract](../interest/README.md)
+Framed may split the header or payload across callbacks. Apply a checkpoint or reset only at the `End` of its 41-byte message, even when the final callback has no bytes. Changing only the final offset byte from zero to one invalidates either marker. [Wire model](../proofs/Urex/InterestWire.lean)
+
+Finish any pending replacement in the current generation before applying a checkpoint. A reset for the successor generation may interrupt a replacement. It clears both the published view and the staged edits. The first checkpoint in the new generation must have a positive revision at least as large as the last published revision. [Receiver contract](../interest/README.md)

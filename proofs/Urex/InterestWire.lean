@@ -1,6 +1,6 @@
 /- ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
    Use of this source code is governed by a MIT-style license in LICENSE. -/
-import Std
+import Urex.Interest
 
 namespace Urex.Interest.Wire
 
@@ -236,5 +236,136 @@ theorem split_prefix (value : List UInt8) {offset limit stop : Nat}
     · simp only [List.length_take, List.length_drop]
       omega
   · contradiction
+
+inductive Marker where
+  | checkpoint (generation revision : UInt64)
+  | reset (generation : UInt64)
+
+def Marker.header : Marker → Header
+  | .checkpoint g r => ⟨4, g, r, 0, 0, 0, 0⟩
+  | .reset g => ⟨5, g, 0, 0, 0, 0, 0⟩
+
+-- Peer bytes pin the two control tags and their permitted fields.
+example : encode (Marker.checkpoint 1 7).header =
+    [4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7] ++ List.replicate 24 0 := by decide
+example : encode (Marker.reset 2).header =
+    [5, 0, 0, 0, 0, 0, 0, 0, 2] ++ List.replicate 32 0 := by decide
+
+private def parseMarker (h : Header) : Option Marker :=
+  let checkpoint := Marker.checkpoint h.generation h.revision
+  let reset := Marker.reset h.generation
+  if h = checkpoint.header then some checkpoint
+  else if h = reset.header then some reset else none
+
+private theorem parseMarker_iff (h : Header) (m : Marker) :
+    parseMarker h = some m ↔ h = m.header := by
+  constructor
+  · intro ok
+    dsimp only [parseMarker] at ok
+    split at ok
+    · cases ok; assumption
+    · split at ok
+      · cases ok; assumption
+      · contradiction
+  · rintro rfl
+    cases m <;> simp [parseMarker, Marker.header]
+
+/-- A checkpoint publishes through the core receiver. A successor reset is
+    admissible during an unfinished replacement. Compare generations without wrapping. -/
+def Marker.advance (m : Marker) (r : Receiver K V) (assembling : Bool) : Option (Receiver K V) :=
+  match m with
+  | .checkpoint g v =>
+    if g ≠ 0 ∧ assembling = false then receive r g.toNat v.toNat .checkpoint else none
+  | .reset g => if g.toNat = r.epoch + 1 then some (gap r) else none
+
+/-- Return the successful core transition for one ordered native message.
+    Incomplete input and rejection both yield `none`. End may arrive in an empty callback. -/
+def applyMarker (r : Receiver K V) (assembling ended : Bool) (size : Nat)
+    (spans : List (List UInt8)) : Option (Receiver K V) :=
+  if ended = true ∧ size = 41 then do
+    let (h, _) ← packet 41 spans
+    let m ← parseMarker h
+    m.advance r assembling
+  else none
+
+theorem marker_at_end (r : Receiver K V) (assembling : Bool) (m : Marker)
+    (spans : List (List UInt8)) (bytes : spans.flatten = encode m.header) :
+    applyMarker r assembling true 41 spans = m.advance r assembling := by
+  have parsed : packet 41 spans = some (m.header, []) :=
+    packet_exact m.header [] spans (by simpa using bytes) (by decide)
+  have recognized := (parseMarker_iff m.header m).mpr rfl
+  simp [applyMarker, parsed, recognized]
+
+/-- For a live receiver, a marker takes effect exactly at End with its
+    canonical bytes and an admissible transition, across any callback split. -/
+theorem marker_iff (r next : Receiver K V) (assembling ended : Bool) (size : Nat)
+    (spans : List (List UInt8)) :
+    applyMarker r assembling ended size spans = some next ↔
+      ended = true ∧ size = 41 ∧ ∃ m : Marker,
+        spans.flatten = encode m.header ∧ m.advance r assembling = some next := by
+  constructor
+  · intro applied
+    by_cases boundary : ended = true ∧ size = 41
+    · refine ⟨boundary.1, boundary.2, ?_⟩
+      have run : ((packet 41 spans).bind fun p =>
+          (parseMarker p.1).bind fun m => m.advance r assembling) = some next := by
+        simpa [applyMarker, boundary] using applied
+      obtain ⟨⟨h, data⟩, parsed, rest⟩ := Option.bind_eq_some_iff.mp run
+      obtain ⟨m, marker, nextStep⟩ := Option.bind_eq_some_iff.mp rest
+      obtain ⟨bytes, sizeEq, _⟩ := (packet_iff ..).mp parsed
+      have empty : data = [] := List.length_eq_zero_iff.mp (by omega)
+      have header : h = m.header := (parseMarker_iff h m).mp marker
+      exact ⟨m, by simpa [empty, header] using bytes, nextStep⟩
+    · simp [applyMarker, boundary] at applied
+  · rintro ⟨rfl, rfl, m, bytes, nextStep⟩
+    exact (marker_at_end r assembling m spans bytes).trans nextStep
+
+/-- A successor reset interrupts even a partial replacement and discards
+    both views while retaining the last published revision. -/
+theorem reset_at_end_iff (r next : Receiver K V) (assembling : Bool) (g : UInt64)
+    (spans : List (List UInt8)) (bytes : spans.flatten = encode (Marker.reset g).header) :
+    applyMarker r assembling true 41 spans = some next ↔
+      g.toNat = r.epoch + 1 ∧ next = gap r := by
+  rw [marker_at_end r assembling (.reset g) spans bytes]
+  by_cases successor : g.toNat = r.epoch + 1 <;> simp [Marker.advance, successor, eq_comm]
+
+/-- After a reset, the first wire checkpoint may repeat or exceed the last
+    published revision, including when the old generation had unfinished edits. -/
+theorem recovery_checkpoint_iff (r : Receiver K V) (g v : UInt64)
+    (successor : g.toNat = r.epoch + 1) (spans : List (List UInt8))
+    (bytes : spans.flatten = encode (Marker.checkpoint g v).header) :
+    (applyMarker (gap r) false true 41 spans).isSome = true ↔
+      0 < v.toNat ∧ r.lastRevision ≤ v.toNat := by
+  rw [marker_at_end (gap r) false (.checkpoint g v) spans bytes]
+  have nonzero : g ≠ 0 := by rintro rfl; simp at successor
+  simpa [Marker.advance, nonzero, successor] using
+    (recovery_baseline_iff r v.toNat (.checkpoint))
+
+/-- A marker and a header with an invalid offset have the same first 40 bytes.
+    A classifier that accepts this marker from a proper prefix also accepts
+    the same prefix of the malformed header. -/
+theorem no_prefix_marker (m : Marker) (n : Nat) (short : n < 41) :
+    ¬ ∃ accept : List UInt8 → Bool, accept ((encode m.header).take n) = true ∧
+      ∀ h : Header, accept ((encode h).take n) = true → ∃ other : Marker, h = other.header := by
+  let h := m.header
+  have zero : h.offset = 0 := by cases m <;> rfl
+  let stem := fields h ++ [0, 0, 0]
+  have length : stem.length = 40 := by simp [stem, fields]
+  have good : encode h = stem ++ [0] := by
+    rw [encode, zero]
+    simp only [stem, List.append_assoc]
+    rfl
+  have bad : encode {h with offset := 1} = stem ++ [1] := by
+    simp only [encode, stem, List.append_assoc]; rfl
+  have same : (encode h).take n = (encode {h with offset := 1}).take n := by
+    rw [good, bad, List.take_append_of_le_length (by omega : n ≤ stem.length),
+      List.take_append_of_le_length (by omega : n ≤ stem.length)]
+  rintro ⟨accept, yes, sound⟩
+  change accept ((encode h).take n) = true at yes
+  rw [same] at yes
+  obtain ⟨other, equal⟩ := sound _ yes
+  have clash : (1 : UInt32) = other.header.offset := congrArg Header.offset equal
+  have offset : other.header.offset = 0 := by cases other <;> rfl
+  exact (by decide : (1 : UInt32) ≠ 0) (clash.trans offset)
 
 end Urex.Interest.Wire
