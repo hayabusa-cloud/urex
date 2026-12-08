@@ -39,6 +39,7 @@ import Urex.InterestWire
 import Urex.InterestRecovery
 import Urex.InterestRevision
 import Urex.InterestParts
+import Urex.InterestSendParts
 import Lean
 
 open Lean Elab Command in
@@ -62,6 +63,8 @@ run_cmd do
     `Urex.Interest.Parts.attainable, `Urex.Interest.Parts.covered, `Urex.Interest.Parts.probe_iff,
     `Urex.Interest.Parts.mem_choices, `Urex.Interest.Parts.choices_distinct,
     `Urex.Interest.Parts.class_count, `Urex.Interest.Parts.summary_bound,
+    `Urex.Interest.Wire.SendParts.empty_ledger, `Urex.Interest.Wire.SendParts.cursor_iff,
+    `Urex.Interest.Wire.SendParts.restart_capacity_iff, `Urex.Interest.Wire.SendParts.wire_capacity_iff,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,

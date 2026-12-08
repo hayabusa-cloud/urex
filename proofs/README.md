@@ -31,6 +31,8 @@ After an empty checkpoint and a reset into generation two, the last published re
 
 Consider one cut that starts empty and fills `N` rows in order with identical zero-filled values of `B` bytes, where both counts are positive. The staged rows and bytes can agree while different continuations are legal. At a complete fragment boundary, a checkpoint distinguishes an idle receiver. A single byte at the expected offset distinguishes an unfinished Enter on the newest row or an Update on any row. This gives exactly `1 + (N + 1)(B − 1)` cases in this family, even with one byte per fragment. [Reachability and lower bound](Urex/InterestParts.lean) · [Receiver regression](../interest/receiver_parts_test.go)
 
+Fix a nonempty pinned value of `T` bytes that fits the 32-bit wire length. With room for `Q` payload bytes per frame (`1 ≤ Q ≤ 16,343`), a sender that fills each frame can resume at any multiple of `Q` below `T`, including zero. Every such offset is reachable with all earlier receipts returned. Reproducing the next frame on the same ordered stream requires at least `1 + (T − 1) / Q` distinct states, using integer division. Saving the fragment index attains the bound. Even identical payload bytes give distinct frames because the header carries the offset. [Framed sender proof](Urex/InterestSendParts.lean)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |
