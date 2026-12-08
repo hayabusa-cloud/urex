@@ -162,13 +162,17 @@ type pendingConnection struct {
 
 func connectPending(t *testing.T, records, limit int, onChunk func(urex.Endpoint, urex.InputChunk)) *pendingConnection {
 	t.Helper()
-	config := urex.FramedOptions{Residents: 1, Blocks: records, Records: records, MaxMessage: limit, OnChunk: onChunk}
+	return connectFramed(t, urex.FramedOptions{Residents: 1, Blocks: records, Records: records, MaxMessage: limit, OnChunk: onChunk}, 8, nil)
+}
+
+func connectFramed(t *testing.T, config urex.FramedOptions, sharedRecords int, driver *urex.Driver) *pendingConnection {
+	t.Helper()
 	output, err := urex.NewFramed(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	policy, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: config.Residents, Outbound: config.Residents,
-		Reservations: 16, ControlReservations: config.Residents, Budget: urex.Resources{Bytes: 1 << 18, Blocks: 8, Records: 8, Spans: 16, Requests: 8 * config.Residents, Receipts: 8},
+		Reservations: 16, ControlReservations: config.Residents, Budget: urex.Resources{Bytes: 1 << 18, Blocks: 8, Records: sharedRecords, Spans: 16, Requests: 8 * config.Residents, Receipts: 8},
 		ControlReserve: urex.Resources{Requests: 2 * config.Residents}})
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +183,11 @@ func connectPending(t *testing.T, records, limit int, onChunk func(urex.Endpoint
 	mux := new(urex.ServeMux)
 	c := new(pendingConnection)
 	mux.OnConnect(func(context.Context, urex.Conn) { c.connected = true })
-	rt, err := urex.NewRuntime(mux, options)
+	var handler urex.Handler = mux
+	if driver != nil {
+		handler = driver.Middleware()(handler)
+	}
+	rt, err := urex.NewRuntime(handler, options)
 	if err != nil {
 		t.Fatal(err)
 	}

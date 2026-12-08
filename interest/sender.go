@@ -23,7 +23,6 @@ const (
 	project
 	removals
 	values
-	checkpoint
 	reset
 )
 
@@ -345,41 +344,46 @@ func (s *Sender) advance(admit func(Offer) error) error {
 		}
 		s.phase = readGeometry
 	case readGeometry:
-		return s.geometry()
+		if err := s.geometry(); err != nil || s.phase != project {
+			return err
+		}
+		// Cross exhausted phases in this visit. Processing a row or making
+		// an offer still ends the visit.
+		fallthrough
 	case project:
-		if s.cursor == len(s.inside) {
-			s.cursor, s.phase = 0, removals
-			break
+		if s.cursor < len(s.inside) {
+			id := s.inside[s.cursor]
+			s.cursor++
+			return s.capture(id)
 		}
-		id := s.inside[s.cursor]
-		s.cursor++
-		return s.capture(id)
+		s.cursor, s.phase = 0, removals
+		fallthrough
 	case removals:
-		if s.cursor == len(s.prev) {
-			s.cursor, s.phase = 0, values
-			break
-		}
-		m := s.prev[s.cursor]
-		if m.observation != 0 {
-			if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
-				return s.incompleteOffer(Leave, err)
+		if s.cursor < len(s.prev) {
+			m := s.prev[s.cursor]
+			if m.observation != 0 {
+				if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
+					return s.incompleteOffer(Leave, err)
+				}
 			}
+			s.cursor++
+			return nil
 		}
-		s.cursor++
+		s.cursor, s.phase = 0, values
+		fallthrough
 	case values:
-		if s.cursor == len(s.next) {
-			s.phase = checkpoint
-			break
-		}
-		m := &s.next[s.cursor]
-		if m.kind != 0 {
-			event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
-			if err := admit(Offer{Event: event, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
-				return s.incompleteOffer(m.kind, err)
+		if s.cursor < len(s.next) {
+			m := &s.next[s.cursor]
+			if m.kind != 0 {
+				event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
+				if err := admit(Offer{Event: event, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
+					return s.incompleteOffer(m.kind, err)
+				}
 			}
+			s.cursor++
+			return nil
 		}
-		s.cursor++
-	case checkpoint:
+		// The exhausted value cursor keeps the checkpoint pending on refusal.
 		if err := admit(Offer{Event: Event{Kind: Checkpoint, Position: pos}, Spatial: s.cut.Spatial}); err != nil {
 			return s.incompleteOffer(Checkpoint, err)
 		}

@@ -41,6 +41,8 @@ import Urex.InterestRevision
 import Urex.InterestParts
 import Urex.InterestSendParts
 import Urex.InterestReports
+import Urex.InterestService
+import Urex.InterestCutService
 import Lean
 
 open Lean Elab Command in
@@ -66,6 +68,15 @@ run_cmd do
     `Urex.Interest.Parts.class_count, `Urex.Interest.Parts.summary_bound,
     `Urex.Interest.Wire.SendParts.empty_ledger, `Urex.Interest.Wire.SendParts.cursor_iff,
     `Urex.Interest.Wire.SendParts.restart_capacity_iff, `Urex.Interest.Wire.SendParts.wire_capacity_iff,
+    `Urex.Interest.Wire.Service.project_grants, `Urex.Interest.Wire.Service.visits_budget, `Urex.Interest.Wire.Service.due,
+    `Urex.Interest.Wire.Service.attainable, `Urex.Interest.Wire.Service.frame_admission, `Urex.Interest.Wire.Service.value_due,
+    `Urex.Interest.Wire.Service.competition_due, `Urex.Interest.Wire.Service.competition_attainable,
+    `Urex.Interest.Wire.Service.poll_rotation_starves, `Urex.Interest.Wire.Service.full_windows_iff,
+    `Urex.Interest.Wire.Service.independent_credit_cycle, `Urex.Interest.Wire.Service.reachable_order,
+    `Urex.Interest.Wire.Service.pair_choices_exact, `Urex.Interest.Wire.Service.observable_orders,
+    `Urex.Interest.Wire.CutService.sweep_order, `Urex.Interest.Wire.CutService.checkpoint_due,
+    `Urex.Interest.Wire.CutService.attainable, `Urex.Interest.Wire.CutService.unrestricted_budget,
+    `Urex.Interest.Wire.CutService.successor_budget,
     `Urex.Interest.Wire.Reports.possible_iff, `Urex.Interest.Wire.Reports.certain_iff,
     `Urex.Interest.Wire.Reports.binding_certain_iff,
     `Urex.Interest.Wire.Reports.position_report_exact, `Urex.Interest.Wire.Reports.repeated_reachable,

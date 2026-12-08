@@ -358,6 +358,34 @@ func TestLateBaselineWaitsForGeometry(t *testing.T) {
 	}
 }
 
+func TestEmptySuccessorCheckpoint(t *testing.T) {
+	w := newWorld(t, 1)
+	w.publish(0, nil)
+	s := senderFor(t, w, 1)
+	r := receiverFor(t, 1, 1)
+	apply := func(o Offer) error { return r.Apply(o.Event) }
+	until(t, s, apply, func() bool { return r.Position() == (Position{1, 1}) })
+
+	w.publish(s.last.Spatial, nil)
+	if err := s.Step(apply); err != nil || w.pin.Revision != 2 || r.Position().Revision != 1 {
+		t.Fatalf("acquiring empty successor: error %v, pin %+v, position %+v", err, w.pin, r.Position())
+	}
+	var attempts int
+	err := s.Step(func(o Offer) error {
+		attempts++
+		if o.Kind != Checkpoint || o.Position != (Position{1, 2}) {
+			t.Fatalf("unexpected offer %+v", o)
+		}
+		return iox.ErrWouldBlock
+	})
+	if err != iox.ErrWouldBlock || attempts != 1 || w.pin.Revision != 2 || w.releases != 1 {
+		t.Fatalf("refused marker: error %v, attempts %d, pin %+v, releases %d", err, attempts, w.pin, w.releases)
+	}
+	if err := s.Step(apply); err != nil || r.Position() != (Position{1, 2}) || w.pin != (Cut{}) || w.releases != 2 {
+		t.Fatalf("accepted marker: error %v, position %+v, pin %+v, releases %d", err, r.Position(), w.pin, w.releases)
+	}
+}
+
 func TestProjectionAndAdmission(t *testing.T) {
 	w := newWorld(t, 1)
 	id := insert(t, w, 0)
