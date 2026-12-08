@@ -25,6 +25,8 @@ For one observer, a cut selects the entities inside its region that have an elig
 
 For a complete Framed message, `packet_iff` gives the same header and payload for every ordered partition of its bytes. The declared length must match the bytes and fit the profile. Given that length, `fragment_extent_iff` characterizes exactly the byte ranges a sender can offer. For every permitted body length, two headers can share their first 40 bytes while only one range fits. For checkpoints and resets, `marker_iff` relates the bytes at message `End` to the core receiver transition. For a checkpoint immediately following a reset, `recovery_checkpoint_iff` gives the exact lower bound on its revision. [Wire format](../spec/framed-interest.md) · [Proof](Urex/InterestWire.lean)
 
+Two live receivers agree on every finite sequence of complete checkpoints and resets if they agree on each checkpoint and each reset followed by a checkpoint in its new generation. To see why a single marker can miss a difference, start two receivers with empty checkpoints at revisions 9 and 11. Reset both, then apply the same Enter and Leave at revision 12. Every individual marker gives the same result on both receivers. After another reset, only the receiver that published 9 accepts checkpoint 10. [Marker sequences](Urex/InterestRecovery.lean) · [Receiver regression](../interest/framed/recovery_test.go)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |

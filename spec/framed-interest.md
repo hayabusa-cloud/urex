@@ -25,4 +25,4 @@ If `Borrow` returns `ErrWouldBlock`, retry at the same offset when capacity is a
 
 Apply a checkpoint or reset only at the `End` of its 41-byte message, even when the final callback has no bytes. Changing only the final offset byte from zero to one invalidates either marker. [Wire model](../proofs/Urex/InterestWire.lean)
 
-Finish any pending replacement in the current generation before applying a checkpoint. A reset for the successor generation may interrupt a replacement. It clears both the published view and the staged edits. The first checkpoint in the new generation must have a positive revision at least as large as the last published revision. [Receiver contract](../interest/README.md)
+Finish any pending replacement before applying a checkpoint. A successor reset may interrupt a replacement and clears both views. The new baseline may use any positive revision at least as large as the last published revision. Its first edit fixes the revision for the rest of the cut, including its checkpoint. A further reset discards that choice. [Receiver contract](../interest/README.md)
