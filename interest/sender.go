@@ -23,7 +23,6 @@ const (
 	project
 	removals
 	values
-	checkpoint
 	reset
 )
 
@@ -241,6 +240,9 @@ func (s *Sender) capture(id locus.ID) error {
 
 // Step advances a projection and calls admit at most once. A nil return from
 // admit accepts the entire event. Returning iox.ErrWouldBlock accepts nothing.
+// Return iox.ErrMore after accepting part of an event. Step reports progress
+// and reoffers the same whole event until acceptance, reset or close. The sink
+// keeps its position. It must handle a reset after a prefix or end delivery.
 // Data is read-only and borrowed for the call. A sink retaining it must copy it.
 // Calls to admit and Source must not reenter the sender.
 //
@@ -267,12 +269,21 @@ func (s *Sender) Step(admit func(Offer) error) error {
 			return s.result(err)
 		}
 	}
-	err := s.advance(admit)
-	if err == iox.ErrWouldBlock && (s.phase == removals || s.phase == values || s.phase == checkpoint) {
-		// Drain a bounded span while the sink is busy so unrelated writers can advance.
-		err = s.prefetch()
+	return s.result(s.advance(admit))
+}
+
+// Keep the offer current. A partial acceptance already made progress. On a
+// refusal, a bounded watch read can free history for other writers.
+func (s *Sender) incompleteOffer(kind Kind, err error) error {
+	switch err {
+	case iox.ErrMore:
+		return nil
+	case iox.ErrWouldBlock:
+		if kind != Reset {
+			return s.prefetch()
+		}
 	}
-	return s.result(err)
+	return err
 }
 
 func (s *Sender) result(err error) error {
@@ -333,43 +344,48 @@ func (s *Sender) advance(admit func(Offer) error) error {
 		}
 		s.phase = readGeometry
 	case readGeometry:
-		return s.geometry()
-	case project:
-		if s.cursor == len(s.inside) {
-			s.cursor, s.phase = 0, removals
-			break
-		}
-		id := s.inside[s.cursor]
-		s.cursor++
-		return s.capture(id)
-	case removals:
-		if s.cursor == len(s.prev) {
-			s.cursor, s.phase = 0, values
-			break
-		}
-		m := s.prev[s.cursor]
-		if m.observation != 0 {
-			if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
-				return err
-			}
-		}
-		s.cursor++
-	case values:
-		if s.cursor == len(s.next) {
-			s.phase = checkpoint
-			break
-		}
-		m := &s.next[s.cursor]
-		if m.kind != 0 {
-			event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
-			if err := admit(Offer{Event: event, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
-				return err
-			}
-		}
-		s.cursor++
-	case checkpoint:
-		if err := admit(Offer{Event: Event{Kind: Checkpoint, Position: pos}, Spatial: s.cut.Spatial}); err != nil {
+		if err := s.geometry(); err != nil || s.phase != project {
 			return err
+		}
+		// Cross exhausted phases in this visit. Processing a row or making
+		// an offer still ends the visit.
+		fallthrough
+	case project:
+		if s.cursor < len(s.inside) {
+			id := s.inside[s.cursor]
+			s.cursor++
+			return s.capture(id)
+		}
+		s.cursor, s.phase = 0, removals
+		fallthrough
+	case removals:
+		if s.cursor < len(s.prev) {
+			m := s.prev[s.cursor]
+			if m.observation != 0 {
+				if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
+					return s.incompleteOffer(Leave, err)
+				}
+			}
+			s.cursor++
+			return nil
+		}
+		s.cursor, s.phase = 0, values
+		fallthrough
+	case values:
+		if s.cursor < len(s.next) {
+			m := &s.next[s.cursor]
+			if m.kind != 0 {
+				event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
+				if err := admit(Offer{Event: event, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
+					return s.incompleteOffer(m.kind, err)
+				}
+			}
+			s.cursor++
+			return nil
+		}
+		// The exhausted value cursor keeps the checkpoint pending on refusal.
+		if err := admit(Offer{Event: Event{Kind: Checkpoint, Position: pos}, Spatial: s.cut.Spatial}); err != nil {
+			return s.incompleteOffer(Checkpoint, err)
 		}
 		if len(s.next) < len(s.prev) {
 			clear(s.prev[len(s.next):])
@@ -386,7 +402,7 @@ func (s *Sender) advance(admit func(Offer) error) error {
 			return ErrLimit
 		}
 		if err := admit(Offer{Event: Event{Kind: Reset, Position: Position{Generation: s.generation + 1}}}); err != nil {
-			return err
+			return s.incompleteOffer(Reset, err)
 		}
 		s.generation++
 		s.recovering = true

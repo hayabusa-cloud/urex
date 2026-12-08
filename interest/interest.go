@@ -85,8 +85,9 @@ const (
 // this generation is awaiting its baseline. The first generation is one.
 type Position struct{ Generation, Revision uint64 }
 
-// Event describes one complete change for the receiver. Enter and Update
-// carry the full value, including an empty value. Leave names a live observation.
+// Event names a change to the receiver. Enter and Update carry the full value
+// for [Receiver.Apply] or its current span for [Receiver.ApplyPart]. An empty
+// value is valid. Leave names a live observation.
 // Checkpoint and Reset are anonymous. A reset starts the successor generation.
 type Event struct {
 	Kind Kind

@@ -35,6 +35,16 @@ import Urex.DraftView
 import Urex.DirectionalAdmission
 import Urex.Packing
 import Urex.Interest
+import Urex.InterestWire
+import Urex.InterestRecovery
+import Urex.InterestRevision
+import Urex.InterestParts
+import Urex.InterestSendParts
+import Urex.InterestReports
+import Urex.InterestReceiptBounds
+import Urex.InterestDisclosure
+import Urex.InterestService
+import Urex.InterestCutService
 import Lean
 
 open Lean Elab Command in
@@ -44,6 +54,42 @@ run_cmd do
     `Urex.Interest.spatial_envelope_iff, `Urex.Interest.checkpoint_iff, `Urex.Interest.projection_exact,
     `Urex.Interest.unpublished, `Urex.Interest.published_cut, `Urex.Interest.stale_after_gap,
     `Urex.Interest.edit_preserves_revision, `Urex.Interest.recovery_baseline_iff,
+    `Urex.Interest.Wire.decode_encode, `Urex.Interest.Wire.packet_iff, `Urex.Interest.Wire.split_prefix,
+    `Urex.Interest.Wire.fragment_extent_iff, `Urex.Interest.Wire.extent_prefix_ambiguous,
+    `Urex.Interest.Wire.marker_iff, `Urex.Interest.Wire.reset_at_end_iff,
+    `Urex.Interest.Wire.recovery_checkpoint_iff, `Urex.Interest.Wire.no_prefix_marker,
+    `Urex.Interest.Wire.marker_partitions, `Urex.Interest.Wire.same_recovery_fields,
+    `Urex.Interest.Wire.marker_experiments_iff, `Urex.Interest.Wire.two_markers_necessary,
+    `Urex.Interest.Wire.Revision.attainable,
+    `Urex.Interest.Wire.Revision.covered, `Urex.Interest.Wire.Revision.distinguished,
+    `Urex.Interest.Wire.Revision.final_floor, `Urex.Interest.Wire.Revision.state_count,
+    `Urex.Interest.Wire.Revision.revision_bits_iff,
+    `Urex.Interest.Parts.wire_span_iff, `Urex.Interest.Parts.split_span,
+    `Urex.Interest.Parts.attainable, `Urex.Interest.Parts.covered, `Urex.Interest.Parts.probe_iff,
+    `Urex.Interest.Parts.mem_choices, `Urex.Interest.Parts.choices_distinct,
+    `Urex.Interest.Parts.class_count, `Urex.Interest.Parts.summary_bound,
+    `Urex.Interest.Wire.SendParts.empty_ledger, `Urex.Interest.Wire.SendParts.cursor_iff,
+    `Urex.Interest.Wire.SendParts.restart_capacity_iff, `Urex.Interest.Wire.SendParts.wire_capacity_iff,
+    `Urex.Interest.Wire.Service.project_grants, `Urex.Interest.Wire.Service.visits_budget, `Urex.Interest.Wire.Service.due,
+    `Urex.Interest.Wire.Service.attainable, `Urex.Interest.Wire.Service.frame_admission, `Urex.Interest.Wire.Service.value_due,
+    `Urex.Interest.Wire.Service.competition_due, `Urex.Interest.Wire.Service.competition_attainable,
+    `Urex.Interest.Wire.Service.poll_rotation_starves, `Urex.Interest.Wire.Service.full_windows_iff,
+    `Urex.Interest.Wire.Service.independent_credit_cycle, `Urex.Interest.Wire.Service.reachable_order,
+    `Urex.Interest.Wire.Service.pair_choices_exact, `Urex.Interest.Wire.Service.observable_orders,
+    `Urex.Interest.Wire.CutService.sweep_order, `Urex.Interest.Wire.CutService.checkpoint_due,
+    `Urex.Interest.Wire.CutService.attainable, `Urex.Interest.Wire.CutService.unrestricted_budget,
+    `Urex.Interest.Wire.CutService.successor_budget,
+    `Urex.Interest.Wire.Reports.possible_iff, `Urex.Interest.Wire.Reports.certain_iff,
+    `Urex.Interest.Wire.Reports.binding_certain_iff,
+    `Urex.Interest.Wire.Reports.position_report_exact, `Urex.Interest.Wire.Reports.repeated_reachable,
+    `Urex.Interest.Wire.Reports.revision_report, `Urex.Interest.Wire.Reports.tag_capacity_iff,
+    `Urex.Interest.Wire.Reports.history_tag_capacity_iff, `Urex.Interest.Wire.Reports.generation_bits,
+    `Urex.Interest.Wire.Reports.Receipts.native_count, `Urex.Interest.Wire.Reports.Receipts.stopped_offset,
+    `Urex.Interest.Wire.Reports.Receipts.fits_iff,
+    `Urex.Interest.Wire.Reports.Receipts.publication_range, `Urex.Interest.Wire.Reports.Receipts.binding_bound,
+    `Urex.Interest.Disclosure.checkpoint_requires, `Urex.Interest.Disclosure.summary_iff,
+    `Urex.Interest.Disclosure.unchanged_witness, `Urex.Interest.Disclosure.still_publish_iff,
+    `Urex.Interest.Disclosure.withdraw_iff,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,
