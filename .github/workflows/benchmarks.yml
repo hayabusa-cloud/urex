@@ -62,7 +62,7 @@ jobs:
           chmod u+x "$binary" ./normal/interest.test
           report="$RUNNER_TEMP/urex-benchmark-results"
           mkdir "$report"
-          cp compiler.txt modules.txt SHA256SUMS "$report/"
+          cp compiler.txt modules.txt interest-modules.txt SHA256SUMS "$report/"
           { uname -srmo; lscpu; taskset -pc "$$"; echo "GOMAXPROCS=$GOMAXPROCS"; } > "$report/environment.txt"
 
           cases=(

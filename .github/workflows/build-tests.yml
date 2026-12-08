@@ -45,6 +45,7 @@ jobs:
           go version > "$bundle/compiler.txt"
           printf '%s\n' "$UREX_COMPILER" "$GITHUB_SHA" >> "$bundle/compiler.txt"
           go list -mod=readonly -m all > "$bundle/modules.txt"
+          go -C interest list -mod=readonly -m all > "$bundle/interest-modules.txt"
       - name: Compile normal and race suites
         if: inputs.benchmarks == false
         run: |
