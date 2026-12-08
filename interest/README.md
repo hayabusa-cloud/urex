@@ -20,6 +20,8 @@ Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resum
 
 `Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. A checkpoint with no edits advances `Position` in constant time. [Executable example](example_test.go)
 
+Two observers of the same region can publish at different times. After an entity leaves, one peer can still see it while the other has applied its departure. To compare both views at a chosen revision of the same application history, record each answer when its receiver publishes that revision. Copy any value bytes the comparison will need later. [Two-owner regression](framed/observers_test.go)
+
 When a replacement arrives in pieces, use `Receiver.ApplyPart(e, offset, total)`. Start at zero. Each call copies `e.Data` into the unpublished slot and advances the offset by its length. Keep the edit's kind, position, key, observation number and total size fixed until the value is complete. A successor reset can discard a partial replacement. A checkpoint during a partial replacement ends the receiver with `ErrSequence`. [Receiver](receiver.go)
 
 ## Supplying the world

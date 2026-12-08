@@ -28,6 +28,7 @@ type singleEntitySource struct {
 	region                 locus.Shape
 	id                     locus.ID
 	revision, valueVersion uint64
+	spatial                locus.Version // Zero uses the watch or preceding cut's version.
 	value                  []byte
 	visible                bool
 	pin                    interest.Cut
@@ -38,12 +39,19 @@ func (s *singleEntitySource) setValueAt(revision uint64, value []byte) {
 	s.revision, s.valueVersion, s.value = revision, revision, value
 }
 
+func (s *singleEntitySource) cut(spatial locus.Version) interest.Cut {
+	if s.spatial != 0 {
+		spatial = s.spatial
+	}
+	return interest.Cut{Revision: s.revision, Spatial: spatial}
+}
+
 func (s *singleEntitySource) Open() (locus.Subscription, interest.Cut, error) {
 	watch, err := s.space.Watch(s.region)
 	if err != nil {
 		return locus.Subscription{}, interest.Cut{}, err
 	}
-	s.pin = interest.Cut{Revision: s.revision, Spatial: watch.Version()}
+	s.pin = s.cut(watch.Version())
 	return watch, s.pin, nil
 }
 
@@ -51,7 +59,7 @@ func (s *singleEntitySource) Next(after interest.Cut) (interest.Cut, error) {
 	if s.revision == after.Revision {
 		return interest.Cut{}, iox.ErrWouldBlock
 	}
-	s.pin = interest.Cut{Revision: s.revision, Spatial: after.Spatial}
+	s.pin = s.cut(after.Spatial)
 	return s.pin, nil
 }
 
