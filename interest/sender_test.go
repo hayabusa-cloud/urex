@@ -136,6 +136,41 @@ func until(t *testing.T, sender *Sender, admit func(Offer) error, done func() bo
 	t.Fatal("sender made no progress toward the expected event")
 }
 
+func TestSenderPartialAdmissionRetainsOffer(t *testing.T) {
+	w := newWorld(t, 1)
+	id := insert(t, w, 0)
+	w.publish(0, map[locus.ID]Value{id: {Key: 7, Data: []byte("abc")}})
+	s := senderFor(t, w, 1)
+	parts := 0
+	admit := func(o Offer) error {
+		if o.Kind != Enter || o.Entity != id || o.Position != (Position{1, 1}) ||
+			o.Key != 7 || o.Observation != 1 || string(o.Data) != "abc" {
+			t.Fatalf("unexpected offer on visit %d: %+v", parts, o)
+		}
+		parts++
+		return iox.ErrMore
+	}
+	until(t, s, admit, func() bool { return parts == 1 })
+	pin, through := w.pin, s.through
+	far, _ := locus.Point(10, 0)
+	exit, err := w.space.Replace(id, far)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Step(admit); err != nil || parts != 2 || w.pin != pin || w.releases != 0 || s.through != through || s.count != 0 {
+		t.Fatalf("partial acceptance: %v, offers %d, pin %+v, frontier %d, buffered %d", err, parts, w.pin, s.through, s.count)
+	}
+	if err := s.Step(func(o Offer) error { return iox.ErrWouldBlock }); err != nil || s.through != exit || s.count != 1 || w.pin != pin {
+		t.Fatalf("refusal before exit: %v, frontier %d, buffered %d, pin %+v", err, s.through, s.count, w.pin)
+	}
+	r := receiverFor(t, 1, 3)
+	deliver := func(o Offer) error { return r.Apply(o.Event) }
+	until(t, s, deliver, func() bool { return r.Position().Revision == 1 })
+	if obs := lookup(t, r, 7, "abc"); obs != 1 || w.releases != 1 || w.pin != (Cut{}) {
+		t.Fatalf("completed checkpoint: observation %d, releases %d, pin %+v", obs, w.releases, w.pin)
+	}
+}
+
 type baseline struct {
 	*world
 	watch locus.Subscription

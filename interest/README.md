@@ -14,7 +14,9 @@ err := sender.Step(func(o interest.Offer) error {
 })
 ```
 
-Call `Step` again after progress. On `iox.ErrWouldBlock`, resume when the source or sink can advance. A backpressured offer preserves the event and any source pin for retry. An adapter that accepts an offer must own any bytes it retains and preserve event order. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
+Return `nil` from the sink once it accepts the whole event. If it accepts a prefix, keep the next offset and return `iox.ErrMore`. `Step` reports progress and offers the same event again. Returning `iox.ErrWouldBlock` from the sink accepts zero bytes. An edit or checkpoint keeps its source cut pinned across either retry. An adapter must copy any bytes it keeps after the call and preserve event order. If a reset interrupts a prefix, the adapter must be able to represent that reset or end delivery.
+
+Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resume when the source or sink can advance. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
 
 `Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. A checkpoint with no edits advances `Position` in constant time. [Executable example](example_test.go)
 
