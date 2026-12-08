@@ -58,6 +58,43 @@ func TestDecoderMarkerAtEnd(t *testing.T) {
 	}
 }
 
+func TestDecoderValidatesAtLastHeaderByte(t *testing.T) {
+	for _, offset := range []byte{0, 1} {
+		// BinaryStream length, Update header, one value byte. Only the offset differs.
+		wire := [43]byte{0: 42, 1: 2, 9: 1, 17: 7, 25: 37, 33: 11, 37: 1, 41: offset, 42: 'x'}
+		var stream framer.Decoder
+		var d framed.Decoder
+		feed := func(p []byte, want error) (framed.Fragment, bool, error) {
+			t.Helper()
+			n, chunk, err := stream.Decode(p)
+			if n != len(p) || err != want {
+				t.Fatalf("offset %d: BinaryStream consumed %d of %d bytes, err %v, want %v", offset, n, len(p), err, want)
+			}
+			return d.Consume(chunk)
+		}
+		if _, ok, err := feed(wire[:41], framer.ErrMore); ok || err != nil {
+			t.Fatalf("offset %d: shared prefix emitted %t, err %v", offset, ok, err)
+		}
+		_, ok, err := feed(wire[41:42], framer.ErrMore)
+		if offset == 1 {
+			if final := d.Finish(); ok || err != interest.ErrSequence || final != interest.ErrSequence {
+				t.Fatalf("invalid offset at last header byte: emitted %t, Consume %v, Finish %v", ok, err, final)
+			}
+			continue
+		}
+		if ok || err != nil {
+			t.Fatalf("valid header before payload: emitted %t, err %v", ok, err)
+		}
+		f, ok, err := feed(wire[42:], nil)
+		if !ok || err != nil || f.Offset != 0 || len(f.Data) != 1 || &f.Data[0] != &wire[42] {
+			t.Fatalf("valid payload: %+v, emitted %t, err %v", f, ok, err)
+		}
+		if err := d.Finish(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDecoderTerminalErrors(t *testing.T) {
 	marker := [41]byte{0: 4, 8: 1, 16: 7}
 	// The first body byte fits the value; the full declared extent does not.
@@ -68,6 +105,7 @@ func TestDecoderTerminalErrors(t *testing.T) {
 		consume, final error
 	}{
 		{"missing End", framer.Chunk{Begin: true, Length: 41, Data: marker[:]}, nil, io.ErrUnexpectedEOF},
+		{"checkpoint declares payload", framer.Chunk{Begin: true, Length: 42, Data: marker[:]}, interest.ErrSequence, interest.ErrSequence},
 		{"early End", framer.Chunk{Begin: true, End: true, Length: 41, Data: marker[:40]}, interest.ErrSequence, interest.ErrSequence},
 		{"oversized extent", framer.Chunk{Begin: true, Length: 43, Data: update[:]}, interest.ErrSequence, interest.ErrSequence},
 	} {

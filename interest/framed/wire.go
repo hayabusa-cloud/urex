@@ -19,8 +19,9 @@ const HeaderSize = 41
 // MaxMessageSize bounds the header and fragment data in one BinaryStream message.
 const MaxMessageSize = 16 * 1024
 
-// Fragment is the content of one message. Enter and Update carry the bytes
-// at Offset in a value of Total bytes. Leave, Checkpoint and Reset carry no data.
+// Fragment carries Enter or Update bytes at Offset in a value of Total bytes.
+// [Decode] returns the fragment in a complete message. [Decoder.Consume] can
+// return successive spans of that fragment. Leave, Checkpoint and Reset carry no data.
 type Fragment struct {
 	Kind interest.Kind
 	interest.Position

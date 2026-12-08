@@ -237,6 +237,24 @@ theorem split_prefix (value : List UInt8) {offset limit stop : Nat}
       omega
   · contradiction
 
+/-- Exactly the body extents a sender can offer at this offset. The receiver
+    can use the message's own size as a witness for the sender's limit. -/
+theorem fragment_extent_iff {total offset body : Nat} (fitsWire : total < 2^32) :
+    (∃ limit, nextOffset total offset limit = some (offset + body)) ↔
+      41 + body ≤ 16384 ∧ offset + body ≤ total ∧ (body ≠ 0 ∨ total = 0) := by
+  constructor
+  · rintro ⟨limit, step⟩
+    unfold nextOffset at step
+    split at step
+    · have stop := Option.some.inj step
+      omega
+    · contradiction
+  · rintro ⟨fits, room, progress⟩
+    refine ⟨41 + body, ?_⟩
+    unfold nextOffset
+    rw [ite_eq_left (by omega), show 41 + body - 41 = body by omega,
+      Nat.min_eq_right (by omega)]
+
 inductive Marker where
   | checkpoint (generation revision : UInt64)
   | reset (generation : UInt64)
@@ -341,14 +359,8 @@ theorem recovery_checkpoint_iff (r : Receiver K V) (g v : UInt64)
   simpa [Marker.advance, nonzero, successor] using
     (recovery_baseline_iff r v.toNat (.checkpoint))
 
-/-- A marker and a header with an invalid offset have the same first 40 bytes.
-    A classifier that accepts this marker from a proper prefix also accepts
-    the same prefix of the malformed header. -/
-theorem no_prefix_marker (m : Marker) (n : Nat) (short : n < 41) :
-    ¬ ∃ accept : List UInt8 → Bool, accept ((encode m.header).take n) = true ∧
-      ∀ h : Header, accept ((encode h).take n) = true → ∃ other : Marker, h = other.header := by
-  let h := m.header
-  have zero : h.offset = 0 := by cases m <;> rfl
+private theorem offset_prefix (h : Header) (zero : h.offset = 0) (n : Nat) (short : n < 41) :
+    (encode h).take n = (encode {h with offset := 1}).take n := by
   let stem := fields h ++ [0, 0, 0]
   have length : stem.length = 40 := by simp [stem, fields]
   have good : encode h = stem ++ [0] := by
@@ -357,12 +369,35 @@ theorem no_prefix_marker (m : Marker) (n : Nat) (short : n < 41) :
     rfl
   have bad : encode {h with offset := 1} = stem ++ [1] := by
     simp only [encode, stem, List.append_assoc]; rfl
-  have same : (encode h).take n = (encode {h with offset := 1}).take n := by
-    rw [good, bad, List.take_append_of_le_length (by omega : n ≤ stem.length),
-      List.take_append_of_le_length (by omega : n ≤ stem.length)]
+  rw [good, bad, List.take_append_of_le_length (by omega : n ≤ stem.length),
+    List.take_append_of_le_length (by omega : n ≤ stem.length)]
+
+/-- Fix the advertised body length to the value's total. Offset zero fits and
+    offset one never fits, yet every proper header prefix agrees. This covers
+    every body length that fits a single message, including an empty value. -/
+theorem extent_prefix_ambiguous (h : Header) (zero : h.offset = 0)
+    (fits : 41 + h.total.toNat ≤ 16384) (n : Nat) (short : n < 41) :
+    (encode h).take n = (encode {h with offset := 1}).take n ∧
+      (∃ limit, nextOffset h.total.toNat 0 limit = some h.total.toNat) ∧
+      ¬ ∃ limit, nextOffset h.total.toNat 1 limit = some (1 + h.total.toNat) := by
+  refine ⟨offset_prefix h zero n short, ?_, ?_⟩
+  · simpa using (fragment_extent_iff (offset := 0) (body := h.total.toNat) h.total.toNat_lt).mpr
+      ⟨fits, by omega, by omega⟩
+  · intro possible
+    have := (fragment_extent_iff h.total.toNat_lt).mp possible
+    omega
+
+/-- A marker and a header with an invalid offset have the same first 40 bytes.
+    A classifier that accepts this marker from a proper prefix also accepts
+    the same prefix of the malformed header. -/
+theorem no_prefix_marker (m : Marker) (n : Nat) (short : n < 41) :
+    ¬ ∃ accept : List UInt8 → Bool, accept ((encode m.header).take n) = true ∧
+      ∀ h : Header, accept ((encode h).take n) = true → ∃ other : Marker, h = other.header := by
+  let h := m.header
+  have zero : h.offset = 0 := by cases m <;> rfl
   rintro ⟨accept, yes, sound⟩
   change accept ((encode h).take n) = true at yes
-  rw [same] at yes
+  rw [offset_prefix h zero n short] at yes
   obtain ⟨other, equal⟩ := sound _ yes
   have clash : (1 : UInt32) = other.header.offset := congrArg Header.offset equal
   have offset : other.header.offset = 0 := by cases other <;> rfl

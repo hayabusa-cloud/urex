@@ -28,6 +28,7 @@ type Decoder struct {
 // A true result carries either a nonempty span at its absolute value offset
 // or a header-only event at End. Data borrows exactly its bytes from c.Data.
 // Earlier spans of a replacement can arrive before its message ends.
+// Consume checks the header against Length as soon as the header is complete.
 // A malformed header or chunk sequence returns a persistent interest.ErrSequence.
 func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
 	if d.err != nil {
@@ -38,7 +39,6 @@ func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
 			return d.invalid()
 		}
 		d.size = int(c.Length)
-		d.fragment = Fragment{}
 	}
 	size := d.size
 	left := size - d.read
@@ -49,20 +49,22 @@ func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
 	data := c.Data
 	if d.read < HeaderSize {
 		n := copy(d.header[d.read:], data)
+		d.read += n
+		if d.read < HeaderSize {
+			return Fragment{}, false, nil
+		}
+		d.fragment = readHeader(&d.header)
+		if !d.fragment.validSize(size - HeaderSize) {
+			return d.invalid()
+		}
 		data = data[n:]
 	}
-	d.read += len(c.Data)
+	d.read += len(data)
 	if c.End {
 		d.size, d.read = 0, 0
 	}
 	if len(data) == 0 && !(c.End && size == HeaderSize) {
 		return Fragment{}, false, nil
-	}
-	if d.fragment.Kind == 0 {
-		d.fragment = readHeader(&d.header)
-		if !d.fragment.validSize(size - HeaderSize) {
-			return d.invalid()
-		}
 	}
 	f := d.fragment
 	f.Data = data[:len(data):len(data)]
