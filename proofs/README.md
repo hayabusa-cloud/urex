@@ -33,6 +33,8 @@ Consider one cut that starts empty and fills `N` rows in order with identical ze
 
 Fix a nonempty pinned value of `T` bytes that fits the 32-bit wire length. With room for `Q` payload bytes per frame (`1 ≤ Q ≤ 16,343`), a sender that fills each frame can resume at any multiple of `Q` below `T`, including zero. Every such offset is reachable with all earlier receipts returned. Reproducing the next frame on the same ordered stream requires at least `1 + (T − 1) / Q` distinct states, using integer division. Saving the fragment index attains the bound. Even identical payload bytes give distinct frames because the header carries the offset. [Framed sender proof](Urex/InterestSendParts.lean)
 
+On a dedicated ordered binding, a truthful delayed report confirms historical application through the first checkpoint that matches it. The peer can pause there or process later checkpoints. Each generation and revision pair occurs at most once on that binding. A fixed revision can recur in `k` generations. Distinguishing its originating checkpoint from a single report then takes `k` distinct labels. The receiver can publish the same revision in every positive wire generation, so the smallest fixed-width tag uses 64 additional bits in the worst case. If a different binding could have issued the same report, the replacement may still have applied zero checkpoints. [Report proof](Urex/InterestReports.lean) · [Loopback regression](../interest/framed/reports_test.go)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |
