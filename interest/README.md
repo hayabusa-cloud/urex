@@ -16,7 +16,7 @@ err := sender.Step(func(o interest.Offer) error {
 
 Return `nil` from the sink once it accepts the whole event. If it accepts a prefix, keep the next offset and return `iox.ErrMore`. `Step` reports progress and offers the same event again. Returning `iox.ErrWouldBlock` from the sink accepts zero bytes. An edit or checkpoint keeps its source cut pinned across either retry. An adapter must copy any bytes it keeps after the call and preserve event order. If a reset interrupts a prefix, the adapter must be able to represent that reset or end delivery.
 
-Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resume when the source or sink can advance. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
+The source and sink can wrap their error signals with `%w`. Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resume when the source or sink can advance. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
 
 `Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. A checkpoint with no edits advances `Position` in constant time. [Executable example](example_test.go)
 
@@ -38,8 +38,8 @@ Applying the reset clears the receiver's view. The next baseline may repeat the 
 
 ## Measuring checkpoints
 
-From this module, compare applying a checkpoint alone with applying a one-byte update followed by a checkpoint. Both workloads keep one entity visible and vary the number of reserved slots. Timing excludes construction.
+The sender benchmark measures a complete successor cut with unchanged values at 1, 64 and 4,096 visible entities. It checks that only the checkpoint is offered after the baseline. The receiver benchmark keeps one entity visible, varies the number of reserved slots, and compares a checkpoint alone with a one-byte update followed by a checkpoint. Both exclude construction and baseline publication.
 
 ```sh
-GOWORK=off go test -mod=readonly -run='^$' -bench='^BenchmarkReceiverCheckpoint$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
+GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|ReceiverCheckpoint)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
 ```

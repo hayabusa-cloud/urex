@@ -6,6 +6,7 @@
 package interest
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -100,7 +101,7 @@ func insert(t testing.TB, w *world, x int32) locus.ID {
 	return id
 }
 
-func senderFor(t *testing.T, source Source, entities int) *Sender {
+func senderFor(t testing.TB, source Source, entities int) *Sender {
 	t.Helper()
 	s, err := NewSender(source, entities, 2)
 	if err != nil {
@@ -136,6 +137,59 @@ func until(t *testing.T, sender *Sender, admit func(Offer) error, done func() bo
 	t.Fatal("sender made no progress toward the expected event")
 }
 
+type annotatedSource struct {
+	*world
+	openErr error
+}
+
+func (s *annotatedSource) Open() (locus.Subscription, Cut, error) {
+	if s.openErr != nil {
+		return locus.Subscription{}, Cut{}, s.openErr
+	}
+	return s.world.Open()
+}
+
+func (s *annotatedSource) Next(after Cut) (Cut, error) {
+	cut, err := s.world.Next(after)
+	if err != nil {
+		return cut, fmt.Errorf("next cut: %w", err)
+	}
+	return cut, nil
+}
+
+func TestSenderRetriesAnnotatedSource(t *testing.T) {
+	w := newWorld(t, 1)
+	id := insert(t, w, 0)
+	values := map[locus.ID]Value{id: {Key: 7}}
+	w.publish(0, values)
+	source := &annotatedSource{world: w, openErr: fmt.Errorf("open: %w", iox.ErrWouldBlock)}
+	s := senderFor(t, source, 1)
+	r := receiverFor(t, 1, 0)
+	apply := func(o Offer) error { return r.Apply(o.Event) }
+	if err := s.Step(apply); err != iox.ErrWouldBlock || w.pin != (Cut{}) {
+		t.Fatalf("blocked open: err %v, pin %+v", err, w.pin)
+	}
+	source.openErr = nil
+	until(t, s, apply, func() bool { return r.Position().Revision == 1 })
+	if err := s.Step(apply); err != iox.ErrWouldBlock || w.pin != (Cut{}) {
+		t.Fatalf("caught up: err %v, pin %+v", err, w.pin)
+	}
+
+	far, _ := locus.Point(20, 0)
+	exit, err := w.space.Replace(id, far)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Step(apply); err != nil || s.through != exit {
+		t.Fatalf("reading ahead while the source is blocked: err %v, frontier %d, want %d", err, s.through, exit)
+	}
+	w.publish(exit, values)
+	until(t, s, apply, func() bool { return r.Position().Revision == 2 })
+	if _, _, ok := r.Lookup(7); ok || w.pin != (Cut{}) || w.releases != 2 {
+		t.Fatalf("after departure: visible %t, pin %+v, releases %d", ok, w.pin, w.releases)
+	}
+}
+
 func TestSenderPartialAdmissionRetainsOffer(t *testing.T) {
 	w := newWorld(t, 1)
 	id := insert(t, w, 0)
@@ -148,7 +202,7 @@ func TestSenderPartialAdmissionRetainsOffer(t *testing.T) {
 			t.Fatalf("unexpected offer on visit %d: %+v", parts, o)
 		}
 		parts++
-		return iox.ErrMore
+		return fmt.Errorf("partial event: %w", iox.ErrMore)
 	}
 	until(t, s, admit, func() bool { return parts == 1 })
 	pin, through := w.pin, s.through
@@ -160,7 +214,8 @@ func TestSenderPartialAdmissionRetainsOffer(t *testing.T) {
 	if err := s.Step(admit); err != nil || parts != 2 || w.pin != pin || w.releases != 0 || s.through != through || s.count != 0 {
 		t.Fatalf("partial acceptance: %v, offers %d, pin %+v, frontier %d, buffered %d", err, parts, w.pin, s.through, s.count)
 	}
-	if err := s.Step(func(o Offer) error { return iox.ErrWouldBlock }); err != nil || s.through != exit || s.count != 1 || w.pin != pin {
+	refused := fmt.Errorf("sink full: %w", iox.ErrWouldBlock)
+	if err := s.Step(func(Offer) error { return refused }); err != nil || s.through != exit || s.count != 1 || w.pin != pin {
 		t.Fatalf("refusal before exit: %v, frontier %d, buffered %d, pin %+v", err, s.through, s.count, w.pin)
 	}
 	r := receiverFor(t, 1, 3)
@@ -533,7 +588,7 @@ func TestResetAbandonsStagedCut(t *testing.T) {
 			id := insert(t, w, 0)
 			visible := map[locus.ID]Value{id: {Key: 8, Version: 1, Data: []byte("old")}}
 			w.publish(0, visible)
-			s := senderFor(t, w, 1)
+			s := senderFor(t, &annotatedSource{world: w}, 1)
 			r := receiverFor(t, 1, 3)
 			apply := func(o Offer) error { return r.Apply(o.Event) }
 			until(t, s, apply, func() bool { return r.Position().Revision == 1 })
@@ -580,7 +635,7 @@ func TestResetAbandonsStagedCut(t *testing.T) {
 						t.Fatalf("invalid reset %+v with pin %v", o, w.pin)
 					}
 					if resets == 1 {
-						return iox.ErrWouldBlock
+						return fmt.Errorf("reset pending: %w", iox.ErrWouldBlock)
 					}
 				}
 				return apply(o)
@@ -598,7 +653,7 @@ func TestResetAbandonsStagedCut(t *testing.T) {
 }
 
 func TestSourceIdentityAndMembership(t *testing.T) {
-	for _, name := range []string{"zero key", "duplicate key", "changed key", "reassigned key", "spatial bound"} {
+	for _, name := range []string{"zero key", "duplicate key", "changed key", "reassigned key", "new owner of previous key", "spatial bound"} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t, 1)
 			a, b := insert(t, w, 0), insert(t, w, 1)
@@ -610,6 +665,8 @@ func TestSourceIdentityAndMembership(t *testing.T) {
 				values[a] = Value{}
 			case "duplicate key":
 				values[b] = values[a]
+			case "new owner of previous key":
+				delete(values, b) // Its first visible key still belongs to a.
 			case "spatial bound":
 				delete(values, b) // Even an ineligible spatial member counts.
 				limit, want = 1, ErrLimit
@@ -617,11 +674,12 @@ func TestSourceIdentityAndMembership(t *testing.T) {
 			s := senderFor(t, w, limit)
 			r := receiverFor(t, 2, 0)
 			apply := func(o Offer) error { return r.Apply(o.Event) }
-			if name == "changed key" || name == "reassigned key" {
+			switch name {
+			case "changed key", "reassigned key", "new owner of previous key":
 				until(t, s, apply, func() bool { return r.Position().Revision == 1 })
-				key := uint64(3)
-				if name == "reassigned key" {
-					key = 1 // This name still belonged to a in the previous view.
+				key := uint64(1)
+				if name == "changed key" {
+					key = 3
 				}
 				w.publish(s.last.Spatial, map[locus.ID]Value{b: {Key: key}})
 			}
@@ -648,12 +706,13 @@ func TestRecoveryDenialEndsSender(t *testing.T) {
 		t.Fatal("a missing sink advanced the source")
 	}
 	var events []Kind
+	denied := fmt.Errorf("admit: %w", ErrDenied)
 	admit := func(o Offer) error {
 		events = append(events, o.Kind)
 		if o.Kind == Reset {
 			return nil
 		}
-		return ErrDenied
+		return denied
 	}
 	var err error
 	for range 64 {
@@ -661,7 +720,7 @@ func TestRecoveryDenialEndsSender(t *testing.T) {
 			break
 		}
 	}
-	if err != ErrDenied || !slices.Equal(events, []Kind{Enter, Reset, Enter}) || w.releases != 2 {
+	if err != denied || s.Step(admit) != denied || !slices.Equal(events, []Kind{Enter, Reset, Enter}) || w.releases != 2 {
 		t.Fatalf("admissions %v, failure %v, releases %d", events, err, w.releases)
 	}
 	if len(s.next) != 0 || s.next[:cap(s.next)][0].data != nil {

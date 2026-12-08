@@ -6,6 +6,7 @@
 package interest
 
 import (
+	"errors"
 	"math"
 	"slices"
 
@@ -194,6 +195,21 @@ func (s *Sender) prefetch() error {
 	return nil
 }
 
+// A stable projection keeps its order. After a membership change, either
+// the entity or the key can identify a conflict in the previous cut.
+func (s *Sender) previous(id locus.ID, key uint64) *member {
+	if i := len(s.next); i < len(s.prev) && s.prev[i].id == id {
+		return &s.prev[i]
+	}
+	for i := range s.prev {
+		old := &s.prev[i]
+		if old.id == id || old.key == key {
+			return old
+		}
+	}
+	return nil
+}
+
 func (s *Sender) capture(id locus.ID) error {
 	v, eligible := s.source.Value(s.cut, id)
 	if !eligible {
@@ -202,34 +218,28 @@ func (s *Sender) capture(id locus.ID) error {
 	if v.Key == 0 {
 		return ErrSequence
 	}
-	for i := range s.next {
-		if s.next[i].key == v.Key {
-			return ErrSequence
-		}
-	}
-	m := projected{member: member{id: id, key: v.Key, version: v.Version}, kind: Enter}
-	for i := range s.prev {
-		old := &s.prev[i]
-		if old.id != id && old.key != v.Key {
-			continue
-		}
-		if old.id != id || old.key != v.Key {
+	m := projected{member: member{id: id, key: v.Key, version: v.Version}}
+	if old := s.previous(id, v.Key); old != nil {
+		if old.id != id || old.key != v.Key || old.observation == 0 {
 			return ErrSequence
 		}
 		// Transfer the observation. Only unmatched rows still owe a Leave.
 		m.observation, old.observation = old.observation, 0
-		m.kind = Update
-		if old.version == v.Version {
-			m.kind = 0
+		if old.version != v.Version {
+			m.kind = Update
 		}
-		break
-	}
-	if m.kind == Enter {
+	} else {
+		// A key absent from the previous cut may already have entered this one.
+		for i := range s.next {
+			if s.next[i].key == v.Key {
+				return ErrSequence
+			}
+		}
 		if s.serial == math.MaxUint64 {
 			return ErrLimit
 		}
 		s.serial++
-		m.observation = s.serial
+		m.kind, m.observation = Enter, s.serial
 	}
 	if m.kind != 0 {
 		m.data = slices.Clip(v.Data)
@@ -245,6 +255,7 @@ func (s *Sender) capture(id locus.ID) error {
 // keeps its position. It must handle a reset after a prefix or end delivery.
 // Data is read-only and borrowed for the call. A sink retaining it must copy it.
 // Calls to admit and Source must not reenter the sender.
+// Source and admission callbacks may wrap their error signals.
 //
 // A nil Step result means progress, including internal work. ErrWouldBlock
 // means retry when the source or sink can progress. A gap or denial while
@@ -275,22 +286,25 @@ func (s *Sender) Step(admit func(Offer) error) error {
 // Keep the offer current. A partial acceptance already made progress. On a
 // refusal, a bounded watch read can free history for other writers.
 func (s *Sender) incompleteOffer(kind Kind, err error) error {
-	switch err {
-	case iox.ErrMore:
+	switch iox.Classify(err) {
+	case iox.OutcomeMore:
 		return nil
-	case iox.ErrWouldBlock:
+	case iox.OutcomeWouldBlock:
 		if kind != Reset {
 			return s.prefetch()
 		}
+		return iox.ErrWouldBlock
 	}
 	return err
 }
 
 func (s *Sender) result(err error) error {
 	switch {
-	case err == nil || err == iox.ErrWouldBlock:
-		return err
-	case (err == ErrGap || err == ErrDenied) && s.phase != reset && s.phase != openWatch && !s.recovering:
+	case err == nil:
+		return nil
+	case iox.IsWouldBlock(err):
+		return iox.ErrWouldBlock
+	case s.phase != reset && s.phase != openWatch && !s.recovering && (errors.Is(err, ErrGap) || errors.Is(err, ErrDenied)):
 		s.Reset()
 		return nil
 	default:
@@ -332,10 +346,10 @@ func (s *Sender) advance(admit func(Offer) error) error {
 		}
 	case nextCut:
 		cut, err := s.source.Next(s.last)
-		if err == iox.ErrWouldBlock {
-			return s.prefetch()
-		}
 		if err != nil {
+			if iox.IsWouldBlock(err) {
+				return s.prefetch()
+			}
 			return err
 		}
 		s.cut, s.pinned = cut, true

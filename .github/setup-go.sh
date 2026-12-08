@@ -10,6 +10,7 @@ case "$(uname -m)" in
 esac
 
 fetch=(curl --fail --location --silent --show-error --retry 3 --proto '=https' --tlsv1.2)
+releases=https://github.com/hayabusa-cloud/go/releases
 case "${1:-1.27.x}" in
   1.27.x)
     compiler=go1.27.4-atomix.4f6a8029de04
@@ -19,17 +20,27 @@ case "${1:-1.27.x}" in
     esac
     ;;
   stable)
-    release="$RUNNER_TEMP/urex-compiler-release.json"
-    "${fetch[@]}" https://api.github.com/repos/hayabusa-cloud/go/releases/latest -o "$release"
-    compiler=$(jq -er '.tag_name | select(test("^go[0-9]+\\.[0-9]+\\.[0-9]+-atomix(\\.[0-9a-f]+)?$"))' "$release")
-    digest=$(jq -er --arg asset "$compiler.linux-$arch.tar.gz" '.assets[] | select(.name == $asset) | .digest | capture("^sha256:(?<hex>[0-9a-f]{64})$").hex' "$release")
+    sums="$RUNNER_TEMP/urex-compiler-SHA256SUMS"
+    echo "Fetching stable compiler checksums"
+    "${fetch[@]}" "$releases/latest/download/SHA256SUMS" -o "$sums"
+
+    # The manifest names the tagged archive even if the latest release changes.
+    tag='go[0-9]+\.[0-9]+\.[0-9]+-atomix(\.[0-9a-f]+)?'
+    mapfile -t entries < <(grep -E "^[0-9a-f]{64}[[:blank:]]+$tag\.linux-$arch\.tar\.gz$" "$sums")
+    if (( ${#entries[@]} != 1 )); then
+      echo "Expected one stable compiler checksum for linux/$arch" >&2
+      exit 1
+    fi
+    read -r digest filename <<< "${entries[0]}"
+    compiler=${filename%.linux-"$arch".tar.gz}
     ;;
   *) echo "Unsupported compiler selection: $1" >&2; exit 1 ;;
 esac
 
 asset="$compiler.linux-$arch.tar.gz"
 archive="$RUNNER_TEMP/$asset"
-"${fetch[@]}" "https://github.com/hayabusa-cloud/go/releases/download/$compiler/$asset" -o "$archive"
+echo "Downloading $asset"
+"${fetch[@]}" "$releases/download/$compiler/$asset" -o "$archive"
 echo "$digest  $archive" | sha256sum -c -
 mkdir "$RUNNER_TEMP/urex-compiler"
 tar -xzf "$archive" -C "$RUNNER_TEMP/urex-compiler"
