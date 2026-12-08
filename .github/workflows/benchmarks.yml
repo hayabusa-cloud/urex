@@ -42,7 +42,7 @@ jobs:
         with:
           name: urex-bench-binary-${{ matrix.target.arch }}
           path: ${{ runner.temp }}/urex-bench
-      - name: Measure completions, stream and datagram I/O, workflows and TCP read pools
+      - name: Measure I/O, workflows, TCP read pools and spatial interest
         shell: bash
         run: |
           set -euo pipefail
@@ -59,7 +59,7 @@ jobs:
           cd "$RUNNER_TEMP/urex-bench"
           sha256sum --check --quiet SHA256SUMS
           binary=./normal/urex.test
-          chmod u+x "$binary"
+          chmod u+x "$binary" ./normal/interest.test
           report="$RUNNER_TEMP/urex-benchmark-results"
           mkdir "$report"
           cp compiler.txt modules.txt SHA256SUMS "$report/"
@@ -78,9 +78,9 @@ jobs:
             BenchmarkWorkflowRoundTrip32/Interpreted
           )
           families=$(printf '%s\n' "${cases[@]}" | cut -d/ -f1 | sort -u | paste -sd'|' -)
-          "$binary" -test.run '^$' -test.bench "^($families)$" -test.cpu=1 \
-            -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s \
-            2>&1 | tee "$report/samples.txt"
+          sample_flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
+          "$binary" "${sample_flags[@]}" -test.bench "^($families)$" 2>&1 | tee "$report/samples.txt"
+          ./normal/interest.test "${sample_flags[@]}" -test.bench '^BenchmarkSenderUnchangedCut$' 2>&1 | tee "$report/interest.txt"
           for mode in Pooled64 Owned; do
             "$binary" -test.run '^$' -test.bench "^BenchmarkTCPReadPool$/^${mode}$" -test.cpu=1 \
               -test.benchtime=10000x -test.count=1 -test.benchmem -test.timeout=120s \
@@ -112,6 +112,7 @@ jobs:
               }' "$4" >> "$summary"
           }
           for name in "${cases[@]}"; do row "$name" 10 0 "$report/samples.txt"; done
+          for visible in 1 64 4096; do row "BenchmarkSenderUnchangedCut/visible=$visible" 10 0 "$report/interest.txt"; done
           for mode in Pooled64 Owned; do row "BenchmarkTCPReadPool/$mode" 1 10000 "$report/$mode.txt"; done
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

@@ -53,15 +53,21 @@ jobs:
             go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" ./...
             go -C "$module" test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
           done
-      - name: Compile root benchmarks
+      - name: Compile benchmark binaries
         if: inputs.benchmarks
-        run: go test -mod=readonly -c -o "$BUNDLE/normal/urex.test" .
+        run: |
+          for module in . interest; do
+            go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" .
+          done
       - name: Compile coverage suites
         if: inputs.coverage
         run: |
           go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
           go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
-          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
+          # Exercise the adapter with the runtime from this checkout.
+          work=$(mktemp -d)
+          go -C "$work" work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/interest"
+          GOWORK="$work/go.work" go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"
