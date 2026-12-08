@@ -154,14 +154,15 @@ func consumePeerFrame(t *testing.T, peer net.Conn, rx *framed.Receiver, want fra
 type pendingConnection struct {
 	runtime   *urex.Runtime
 	output    *urex.Framed
+	policy    *urex.Policy[int]
 	endpoint  urex.Endpoint
 	listener  *net.TCPListener
 	connected bool
 }
 
-func connectPending(t *testing.T, records, limit int) *pendingConnection {
+func connectPending(t *testing.T, records, limit int, onChunk func(urex.Endpoint, urex.InputChunk)) *pendingConnection {
 	t.Helper()
-	config := urex.FramedOptions{Residents: 1, Blocks: records, Records: records, MaxMessage: limit}
+	config := urex.FramedOptions{Residents: 1, Blocks: records, Records: records, MaxMessage: limit, OnChunk: onChunk}
 	output, err := urex.NewFramed(config)
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +196,7 @@ func connectPending(t *testing.T, records, limit int) *pendingConnection {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	c.runtime, c.output, c.listener = rt, output, ln
+	c.runtime, c.output, c.policy, c.listener = rt, output, policy, ln
 	c.connect(t)
 	return c
 }
@@ -262,7 +263,7 @@ func TestSenderResumesAtAdmittedOffset(t *testing.T) {
 			if mode == "pipeline" {
 				records = 2
 			}
-			link := connectPending(t, records, limit)
+			link := connectPending(t, records, limit, nil)
 			rt := link.runtime
 			source, projection := newProjection(t)
 			var checks []framed.Disclosure

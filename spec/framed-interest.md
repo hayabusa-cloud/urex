@@ -23,6 +23,8 @@ A denied edit or checkpoint during normal delivery schedules an anonymous reset.
 
 Each successful frame admission gives the caller its own receipt. Keep it until both `Done` and `Released`, including across a projection reset or endpoint stop. A send failure can leave an incomplete frame on the stream. [Framed output ownership](../docs/native.md#output)
 
+If the sender needs confirmation that the peer applied a checkpoint, the application can report the `Position` the peer published at that checkpoint's `End`. Scope the report to the binding where publication occurred. For example, a reset can put revision 7 in both generation one and generation two. A delayed report of revision 7 fits either publication. A report of generation two, revision 7 on that binding confirms application through the second checkpoint. A later reset or disconnect may already have invalidated the view. [Receiver](../interest/framed/receiver.go)
+
 When driving the codec directly, start `framed.Split` at offset zero. A 41-byte limit carries empty values and control events. Use `Fragment.Encode` to write directly into the two spans of a Framed draft, then commit it. Advance by the data length only when `TrySend` accepts the sealed record. If `last` is true, move to the next event. [Sender fragmentation](../interest/framed/split.go)
 
 If `Borrow` returns `ErrWouldBlock`, retry at the same offset when capacity is available. If `TrySend` returns `ErrNotConnected`, return the sealed record or keep it until the endpoint connects. Check the current grant again on retry. On terminal rejection, return the caller-owned record and propagate the error.
