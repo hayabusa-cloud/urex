@@ -31,6 +31,11 @@ type Decoder struct {
 // Consume checks the header against Length as soon as the header is complete.
 // A malformed header or chunk sequence returns a persistent interest.ErrSequence.
 func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
+	return d.consume(c, false)
+}
+
+// A receiver can admit a replacement at its complete header, before the body.
+func (d *Decoder) consume(c framer.Chunk, admitHeader bool) (Fragment, bool, error) {
 	if d.err != nil {
 		return Fragment{}, false, d.err
 	}
@@ -47,6 +52,7 @@ func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
 	}
 
 	data := c.Data
+	announced := false
 	if d.read < HeaderSize {
 		n := copy(d.header[d.read:], data)
 		d.read += n
@@ -57,13 +63,14 @@ func (d *Decoder) Consume(c framer.Chunk) (Fragment, bool, error) {
 		if !d.fragment.validSize(size - HeaderSize) {
 			return d.invalid()
 		}
+		announced = admitHeader && size > HeaderSize
 		data = data[n:]
 	}
 	d.read += len(data)
 	if c.End {
 		d.size, d.read = 0, 0
 	}
-	if len(data) == 0 && !(c.End && size == HeaderSize) {
+	if len(data) == 0 && !announced && !(c.End && size == HeaderSize) {
 		return Fragment{}, false, nil
 	}
 	f := d.fragment
