@@ -7,6 +7,7 @@ package framed_test
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -123,5 +124,130 @@ func TestCheckpointReportAcrossResetAndReconnect(t *testing.T) {
 	fresh := reply(peer, newRx.Position())
 	if fresh != replayed {
 		t.Fatalf("forwarded and freshly issued reports differ: %+v, %+v", replayed, fresh)
+	}
+}
+
+func TestCheckpointInterruptedBeforeTransmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sendEdit bool
+	}{{"queued_edit", false}, {"completed_edit", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const limit = framed.HeaderSize + len("old")
+			link := connectPending(t, 2, limit, nil)
+			peer := link.accept(t)
+			source, projection := newProjection(t)
+			source.visible = false
+			tx, err := framed.NewSender(projection, link.output, link.endpoint, limit,
+				func(framed.Disclosure) bool { return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			rx, err := framed.NewReceiver(1, len(source.value))
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := interest.Position{Generation: 1, Revision: 1}
+			settle(t, link.runtime, nextReceipt(t, tx), framed.HeaderSize)
+			consumePeerFrame(t, peer, rx, framed.Fragment{Kind: interest.Checkpoint, Position: first})
+
+			source.revision, source.visible = 2, true
+			edit := nextReceipt(t, tx)
+			if tc.sendEdit {
+				settle(t, link.runtime, edit, limit)
+				consumePeerFrame(t, peer, rx, framed.Fragment{Kind: interest.Enter,
+					Position: interest.Position{Generation: 1, Revision: 2},
+					Key:      7, Observation: 1, Total: uint32(len(source.value)), Data: source.value})
+			}
+			// TrySend queues the marker. Abort before the next owner poll.
+			marker := nextReceipt(t, tx)
+			if err := link.output.Abort(link.endpoint); err != nil {
+				t.Fatal(err)
+			}
+			returnUnsent := func(r urex.Receipt) {
+				t.Helper()
+				got, live := r.Observe()
+				if !live || !got.Done || !got.Released || got.Written != 0 || got.Err != urex.ErrClosed {
+					t.Fatalf("queued record after abort: live %t, result %+v", live, got)
+				}
+				if err := r.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.sendEdit {
+				returnUnsent(edit)
+			}
+			returnUnsent(marker)
+			pollFor(t, link.runtime, func() bool { return link.policy.Stats().Residents == 0 })
+			if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var next [1]byte
+			if n, err := peer.Read(next[:]); n != 0 || err != io.EOF {
+				t.Fatalf("peer read after final record: %d bytes, %v", n, err)
+			}
+			if _, _, visible := rx.Lookup(7); visible || rx.Position() != first {
+				t.Fatalf("before Finish: published %+v, edit visible %t", rx.Position(), visible)
+			}
+			if err := rx.Finish(); err != nil || rx.Position() != (interest.Position{}) {
+				t.Fatalf("after Finish: published %+v, error %v", rx.Position(), err)
+			}
+		})
+	}
+}
+
+func TestPeerPublishesBeforeStoppedMarkerIsReleased(t *testing.T) {
+	link := connectPending(t, 1, framed.HeaderSize, nil)
+	peer := link.accept(t)
+	source, projection := newProjection(t)
+	source.visible = false
+	tx, err := framed.NewSender(projection, link.output, link.endpoint, framed.HeaderSize,
+		func(framed.Disclosure) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	rx, err := framed.NewReceiver(1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := nextReceipt(t, tx)
+	// The peer sends no input. Each poll posts one span after dispatching
+	// completions. Flush it and wait for its CQE without reaping it.
+	for _, span := range []string{"length header", "checkpoint payload"} {
+		if err := link.runtime.Poll(); err != nil {
+			t.Fatalf("posting %s: %v", span, err)
+		}
+		ring := link.runtime.Ring()
+		deadline := time.Now().Add(5 * time.Second)
+		for ring.CQPending() == 0 {
+			if n, err := ring.WaitExtended(nil); err != nil || n != 0 {
+				t.Fatalf("flushing %s: %d completions, %v", span, n, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no completion for %s", span)
+			}
+		}
+	}
+	checkpoint := interest.Position{Generation: 1, Revision: 1}
+	consumePeerFrame(t, peer, rx, framed.Fragment{Kind: interest.Checkpoint, Position: checkpoint})
+	if rx.Position() != checkpoint {
+		t.Fatalf("peer published %+v", rx.Position())
+	}
+	if err := link.output.Abort(link.endpoint); err != nil {
+		t.Fatal(err)
+	}
+	got, live := marker.Observe()
+	if !live || !got.Done || got.Released || got.Written != 0 || got.Err != urex.ErrClosed {
+		t.Fatalf("before target dispatch: live %t, result %+v", live, got)
+	}
+	pollFor(t, link.runtime, func() bool {
+		got, live = marker.Observe()
+		return !live || got.Released
+	})
+	if !live || !got.Done || got.Err != urex.ErrClosed || got.Written != framed.HeaderSize {
+		t.Fatalf("after target dispatch: live %t, result %+v", live, got)
+	}
+	if err := marker.Return(); err != nil {
+		t.Fatal(err)
 	}
 }

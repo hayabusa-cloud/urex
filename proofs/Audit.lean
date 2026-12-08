@@ -41,6 +41,8 @@ import Urex.InterestRevision
 import Urex.InterestParts
 import Urex.InterestSendParts
 import Urex.InterestReports
+import Urex.InterestReceiptBounds
+import Urex.InterestDisclosure
 import Urex.InterestService
 import Urex.InterestCutService
 import Lean
@@ -82,6 +84,12 @@ run_cmd do
     `Urex.Interest.Wire.Reports.position_report_exact, `Urex.Interest.Wire.Reports.repeated_reachable,
     `Urex.Interest.Wire.Reports.revision_report, `Urex.Interest.Wire.Reports.tag_capacity_iff,
     `Urex.Interest.Wire.Reports.history_tag_capacity_iff, `Urex.Interest.Wire.Reports.generation_bits,
+    `Urex.Interest.Wire.Reports.Receipts.native_count, `Urex.Interest.Wire.Reports.Receipts.stopped_offset,
+    `Urex.Interest.Wire.Reports.Receipts.fits_iff,
+    `Urex.Interest.Wire.Reports.Receipts.publication_range, `Urex.Interest.Wire.Reports.Receipts.binding_bound,
+    `Urex.Interest.Disclosure.checkpoint_requires, `Urex.Interest.Disclosure.summary_iff,
+    `Urex.Interest.Disclosure.unchanged_witness, `Urex.Interest.Disclosure.still_publish_iff,
+    `Urex.Interest.Disclosure.withdraw_iff,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,

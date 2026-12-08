@@ -9,6 +9,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ type singleEntitySource struct {
 	value                  []byte
 	visible                bool
 	pin                    interest.Cut
+	cutIncludesEntity      bool
 }
 
 func (s *singleEntitySource) setValueAt(revision uint64, value []byte) {
@@ -60,6 +62,7 @@ func (s *singleEntitySource) Value(c interest.Cut, id locus.ID) (interest.Value,
 	if id != s.id || !s.visible {
 		return interest.Value{}, false
 	}
+	s.cutIncludesEntity = true
 	return interest.Value{Key: 7, Version: s.valueVersion, Data: s.value}, true
 }
 
@@ -68,6 +71,7 @@ func (s *singleEntitySource) Release(c interest.Cut) {
 		panic("unpaired cut release")
 	}
 	s.pin = interest.Cut{}
+	s.cutIncludesEntity = false
 }
 
 func pollFor(t *testing.T, rt *urex.Runtime, ready func() bool) {
@@ -386,6 +390,215 @@ func TestSenderResumesAtAdmittedOffset(t *testing.T) {
 			if err := rx.Finish(); err != nil {
 				t.Fatal(err)
 			}
+		})
+	}
+}
+
+func checkOriginalObservation(t *testing.T, rx *framed.Receiver, want interest.Position, visible bool) {
+	t.Helper()
+	obs, data, ok := rx.Lookup(7)
+	if rx.Position() != want || ok != visible || ok && (obs != 1 || string(data) != "old") {
+		t.Fatalf("peer at %+v has observation %d, value %q, present %t (want %+v, present %t)", rx.Position(), obs, data, ok, want, visible)
+	}
+}
+
+func TestCheckpointGrantForCarriedValue(t *testing.T) {
+	const limit = framed.HeaderSize + 3
+	for _, when := range []string{"before admission", "after admission"} {
+		t.Run(when, func(t *testing.T) {
+			link := connectPending(t, 1, limit, nil)
+			peer := link.accept(t)
+			source, projection := newProjection(t)
+			base := interest.Position{Generation: 1, Revision: 1}
+			next := interest.Position{Generation: 1, Revision: 2}
+			granted, markerChecks := true, 0
+			s, err := framed.NewSender(projection, link.output, link.endpoint, limit, func(d framed.Disclosure) bool {
+				if d.Position == next {
+					want := framed.Disclosure{Endpoint: link.endpoint, Position: next, Spatial: source.pin.Spatial, Kind: interest.Checkpoint}
+					if d != want || source.pin.Revision != next.Revision {
+						t.Fatalf("successor offered %+v with pin %+v", d, source.pin)
+					}
+					markerChecks++
+				}
+				switch d.Kind {
+				case interest.Reset:
+					return true
+				case interest.Checkpoint:
+					return !source.cutIncludesEntity || granted
+				default:
+					return granted
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rx, err := framed.NewReceiver(1, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			apply := func(r urex.Receipt, f framed.Fragment) {
+				t.Helper()
+				settle(t, link.runtime, r, framed.HeaderSize+len(f.Data))
+				consumePeerFrame(t, peer, rx, f)
+			}
+			apply(nextReceipt(t, s), framed.Fragment{Kind: interest.Enter, Position: base, Key: 7, Observation: 1, Total: 3, Data: source.value})
+			baseline := nextReceipt(t, s)
+			source.revision = next.Revision // Carry the same value and observation into this cut.
+			// The baseline receipt holds the only record while the source projects the successor.
+			for step := 0; ; step++ {
+				if step == 32 {
+					t.Fatal("successor never reached the held output record")
+				}
+				r, err := s.Step()
+				if r != (urex.Receipt{}) || err != nil && err != iox.ErrWouldBlock {
+					t.Fatalf("held record: receipt %v, error %v", r, err)
+				}
+				if err == iox.ErrWouldBlock {
+					break
+				}
+			}
+			if source.pin.Revision != next.Revision || !source.cutIncludesEntity || markerChecks != 0 {
+				t.Fatalf("successor under pressure: pin %+v, member %t, marker checks %d", source.pin, source.cutIncludesEntity, markerChecks)
+			}
+			apply(baseline, framed.Fragment{Kind: interest.Checkpoint, Position: base})
+
+			granted = when == "after admission"
+			marker, err := s.Step()
+			admitted := marker != (urex.Receipt{})
+			if err != nil || admitted != granted || markerChecks != 1 || source.pin != (interest.Cut{}) {
+				t.Fatalf("checkpoint decision: granted %t, admitted %t, error %v, checks %d, pin %+v", granted, admitted, err, markerChecks, source.pin)
+			}
+			checkOriginalObservation(t, rx, base, true)
+			if admitted {
+				granted = false
+				projection.Reset()
+				apply(marker, framed.Fragment{Kind: interest.Checkpoint, Position: next})
+				checkOriginalObservation(t, rx, next, true)
+			}
+
+			source.revision, source.visible = 3, false
+			reset := interest.Position{Generation: 2}
+			apply(nextReceipt(t, s), framed.Fragment{Kind: interest.Reset, Position: reset})
+			checkOriginalObservation(t, rx, reset, false)
+			empty := interest.Position{Generation: 2, Revision: 3}
+			apply(nextReceipt(t, s), framed.Fragment{Kind: interest.Checkpoint, Position: empty})
+			checkOriginalObservation(t, rx, empty, false)
+			if err := rx.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLeaveDisclosure(t *testing.T) {
+	const limit = framed.HeaderSize + 3
+	for _, tc := range []struct {
+		name    string
+		allowed interest.Kind
+	}{
+		{"named leave", interest.Leave},
+		{"anonymous reset", interest.Reset},
+		{"both denied", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := connectPending(t, 1, limit, nil)
+			peer := link.accept(t)
+			source, projection := newProjection(t)
+			base := interest.Position{Generation: 1, Revision: 1}
+			next := interest.Position{Generation: 1, Revision: 2}
+			reset := interest.Position{Generation: 2}
+			var checks []framed.Disclosure
+			allowed := tc.allowed
+			s, err := framed.NewSender(projection, link.output, link.endpoint, limit, func(d framed.Disclosure) bool {
+				if source.visible {
+					return true
+				}
+				checks = append(checks, d)
+				if d.Kind == interest.Checkpoint {
+					return !source.cutIncludesEntity
+				}
+				return d.Kind == allowed
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rx, err := framed.NewReceiver(1, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receive := func(r urex.Receipt, f framed.Fragment) {
+				t.Helper()
+				settle(t, link.runtime, r, framed.HeaderSize+len(f.Data))
+				consumePeerFrame(t, peer, rx, f)
+			}
+			receive(nextReceipt(t, s), framed.Fragment{Kind: interest.Enter, Position: base, Key: 7, Observation: 1, Total: 3, Data: source.value})
+			spatial := source.pin.Spatial
+			receive(nextReceipt(t, s), framed.Fragment{Kind: interest.Checkpoint, Position: base})
+			source.revision, source.visible = next.Revision, false
+
+			r, err := nextFrameResult(t, s)
+			want := []framed.Disclosure{{Endpoint: link.endpoint, Position: next, Kind: interest.Leave,
+				Entity: source.id, Spatial: spatial, Key: 7, Observation: 1, Identified: true}}
+			if allowed != interest.Leave {
+				want = append(want, framed.Disclosure{Endpoint: link.endpoint, Position: reset, Kind: interest.Reset})
+			}
+			if !slices.Equal(checks, want) {
+				t.Fatalf("disclosure checks %+v, want %+v", checks, want)
+			}
+			if allowed != 0 {
+				if err != nil || r == (urex.Receipt{}) {
+					t.Fatalf("expected admitted frame: receipt %v, error %v", r, err)
+				}
+				if allowed == interest.Leave {
+					receive(r, framed.Fragment{Kind: interest.Leave, Position: next, Key: 7, Observation: 1})
+					checkOriginalObservation(t, rx, base, true)
+				} else {
+					receive(r, framed.Fragment{Kind: interest.Reset, Position: reset})
+					checkOriginalObservation(t, rx, reset, false)
+					next.Generation = reset.Generation
+				}
+				receive(nextReceipt(t, s), framed.Fragment{Kind: interest.Checkpoint, Position: next})
+				if len(checks) != len(want)+1 || checks[len(want)].Kind != interest.Checkpoint || checks[len(want)].Position != next {
+					t.Fatalf("empty checkpoint checks %+v", checks)
+				}
+				checkOriginalObservation(t, rx, next, false)
+			} else {
+				if err != interest.ErrDenied || r != (urex.Receipt{}) || source.pin != (interest.Cut{}) {
+					t.Fatalf("denied reset: receipt %v, error %v, pin %+v", r, err, source.pin)
+				}
+				allowed = interest.Reset
+				if r, err := s.Step(); r != (urex.Receipt{}) || err != interest.ErrDenied {
+					t.Fatalf("retry after terminal denial: receipt %v, error %v", r, err)
+				}
+				if err := projection.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// Both refusals returned the only record. Closing the projection
+				// still leaves that record available on the live endpoint.
+				draft, err := link.output.Borrow(link.endpoint, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := draft.Abort(); err != nil {
+					t.Fatal(err)
+				}
+				if err := link.output.Abort(link.endpoint); err != nil {
+					t.Fatal(err)
+				}
+				pollFor(t, link.runtime, func() bool { return link.policy.Stats().Residents == 0 })
+				var b [1]byte
+				if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if n, err := peer.Read(b[:]); n != 0 || err != io.EOF {
+					t.Fatalf("expected EOF after baseline, read %d bytes with %v", n, err)
+				}
+				checkOriginalObservation(t, rx, base, true)
+			}
+			if err := rx.Finish(); err != nil {
+				t.Fatal(err)
+			}
+			checkOriginalObservation(t, rx, interest.Position{}, false)
 		})
 	}
 }
