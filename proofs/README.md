@@ -27,6 +27,8 @@ For a complete Framed message, `packet_iff` gives the same header and payload fo
 
 Two live receivers agree on every finite sequence of complete checkpoints and resets if they agree on each checkpoint and each reset followed by a checkpoint in its new generation. To see why a single marker can miss a difference, start two receivers with empty checkpoints at revisions 9 and 11. Reset both, then apply the same Enter and Leave at revision 12. Every individual marker gives the same result on both receivers. After another reset, only the receiver that published 9 accepts checkpoint 10. [Marker sequences](Urex/InterestRecovery.lean) · [Receiver regression](../interest/framed/recovery_test.go)
 
+After an empty checkpoint and a reset into generation two, the last published revision sets the lower bound for the next checkpoint. An Enter followed by a Leave in the same cut pins its revision even though both views end empty. When the lower bound is the largest wire revision, the pinned and unpinned histories accept the same marker sequences. Over all positive lower bounds, this family admits `2^127 + 2^63 − 2` distinct sets of checkpoint and reset sequences. Their smallest fixed-width encoding uses 128 bits. [Reachable histories and exact count](Urex/InterestRevision.lean)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |
