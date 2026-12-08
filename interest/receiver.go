@@ -13,6 +13,13 @@ type entry struct {
 	bank             int
 }
 
+// The staged row holds the identity, total length and destination bank.
+type partialValue struct {
+	kind Kind
+	row  int
+	next int
+}
+
 // Receiver publishes complete checkpoints from a single ordered sequence of events.
 // Construct a fresh receiver per observer and serialize all calls.
 type Receiver struct {
@@ -23,6 +30,7 @@ type Receiver struct {
 	published, staged []entry
 	storage           []byte
 	stride            int
+	part              partialValue
 	hasCheckpoint     bool // The current generation has published a view.
 	ended             bool
 }
@@ -84,18 +92,30 @@ func (r *Receiver) End() {
 // Apply consumes one event, copying any value before returning. A malformed
 // or over-capacity event ends the sequence and invalidates the receiver.
 func (r *Receiver) Apply(e Event) error {
+	return r.ApplyPart(e, 0, len(e.Data))
+}
+
+// ApplyPart consumes e.Data at offset in a replacement of total bytes. Start
+// at offset zero and continue with the same edit and the next unwritten byte.
+// An empty span may announce the value. Leave, Checkpoint and Reset have
+// zero offset and total. Only a successor reset may interrupt a replacement.
+// As with [Receiver.Apply], rejection invalidates the receiver.
+func (r *Receiver) ApplyPart(e Event, offset, total int) error {
 	if r.ended {
 		return ErrClosed
 	}
-	if err := r.apply(e); err != nil {
+	if err := r.apply(e, offset, total); err != nil {
 		r.End()
 		return err
 	}
 	return nil
 }
 
-func (r *Receiver) apply(e Event) error {
-	anonymous := e.Key == 0 && e.Observation == 0 && len(e.Data) == 0
+func (r *Receiver) apply(e Event, offset, total int) error {
+	if offset < 0 || offset > total || len(e.Data) > total-offset || total != 0 && offset == total {
+		return ErrSequence
+	}
+	anonymous := e.Key == 0 && e.Observation == 0 && total == 0
 	if e.Kind == Reset {
 		if !anonymous || e.Revision != 0 || e.Generation == 0 || e.Generation != r.generation+1 {
 			return ErrSequence
@@ -104,11 +124,23 @@ func (r *Receiver) apply(e Event) error {
 		clear(r.staged)
 		r.generation, r.hasCheckpoint = e.Generation, false
 		r.pendingRevision, r.highest = 0, 0
+		r.part = partialValue{}
 		return nil
 	}
 	if e.Generation != r.generation || e.Revision == 0 || e.Revision < r.lastRevision ||
 		r.hasCheckpoint && e.Revision != r.lastRevision+1 ||
 		r.pendingRevision != 0 && e.Revision != r.pendingRevision {
+		return ErrSequence
+	}
+	if p := r.part; p.kind != 0 {
+		row := r.staged[p.row]
+		if e.Kind != p.kind || e.Key != row.key || e.Observation != row.observation || total != row.length || offset != p.next {
+			return ErrSequence
+		}
+		r.writePart(p.row, e, offset)
+		return nil
+	}
+	if offset != 0 {
 		return ErrSequence
 	}
 	if e.Kind == Checkpoint {
@@ -142,7 +174,7 @@ func (r *Receiver) apply(e Event) error {
 			return ErrSequence
 		}
 		if e.Kind == Leave {
-			if len(e.Data) != 0 {
+			if total != 0 {
 				return ErrSequence
 			}
 			r.staged[i] = entry{}
@@ -151,12 +183,22 @@ func (r *Receiver) apply(e Event) error {
 	default:
 		return ErrSequence
 	}
-	if len(e.Data) > r.stride {
+	if total > r.stride {
 		return ErrLimit
 	}
 	// Even after its old key leaves, the published bank at this slot is borrowed.
-	row := entry{e.Key, e.Observation, len(e.Data), 1 - r.published[i].bank}
-	copy(r.bytes(i, row), e.Data)
-	r.staged[i] = row
+	r.staged[i] = entry{e.Key, e.Observation, total, 1 - r.published[i].bank}
+	r.writePart(i, e, 0)
 	return nil
+}
+
+func (r *Receiver) writePart(i int, e Event, offset int) {
+	row := r.staged[i]
+	copy(r.bytes(i, row)[offset:], e.Data)
+	next := offset + len(e.Data)
+	if next == row.length {
+		r.part = partialValue{}
+	} else {
+		r.part = partialValue{kind: e.Kind, row: i, next: next}
+	}
 }
