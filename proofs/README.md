@@ -29,6 +29,8 @@ Two live receivers agree on every finite sequence of complete checkpoints and re
 
 After an empty checkpoint and a reset into generation two, the last published revision sets the lower bound for the next checkpoint. An Enter followed by a Leave in the same cut pins its revision even though both views end empty. When the lower bound is the largest wire revision, the pinned and unpinned histories accept the same marker sequences. Over all positive lower bounds, this family admits `2^127 + 2^63 − 2` distinct sets of checkpoint and reset sequences. Their smallest fixed-width encoding uses 128 bits. [Reachable histories and exact count](Urex/InterestRevision.lean)
 
+Consider one cut that starts empty and fills `N` rows in order with identical zero-filled values of `B` bytes, where both counts are positive. The staged rows and bytes can agree while different continuations are legal. At a complete fragment boundary, a checkpoint distinguishes an idle receiver. A single byte at the expected offset distinguishes an unfinished Enter on the newest row or an Update on any row. This gives exactly `1 + (N + 1)(B − 1)` cases in this family, even with one byte per fragment. [Reachability and lower bound](Urex/InterestParts.lean) · [Receiver regression](../interest/receiver_parts_test.go)
+
 ### Input buffers and decoding
 
 | Model | Result and concrete correspondence |
