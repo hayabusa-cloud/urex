@@ -1,0 +1,382 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style license in LICENSE.
+
+//go:build linux
+
+package framed_test
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/framer"
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/locus"
+	"code.hybscloud.com/urex"
+	"code.hybscloud.com/urex/interest"
+	"code.hybscloud.com/urex/interest/framed"
+	"code.hybscloud.com/uring"
+)
+
+// The test publishes each successor only after the preceding cut is released.
+type singleEntitySource struct {
+	space                  *locus.Space
+	region                 locus.Shape
+	id                     locus.ID
+	revision, valueVersion uint64
+	value                  []byte
+	visible                bool
+	pin                    interest.Cut
+}
+
+func (s *singleEntitySource) setValueAt(revision uint64, value []byte) {
+	s.revision, s.valueVersion, s.value = revision, revision, value
+}
+
+func (s *singleEntitySource) Open() (locus.Subscription, interest.Cut, error) {
+	watch, err := s.space.Watch(s.region)
+	if err != nil {
+		return locus.Subscription{}, interest.Cut{}, err
+	}
+	s.pin = interest.Cut{Revision: s.revision, Spatial: watch.Version()}
+	return watch, s.pin, nil
+}
+
+func (s *singleEntitySource) Next(after interest.Cut) (interest.Cut, error) {
+	if s.revision == after.Revision {
+		return interest.Cut{}, iox.ErrWouldBlock
+	}
+	s.pin = interest.Cut{Revision: s.revision, Spatial: after.Spatial}
+	return s.pin, nil
+}
+
+func (s *singleEntitySource) Value(c interest.Cut, id locus.ID) (interest.Value, bool) {
+	if c != s.pin {
+		panic("unpinned value lookup")
+	}
+	if id != s.id || !s.visible {
+		return interest.Value{}, false
+	}
+	return interest.Value{Key: 7, Version: s.valueVersion, Data: s.value}, true
+}
+
+func (s *singleEntitySource) Release(c interest.Cut) {
+	if s.pin != c || c.Revision == 0 {
+		panic("unpaired cut release")
+	}
+	s.pin = interest.Cut{}
+}
+
+func pollFor(t *testing.T, rt *urex.Runtime, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("native completion deadline")
+		}
+		if err := rt.Poll(); err != nil && err != iox.ErrWouldBlock {
+			t.Fatal(err)
+		}
+	}
+}
+
+func nextReceipt(t *testing.T, s *framed.Sender) urex.Receipt {
+	t.Helper()
+	r, err := nextFrameResult(t, s)
+	if err != nil {
+		t.Fatalf("while waiting for the next frame: %v", err)
+	}
+	return r
+}
+
+func nextFrameResult(t *testing.T, s *framed.Sender) (urex.Receipt, error) {
+	t.Helper()
+	for range 32 {
+		r, err := s.Step()
+		if r != (urex.Receipt{}) || err != nil {
+			return r, err
+		}
+	}
+	t.Fatal("no frame after 32 owner visits")
+	return urex.Receipt{}, nil
+}
+
+func settle(t *testing.T, rt *urex.Runtime, r urex.Receipt, size int) {
+	t.Helper()
+	pollFor(t, rt, func() bool {
+		result, live := r.Observe()
+		if !live || result.Err != nil {
+			t.Fatalf("receipt live %t, result %+v", live, result)
+		}
+		if result.Done && result.Released {
+			if result.Written != size {
+				t.Fatalf("wrote %d of %d bytes", result.Written, size)
+			}
+			return true
+		}
+		return false
+	})
+	if err := r.Return(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func consumePeerFrame(t *testing.T, peer net.Conn, rx *framed.Receiver, want framed.Fragment) {
+	t.Helper()
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Every message in this trace has the one-byte BinaryStream length prefix.
+	var prefix [1]byte
+	if _, err := io.ReadFull(peer, prefix[:]); err != nil {
+		t.Fatal(err)
+	}
+	if n := int(prefix[0]); n != framed.HeaderSize+len(want.Data) {
+		t.Fatalf("peer frame length %d, want %d", n, framed.HeaderSize+len(want.Data))
+	}
+	body := make([]byte, prefix[0])
+	if _, err := io.ReadFull(peer, body); err != nil {
+		t.Fatal(err)
+	}
+	got, err := framed.Decode(body)
+	if err != nil || got.Kind != want.Kind || got.Position != want.Position || got.Offset != want.Offset ||
+		got.Total != want.Total || got.Key != want.Key || got.Observation != want.Observation || string(got.Data) != string(want.Data) {
+		t.Fatalf("peer frame %+v, error %v, want %+v", got, err, want)
+	}
+	if err := rx.Consume(framer.Chunk{Begin: true, End: true, Length: uint64(len(body)), Data: body}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type pendingConnection struct {
+	runtime   *urex.Runtime
+	output    *urex.Framed
+	endpoint  urex.Endpoint
+	listener  *net.TCPListener
+	connected bool
+}
+
+func connectPending(t *testing.T, records, limit int) *pendingConnection {
+	t.Helper()
+	config := urex.FramedOptions{Residents: 1, Blocks: records, Records: records, MaxMessage: limit}
+	output, err := urex.NewFramed(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: config.Residents, Outbound: config.Residents,
+		Reservations: 16, ControlReservations: config.Residents, Budget: urex.Resources{Bytes: 1 << 18, Blocks: 8, Records: 8, Spans: 16, Requests: 8 * config.Residents, Receipts: 8},
+		ControlReserve: urex.Resources{Requests: 2 * config.Residents}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := urex.DefaultRuntimeOptions()
+	options.Policy, options.Framed = policy, output
+	options.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
+	mux := new(urex.ServeMux)
+	c := new(pendingConnection)
+	mux.OnConnect(func(context.Context, urex.Conn) { c.connected = true })
+	rt, err := urex.NewRuntime(mux, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := rt.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	c.runtime, c.output, c.listener = rt, output, ln
+	c.connect(t)
+	return c
+}
+
+func (c *pendingConnection) connect(t *testing.T) {
+	t.Helper()
+	c.connected = false
+	conn, err := c.runtime.Connect("tcp4", c.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, ok := c.runtime.Endpoint(conn)
+	if !ok {
+		t.Fatal("missing pending endpoint")
+	}
+	c.endpoint = endpoint
+}
+
+func (c *pendingConnection) accept(t *testing.T) *net.TCPConn {
+	t.Helper()
+	pollFor(t, c.runtime, func() bool { return c.connected })
+	if err := c.listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := c.listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	return peer
+}
+
+func newProjection(t *testing.T) (*singleEntitySource, *interest.Sender) {
+	t.Helper()
+	space, err := locus.New(locus.Config{Dimensions: 2, Entities: 2, Subscriptions: 1, Snapshots: 1, Writers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	area, _ := locus.Rect(-1, -1, 1, 1)
+	point, _ := locus.Point(0, 0)
+	id, _, err := space.Insert(point)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &singleEntitySource{space: space, region: area, id: id, visible: true}
+	source.setValueAt(1, []byte("old"))
+	projection, err := interest.NewSender(source, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := projection.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return source, projection
+}
+
+func TestSenderResumesAtAdmittedOffset(t *testing.T) {
+	const limit = framed.HeaderSize + 2
+	for _, mode := range []string{"resume", "revoke", "reset", "pipeline"} {
+		t.Run(mode, func(t *testing.T) {
+			records := 1
+			if mode == "pipeline" {
+				records = 2
+			}
+			link := connectPending(t, records, limit)
+			rt := link.runtime
+			source, projection := newProjection(t)
+			var checks []framed.Disclosure
+			s, err := framed.NewSender(projection, link.output, link.endpoint, limit, func(d framed.Disclosure) bool {
+				checks = append(checks, d)
+				return mode != "revoke" || d.Kind != interest.Update || d.Offset == 0
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 32 {
+				r, err := s.Step()
+				if r != (urex.Receipt{}) || err != nil && err != iox.ErrWouldBlock {
+					t.Fatalf("unconnected admission: receipt %v, error %v", r, err)
+				}
+				if len(checks) != 0 {
+					break
+				}
+			}
+			if len(checks) != 1 || checks[0].Endpoint != link.endpoint || checks[0].Entity != source.id ||
+				checks[0].Identified || checks[0].Offset != 0 || checks[0].Length != 2 || checks[0].Total != 3 {
+				t.Fatalf("first attempt before connection: %+v", checks)
+			}
+			peer := link.accept(t)
+			rx, err := framed.NewReceiver(1, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := interest.Position{Generation: 1, Revision: 1}
+			next := interest.Position{Generation: 1, Revision: 2}
+			piece := func(kind interest.Kind, pos interest.Position, offset, total uint32, data string) framed.Fragment {
+				return framed.Fragment{Kind: kind, Position: pos, Key: 7, Observation: 1, Offset: offset, Total: total, Data: []byte(data)}
+			}
+			send := func(f framed.Fragment) {
+				t.Helper()
+				settle(t, rt, nextReceipt(t, s), framed.HeaderSize+len(f.Data))
+				consumePeerFrame(t, peer, rx, f)
+			}
+			first := nextReceipt(t, s)
+			if len(checks) != 2 || checks[1] != checks[0] {
+				t.Fatalf("changed first fragment after connect: %+v", checks)
+			}
+			a, b := piece(interest.Enter, old, 0, 3, "ol"), piece(interest.Enter, old, 2, 3, "d")
+			if mode == "pipeline" {
+				second := nextReceipt(t, s)
+				settle(t, rt, second, framed.HeaderSize+1)
+				settle(t, rt, first, framed.HeaderSize+2)
+				consumePeerFrame(t, peer, rx, a)
+				consumePeerFrame(t, peer, rx, b)
+			} else {
+				if err := first.Return(); err != iox.ErrWouldBlock {
+					t.Fatalf("return before native completion: %v", err)
+				}
+				if r, err := s.Step(); err != iox.ErrWouldBlock || r != (urex.Receipt{}) || len(checks) != 2 {
+					t.Fatalf("second frame with the only record held: %v, %v, checks %d", r, err, len(checks))
+				}
+				settle(t, rt, first, framed.HeaderSize+2)
+				consumePeerFrame(t, peer, rx, a)
+				send(b)
+			}
+			if last := checks[len(checks)-1]; !last.Identified || last.Offset != 2 {
+				t.Fatalf("entry suffix check: %+v", last)
+			}
+			send(framed.Fragment{Kind: interest.Checkpoint, Position: old})
+			if _, data, ok := rx.Lookup(7); !ok || string(data) != "old" || source.pin != (interest.Cut{}) {
+				t.Fatalf("baseline: value %q, pin %+v", data, source.pin)
+			}
+			source.setValueAt(2, []byte("abcd"))
+			first = nextReceipt(t, s)
+			if mode == "reset" {
+				projection.Reset()
+				if r, err := s.Step(); r != (urex.Receipt{}) || err != iox.ErrWouldBlock {
+					t.Fatalf("reset while prefix receipt held: %v, %v", r, err)
+				}
+			}
+			settle(t, rt, first, framed.HeaderSize+2)
+			consumePeerFrame(t, peer, rx, piece(interest.Update, next, 0, 4, "ab"))
+			if _, data, ok := rx.Lookup(7); !ok || string(data) != "old" || rx.Position() != old {
+				t.Fatalf("partial update changed the published view: %q at %+v", data, rx.Position())
+			}
+			if mode == "revoke" {
+				r, err := s.Step()
+				last := checks[len(checks)-1]
+				if r != (urex.Receipt{}) || err != nil || !last.Identified || last.Offset != 2 {
+					t.Fatalf("denied suffix: %+v, receipt %v, error %v", last, r, err)
+				}
+			}
+			if mode == "reset" || mode == "revoke" {
+				if source.pin != (interest.Cut{}) {
+					t.Fatalf("recovery kept the previous pin: %+v", source.pin)
+				}
+				source.revision, source.visible = 3, false
+				send(framed.Fragment{Kind: interest.Reset, Position: interest.Position{Generation: 2}})
+				if _, _, visible := rx.Lookup(7); visible {
+					t.Fatal("reset left the previous checkpoint visible")
+				}
+				send(framed.Fragment{Kind: interest.Checkpoint, Position: interest.Position{Generation: 2, Revision: 3}})
+			} else {
+				send(piece(interest.Update, next, 2, 4, "cd"))
+				send(framed.Fragment{Kind: interest.Checkpoint, Position: next})
+				if _, data, ok := rx.Lookup(7); !ok || string(data) != "abcd" {
+					t.Fatalf("resumed value %q", data)
+				}
+				next.Revision++
+				source.setValueAt(3, nil)
+				send(piece(interest.Update, next, 0, 0, ""))
+				send(framed.Fragment{Kind: interest.Checkpoint, Position: next})
+				if _, data, ok := rx.Lookup(7); !ok || len(data) != 0 {
+					t.Fatalf("empty replacement visible %t, data %q", ok, data)
+				}
+			}
+			if err := rx.Finish(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
