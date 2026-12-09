@@ -38,7 +38,7 @@ The owner queues whole records in the order `TrySend` accepts them, including em
 | `receipt.Observe()` | What the caller can do |
 |---|---|
 | `Done` | Read the final local `Err`. `Written` counts observed payload bytes and excludes the header. Even with zero payload bytes written, part or all of the header may have been sent. |
-| `Released` | The host has finished using the backing. A target completion after stop can increase `Written` up to this point. |
+| `Released` | The host has finished using the backing. The final `Written` includes payload bytes already credited at the shutdown request, plus any payload bytes later credited to the SEND outstanding at that point. A header-only SEND contributes zero. |
 | `Done && Released` | Call `receipt.Return()` once to free the record slot and its original reservation. |
 
 `OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return other completed receipts and previously taken messages. A draft borrowed before stop stays writable until `draft.Abort()` or `draft.Commit(n)` succeeds. If you commit it after stop, return the sealed record. `HandleError` receives the initiating error even if the callback calls `Framed.Abort`. Peer acknowledgment requires an application protocol.
