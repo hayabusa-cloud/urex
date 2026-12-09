@@ -30,6 +30,8 @@ import Urex.Preparation
 import Urex.OutputIssue
 import Urex.WirePrefix
 import Urex.ShutdownReceipt
+import Urex.PumpAdmission
+import Urex.ReceiptService
 import Urex.SendOperand
 import Urex.OutputMemory
 import Urex.DraftView
@@ -181,6 +183,9 @@ run_cmd do
     `Urex.Receipt.Custody.initialized_schedule, `Urex.Receipt.Custody.held_across_schedule,
     `Urex.Receipt.Pump.refused_continues, `Urex.Receipt.Pump.fault_leaves_turn,
     `Urex.Receipt.Pump.post_decode_stop, `Urex.Receipt.Pump.send_after_recv_pressure,
+    `Urex.Receipt.Pump.Admission.send_missed_iff, `Urex.Receipt.Pump.Admission.window_miss_iff,
+    `Urex.Receipt.Pump.Admission.slot_miss_iff, `Urex.Receipt.Pump.Admission.one_resident,
+    `Urex.Receipt.Service.full_target, `Urex.Receipt.Service.short_target, `Urex.Receipt.Service.window_iff,
     `Urex.Receipt.Execution.entry_stable, `Urex.Receipt.Execution.every_prefix,
     `Urex.Receipt.Execution.gates_close, `Urex.Receipt.Execution.pending_receipt,
     `Urex.Receipt.Execution.eligible_receipt, `Urex.Receipt.Execution.stale_receipt,
