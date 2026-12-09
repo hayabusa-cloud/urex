@@ -209,3 +209,66 @@ func TestFramedReceiptServiceWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestByteStreamEmptyHeadServiceWindow(t *testing.T) {
+	for freeAt, name := range []string{"context on first visit", "context on second visit"} {
+		t.Run(name, func(t *testing.T) {
+			h := newNativeWireHarnessMode(t, false, true, nil)
+			rt, stream := h.rt, h.rt.opts.Stream
+			c := &stream.storage.conns[0]
+			stream.storage.options.OnReceipt = nil
+			d, err := stream.Borrow(c.endpoint, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := d.Commit(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			empty, err := stream.TrySend(c.endpoint, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := queueNativeByte(t, stream.storage, c.endpoint)
+			leavePumpContexts(t, rt.backend, 1)
+
+			for visit := range 2 {
+				t.Run("visit-"+strconv.Itoa(visit+1), func(t *testing.T) {
+					if visit != freeAt {
+						holdSpareContexts(t, rt.backend)
+					}
+					var wantErr error
+					if visit == 1 && visit != freeAt {
+						wantErr = ErrWouldBlock
+					}
+					if err := rt.Poll(); err != wantErr {
+						t.Fatalf("Poll = %v, want %v", err, wantErr)
+					}
+					if got, ok := empty.Observe(); !ok || got != (SendResult{Done: true, Released: true}) {
+						t.Fatalf("empty receipt = %+v, present=%t", got, ok)
+					}
+					if posted := c.records[next.accepted.slot].host; posted != (visit == 1 && visit == freeAt) {
+						t.Fatalf("successor posted = %t on visit %d", posted, visit+1)
+					}
+				})
+			}
+			pollNativeUntil(t, rt, func() bool {
+				result, _ := next.Observe()
+				return result.Released
+			})
+			if got, ok := next.Observe(); !ok || got != (SendResult{Done: true, Released: true, Written: 1}) {
+				t.Fatalf("successor receipt = %+v, present=%t", got, ok)
+			}
+			var wire [1]byte
+			if n, err := h.peer.Read(wire[:]); err != nil || n != 1 || wire[0] != 'x' {
+				t.Fatalf("peer read %d bytes %q, err=%v", n, wire, err)
+			}
+			if err := empty.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if err := next.Return(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
