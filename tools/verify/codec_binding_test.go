@@ -44,6 +44,26 @@ func TestCodecBindingOutput(t *testing.T) {
 	})
 }
 
+func TestCodecBindingOutputAdmission(t *testing.T) {
+	const borrow = "c := f.lookup(e)\n\tif "
+	const offer = "c, r := d.lookup(frameSealed)\n\tif "
+	const guard = "f.outputClosed(e, c)"
+	checkCodecBindings(t, []codecFixture{
+		{"borrow bypasses closure", "urex", "native.go", borrow + guard, borrow + "c == nil", "*Framed.Borrow differs"},
+		{"offer bypasses closure", "urex", "native.go", offer + guard, offer + "r == nil", "*Framed.TrySend differs"},
+	})
+}
+
+func TestCodecBindingClosedError(t *testing.T) {
+	const closed = `ErrClosed = errors.New("urex: closed")`
+	checkCodecBindings(t, []codecFixture{
+		{"nil refusal", "urex", "errors.go", closed, "ErrClosed error = nil", "unsupported urex.ErrClosed initializer"},
+		{"reassigned refusal", "urex", "native.go", "type framedConn struct {", "func init() { ErrClosed = nil }\n\ntype framedConn struct {", "urex.ErrClosed reassigned or addressed"},
+		{"writable refusal alias", "urex", "native.go", "type framedConn struct {", "func init() { p := &ErrClosed; *p = nil }\n\ntype framedConn struct {", "urex.ErrClosed reassigned or addressed"},
+		{"renamed refusal text", "urex", "errors.go", closed, `ErrClosed = errors.New("output closed")`, ""},
+	})
+}
+
 func TestCodecBindingSendPublication(t *testing.T) {
 	checkCodecBindings(t, []codecFixture{
 		{"skip first submitted byte", "urex", "operation.go", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf)", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf[1:])", "unrecognized SEND source SendOp.submit"},
@@ -110,7 +130,7 @@ func TestCodecBindingOutcomes(t *testing.T) {
 		{"live equals ended", "framer", "decoder.go", "decoderEnded = iota + 1", "decoderEnded = iota", "decoder terminal states must be distinct"},
 		{"same error", "framer", "errors.go", `errors.New("framer: message too long")`, "ErrMore", "unsupported decoder error identities"},
 		{"same text fresh error", "framer", "errors.go", "framer: message too long", "io: expect more", ""},
-		{"rebound sentinel", "urex", "native.go", "type framedConn struct {", "func init() { framer.ErrTooLong = framer.ErrMore }\n\ntype framedConn struct {", "decoder sentinel reassigned"},
+		{"rebound sentinel", "urex", "native.go", "type framedConn struct {", "func init() { framer.ErrTooLong = framer.ErrMore }\n\ntype framedConn struct {", "framer.ErrTooLong reassigned or addressed"},
 	})
 }
 

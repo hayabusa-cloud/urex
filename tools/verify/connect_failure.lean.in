@@ -3,7 +3,8 @@ namespace Urex.ConnectFailure.Source
 def reportedCause (_host _closed : Nat) : Nat := %s
 def arguments (_bound : Bool) (_why _closed : Nat) : List (Bool × Nat) := %s
 def actions (_bound _framed : Bool) (_why _closed : Nat) : List (Action Nat) := %s
-def sendClosed (_revoked : Bool) : Bool := %s
+def sendClosed (revoked : Bool) : Bool :=
+  Receipt.Source.outputGuard.eval (fun | .live => !revoked | _ => false)
 def takeCause (_cause _closed : Nat) : Nat := %s
 def refund (_used : Nat) : Nat := %s
 def denies (_used _limit : Nat) (_free : Bool) : Bool := %s
@@ -37,7 +38,7 @@ theorem terminal_raw_revoked (why closed : Nat) :
 theorem terminal_unbound_report (why closed : Nat) :
     run initial (actions false false why closed) = ([initial], initial) := by rfl
 theorem connect_observer (closed : Nat) (s : View Nat) : read closed s = s := by
-  rcases s with ⟨_ | e, revoked⟩ <;> rfl
+  rcases s with ⟨_ | e, revoked⟩ <;> cases revoked <;> rfl
 
 theorem connect_continuation (why closed : Nat) (tail : List (Action Nat)) :
     (run initial (actions true true (reportedCause why closed) closed ++ tail)).1 =

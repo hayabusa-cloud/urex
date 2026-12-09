@@ -27,6 +27,11 @@ func TestNativeEndOwnsDispatch(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				var rt *urex.Runtime
 				var endpoint urex.Endpoint
+				var provider interface {
+					Borrow(urex.Endpoint, int) (urex.Draft, error)
+					TrySend(urex.Endpoint, urex.Record) (urex.Receipt, error)
+					End(urex.Endpoint, urex.Direction) error
+				}
 				inNotice := false
 				notices, stopped := 0, 0
 				h := new(urex.ServeMux)
@@ -38,7 +43,7 @@ func TestNativeEndOwnsDispatch(t *testing.T) {
 					}
 					stopped++
 				})
-				onEnd := func(_ urex.Endpoint, direction urex.Direction) {
+				onEnd := func(e urex.Endpoint, direction urex.Direction) {
 					if direction != urex.Input {
 						return
 					}
@@ -46,6 +51,10 @@ func TestNativeEndOwnsDispatch(t *testing.T) {
 					notices++
 					if err := rt.Poll(); err != urex.ErrWouldBlock {
 						t.Errorf("OnEnd Poll: %v", err)
+					}
+					held, err := provider.Borrow(e, 1)
+					if err != nil {
+						t.Fatal(err)
 					}
 					switch action {
 					case "shutdown":
@@ -55,24 +64,52 @@ func TestNativeEndOwnsDispatch(t *testing.T) {
 					case "stop":
 						rt.Stop()
 					}
+					var want error
+					if action != "poll" {
+						want = urex.ErrClosed
+					}
+					for _, size := range []int{0, 1} {
+						d, err := provider.Borrow(e, size)
+						issued := d != (urex.Draft{})
+						if err != want || issued != (want == nil) {
+							t.Errorf("Borrow(%d) after %s: issued=%v, err=%v, want %v", size, action, issued, err, want)
+						}
+						if issued {
+							if err := d.Abort(); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					held.Bytes(0)[0] = 1
+					record, err := held.Commit(1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if action != "poll" {
+						if r, err := provider.TrySend(urex.Endpoint{}, record); err != urex.ErrInvalidParam || r != (urex.Receipt{}) {
+							t.Errorf("TrySend on wrong endpoint after %s: receipt=%v, err=%v", action, r, err)
+						}
+						r, err := provider.TrySend(e, record)
+						if err != urex.ErrClosed || r != (urex.Receipt{}) {
+							t.Errorf("TrySend after %s: issued receipt=%t, err=%v, want ErrClosed", action, r != (urex.Receipt{}), err)
+						}
+					}
+					if err := record.Return(); err != nil {
+						t.Fatal(err)
+					}
 					if err := rt.Poll(); err != urex.ErrWouldBlock {
 						t.Errorf("second OnEnd Poll: %v", err)
 					}
 					inNotice = false
 				}
-				var end func(urex.Endpoint, urex.Direction) error
 				if raw {
-					var stream *urex.ByteStream
-					rt, stream = streamFixture(t, urex.ByteStreamOptions{OnEnd: onEnd}, h)
-					end = stream.End
+					rt, provider = streamFixture(t, urex.ByteStreamOptions{OnEnd: onEnd}, h)
 				} else {
-					var framed *urex.Framed
-					rt, framed, _ = nativeFixture(t, urex.FramedOptions{Residents: 1, OnEnd: onEnd}, h)
-					end = framed.End
+					rt, provider, _ = nativeFixture(t, urex.FramedOptions{Residents: 1, OnEnd: onEnd}, h)
 				}
 				lifetimeClient(t, rt)
 				pollLifetimeUntil(t, rt, func() bool { return endpoint != (urex.Endpoint{}) })
-				if err := end(endpoint, urex.Input); err != nil {
+				if err := provider.End(endpoint, urex.Input); err != nil {
 					t.Fatal(err)
 				}
 				wantStopped := 1

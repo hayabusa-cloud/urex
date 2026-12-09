@@ -29,14 +29,16 @@ func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (ure
 }
 ```
 
-`Borrow` returning `ErrWouldBlock` acquires nothing. `TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+`Borrow` returning `ErrWouldBlock` acquires nothing. Once a callback requests runtime shutdown, new borrows on every endpoint return `ErrClosed`, including empty drafts. If you seal a draft you already hold, `TrySend` returns `ErrClosed` and you still own the record.
 
-The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
+`TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+
+The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. A runtime shutdown request ends further send submissions, including retries of an unwritten suffix. An already submitted range can still reach the peer. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
 
 | `receipt.Observe()` | What the caller can do |
 |---|---|
 | `Done` | Read the final local `Err`. `Written` counts observed payload bytes and excludes the header. Even with zero payload bytes written, part or all of the header may have been sent. |
-| `Released` | The host has finished using the backing. A target completion after stop can increase `Written` up to this point. |
+| `Released` | The host has finished using the backing. The final `Written` includes payload bytes already credited at the shutdown request, plus any payload bytes later credited to the SEND outstanding at that point. A header-only SEND contributes zero. |
 | `Done && Released` | Call `receipt.Return()` once to free the record slot and its original reservation. |
 
 `OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return other completed receipts and previously taken messages. A draft borrowed before stop stays writable until `draft.Abort()` or `draft.Commit(n)` succeeds. If you commit it after stop, return the sealed record. `HandleError` receives the initiating error even if the callback calls `Framed.Abort`. Peer acknowledgment requires an application protocol.
