@@ -67,3 +67,70 @@ func TestNativePumpServicesNeighborsUnderPressure(t *testing.T) {
 		t.Fatal("service fixture did not retire")
 	}
 }
+
+// Mask all ordinary contexts except the ones the next pump may consume.
+// The held contexts return when this subtest finishes.
+func leavePumpContexts(t *testing.T, b *Backend, free int) {
+	t.Helper()
+	for range free {
+		slot := b.ring.ExtSQE()
+		if slot == nil {
+			t.Fatal("insufficient ordinary contexts for pump fixture")
+		}
+		defer b.ring.PutExtSQE(slot)
+	}
+	holdSpareContexts(t, b)
+}
+
+func TestNativePumpSendAdmission(t *testing.T) {
+	for free, name := range []string{"no context", "one context", "two contexts"} {
+		t.Run(name, func(t *testing.T) {
+			h := newNativeWireHarnessMode(t, false, false, func(rt *Runtime) {
+				// Leave the initial receive for the same sweep as the queued send.
+				rt.recvStarter = func(Conn) error { return ErrWouldBlock }
+			})
+			rt, f := h.rt, h.rt.opts.Framed
+			e := f.conns[0].endpoint
+			conn := e.owner.lookup(e).admission.Conn
+			received := 0
+			f.options.OnChunk = func(Endpoint, InputChunk) { received++ }
+			queueNativeByte(t, f, e)
+			rt.recvStarter = nil
+
+			t.Run("limited pool", func(t *testing.T) {
+				leavePumpContexts(t, rt.backend, free)
+				var wantErr error
+				if free == 0 {
+					wantErr = ErrWouldBlock
+				}
+				if err := rt.Poll(); err != wantErr {
+					t.Fatalf("Poll = %v, want %v", err, wantErr)
+				}
+				checkIssued := func() {
+					t.Helper()
+					w := rt.snapshotWorld()
+					reading, sending := rt.isReading(conn), hasConn(w.SendConns, conn)
+					if reading != (free >= 1) || sending != (free >= 2) || h.finished != 0 {
+						t.Fatalf("free=%d: reading=%t sending=%t settled=%d", free, reading, sending, h.finished)
+					}
+				}
+				checkIssued()
+				if free == 1 {
+					// A completed receive returns the only context. Its rearm can
+					// take that context again while the same send stays queued.
+					for round := 1; round <= 2; round++ {
+						if n, err := h.peer.Write([]byte{0}); err != nil || n != 1 {
+							t.Fatalf("write empty frame = %d, %v", n, err)
+						}
+						pollNativeUntil(t, rt, func() bool { return received >= round })
+						checkIssued()
+					}
+				}
+			})
+			pollNativeUntil(t, rt, func() bool { return h.finished == 1 })
+			if h.err != nil {
+				t.Fatal(h.err)
+			}
+		})
+	}
+}

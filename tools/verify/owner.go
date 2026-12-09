@@ -266,6 +266,10 @@ theorem pump_body_correct : pumpCode = Pump.checked := by rfl
 theorem receipt_stop : Pump.receiptStopTrace pumpCode = [.decode,.send,.progress] := by decide
 theorem pump_paths (sem : Pump.Semantics σ) (s : σ) :
     Pump.run sem s pumpCode = Pump.run sem s Pump.checked := by rw [pump_body_correct]
+theorem pump_send_window (rounds : List Pump.Admission.Round) (budget : Nat) :
+    Pump.Admission.canMiss pumpCode rounds budget ↔
+      Pump.Admission.capacitySum rounds ≤ budget ∧ ∀ r ∈ rounds, r.capacity ≤ r.ahead :=
+  Pump.Admission.window_miss_iff pumpCode pump_body_correct rounds budget
 theorem stopped_write_retires : Execution.stoppedReplay program false && Execution.stoppedReplay program true := by decide
 theorem live_receipt_reuse : Execution.liveReuseReplay program = true := by decide
 theorem admitted_prefix {o cap ctl inputs spans sibling i borrowed n h closed ep w}
@@ -292,6 +296,7 @@ theorem rearm_pool (m out : RecordPool.Slots) (w : Custody.Heap) (e : Endpoint) 
 #print axioms schedule_from_init
 #print axioms selected_survives
 #print axioms pump_paths
+#print axioms pump_send_window
 #print axioms stopped_write_retires
 #print axioms live_receipt_reuse
 #print axioms admitted_prefix

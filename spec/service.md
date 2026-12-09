@@ -22,6 +22,10 @@ For the fixed native stream profile, let `N` be the resident capacity, `R` the n
 
 A buffered neighbor can use its full decode quantum, and a refused receive can remain pending, while later residents still get a visit. Admission to a contended submission queue (SQ) requires a slot to become available to that request. Count table probes, nested close scans, guard-triggered aborts, timers and application callbacks wherever they run. The visit bounds follow the Go loops. The lifetime model takes owner service as a premise. [Service regression](../service_internal_test.go) · [Route lookup and deletion](../proofs/README.md#completion-routes-at-close)
 
+The stream pump visits resident slots in increasing order and tries each receive before the queued send. Consider an uninterrupted sweep with a queue head that stays eligible and needs a nonempty SEND. Assume ordinary request contexts are the only limit and only the pump's receives and sends draw from that pool during the sweep. The send is posted exactly when the free contexts at the start outnumber the eligible requests ahead of it. Count both directions at earlier residents and the target's own eligible receive. For zero-based slot `i`, `2(i + 1)` free contexts suffice for every readiness pattern. When both directions are ready at every slot through `i`, all those contexts are needed. [Admission proof](../proofs/Urex/PumpAdmission.lean)
+
+Even one resident can keep rearming its receive while its send stays queued if each sweep has just one free context. With two free contexts and no competing resident, both directions can submit in the same sweep. [Native regression](../service_internal_test.go)
+
 ### Datagram hosts and protocol drivers
 
 An open datagram host can submit one receive or read-readiness wait per visit. These operations alternate on one request context owned by the host. A receive needs an available input slot and space in the shared submission queue, even when all ordinary request contexts are in use. A quiet socket can keep its receive armed while another host receives a packet. [Receive service](../datagram_runtime.go)

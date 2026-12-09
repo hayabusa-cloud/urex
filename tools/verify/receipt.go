@@ -297,6 +297,7 @@ func receiptSource(root string, hashes map[string]string) (receiptProgram, error
 func (p receiptProgram) lean() string {
 	return fmt.Sprintf(`import Urex.RecordPool
 import Urex.Receive
+import Urex.PumpAdmission
 import Urex.DecoderEndpoints
 import Urex.DecoderMetadata
 import Urex.ChunkLoans
