@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,15 +29,17 @@ func streamFixture(t *testing.T, o urex.ByteStreamOptions, h urex.Handler) (*ure
 
 func streamPolicyFixture(t *testing.T, o urex.ByteStreamOptions, h urex.Handler) (*urex.Runtime, *urex.ByteStream, *urex.Policy[int]) {
 	t.Helper()
-	o.Residents, o.Blocks, o.Records = 1, 8, 8
+	residents := max(1, o.Residents)
+	o.Residents, o.Blocks, o.Records = residents, 8, 8
 	s, err := urex.NewByteStream(o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1, Inbound: 1, Outbound: 1,
-		Reservations: 32, ControlReservations: 1,
-		Budget:         urex.Resources{Bytes: 16 * 8192, Blocks: 16, Records: 8, Spans: 24, Requests: 4, Receipts: 8, Waiters: 8},
-		ControlReserve: urex.Resources{Requests: 2}})
+	p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: residents, Inbound: residents, Outbound: residents,
+		Reservations: 32 * residents, ControlReservations: residents,
+		Budget: urex.Resources{Bytes: 16 * 8192 * residents, Blocks: 16 * residents, Records: 8 * residents,
+			Spans: 24 * residents, Requests: 4 * residents, Receipts: 8 * residents, Waiters: 8 * residents},
+		ControlReserve: urex.Resources{Requests: 2 * residents}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,6 +59,130 @@ func streamPolicyFixture(t *testing.T, o urex.ByteStreamOptions, h urex.Handler)
 		t.Fatal(err)
 	}
 	return rt, s, p
+}
+
+func TestByteStreamQuietReadCapacity(t *testing.T) {
+	for _, capacity := range []int{3, 4, 5} {
+		t.Run(strconv.Itoa(capacity)+"-contexts", func(t *testing.T) {
+			var peers [4]net.Conn
+			var endpoints []urex.Endpoint
+			rt, stream := streamFixture(t, urex.ByteStreamOptions{Residents: len(peers),
+				OnOpen: func(e urex.Endpoint, _ urex.Admission) { endpoints = append(endpoints, e) },
+			}, urex.NoopHandler{})
+			addr := attachRuntimeListener(t, rt)
+			ring := rt.Ring()
+			var held []*uring.ExtSQE
+			t.Cleanup(func() {
+				for _, slot := range held {
+					ring.PutExtSQE(slot)
+				}
+			})
+			for i := range peers {
+				if i == 2 {
+					// The first two peers have pending reads. Make the last two
+					// wait for their first read until the output is also queued.
+					for slot := ring.ExtSQE(); slot != nil; slot = ring.ExtSQE() {
+						held = append(held, slot)
+					}
+				}
+				peer, err := net.DialTimeout("tcp4", addr, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				peers[i] = peer
+				t.Cleanup(func() { _ = peer.Close() })
+				pollLifetimeUntil(t, rt, func() bool { return len(endpoints) == i+1 })
+			}
+
+			queue := func(e urex.Endpoint, payload string) urex.Receipt {
+				t.Helper()
+				draft, err := stream.Borrow(e, len(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				copy(draft.Bytes(0), payload)
+				record, err := draft.Commit(len(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				receipt, err := stream.TrySend(e, record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return receipt
+			}
+			first := queue(endpoints[0], "a")
+			empty := queue(endpoints[0], "")
+			tail := queue(endpoints[0], "b")
+			other := queue(endpoints[1], "c")
+			free := capacity - 2
+			if len(held) < free {
+				t.Fatalf("held %d ordinary contexts, need %d", len(held), free)
+			}
+			for _, slot := range held[:free] {
+				ring.PutExtSQE(slot)
+			}
+			held = held[free:]
+
+			poll := func(want error) {
+				t.Helper()
+				if err := rt.Poll(); err != want {
+					t.Fatalf("Poll = %v, want %v", err, want)
+				}
+			}
+			check := func(r urex.Receipt, want urex.SendResult) {
+				t.Helper()
+				if got, ok := r.Observe(); !ok || got != want {
+					t.Fatalf("receipt = %+v, present=%t, want %+v", got, ok, want)
+				}
+			}
+			one := urex.SendResult{Done: true, Released: true, Written: 1}
+			poll(nil)
+			// Reap all opening SENDs together on the empty record's visit.
+			waitForQueuedCQEs(t, ring, min(free, 2))
+			poll(nil)
+			check(first, one)
+			check(empty, urex.SendResult{Done: true, Released: true})
+			check(tail, urex.SendResult{})
+			if capacity == 3 {
+				// The second peer posted its SEND on the empty record's visit.
+				check(other, urex.SendResult{})
+				waitForQueuedCQEs(t, ring, 1)
+			}
+			if capacity == 4 {
+				// Both free contexts went to quiet reads. Another owner turn
+				// leaves the byte queued until a reader gives up its context.
+				poll(urex.ErrWouldBlock)
+				poll(urex.ErrWouldBlock)
+				check(tail, urex.SendResult{})
+				if err := peers[3].(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				poll(nil)
+			}
+			check(other, one)
+			pollLifetimeUntil(t, rt, func() bool {
+				result, _ := tail.Observe()
+				return result.Released
+			})
+			check(tail, one)
+			for _, r := range []urex.Receipt{first, empty, tail, other} {
+				if err := r.Return(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, want := range []string{"ab", "c"} {
+				if err := peers[i].SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				wire := make([]byte, len(want))
+				if _, err := io.ReadFull(peers[i], wire); err != nil || string(wire) != want {
+					t.Fatalf("peer %d read %q, err=%v, want %q", i, wire, err, want)
+				}
+			}
+		})
+	}
 }
 
 func TestEmptyReceiptShutdownCut(t *testing.T) {

@@ -30,6 +30,10 @@ For a queued Framed record, count the sweeps in which its head can post a SEND. 
 
 An empty `ByteStream` record settles on its next eligible visit, even with zero free request contexts. Its successor first becomes eligible for service on a later visit. If a byte follows the empty record, a context available only on the first visit leaves the byte queued. A context available on the second visit lets the pump submit it. [Stream pump](../native_runtime.go) · [Receipt tests](../service_internal_test.go)
 
+For a finite batch of accepted writes on `N` open byte streams with quiet inputs, `N + 1` ordinary request contexts available to those streams suffice to settle every receipt. Each stream can hold one pending read. The bound assumes continued polling, available SQ entries, eligible writes and eventual positive progress on each submitted SEND. If all `N` contexts already hold quiet reads, even one queued byte can wait indefinitely.
+
+Below that bound, a larger pool can change which write gets through. In the four-peer test, three contexts let the second stream's SEND return a context just as the first stream reaches its final byte. Four contexts let the owner reap both opening SENDs together. On that visit it retires the first stream's empty record and posts two quiet reads. Its final byte then waits until a peer half-closes. Five contexts leave room for that byte while all four reads are pending. [Four-peer regression](../byte_stream_test.go)
+
 ### Datagram hosts and protocol drivers
 
 An open datagram host can submit one receive or read-readiness wait per visit. These operations alternate on one request context owned by the host. A receive needs an available input slot and space in the shared submission queue, even when all ordinary request contexts are in use. A quiet socket can keep its receive armed while another host receives a packet. [Receive service](../datagram_runtime.go)
