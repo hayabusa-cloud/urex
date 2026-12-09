@@ -8,6 +8,7 @@ package urex
 
 import (
 	"context"
+	"strconv"
 	"testing"
 )
 
@@ -130,6 +131,80 @@ func TestNativePumpSendAdmission(t *testing.T) {
 			pollNativeUntil(t, rt, func() bool { return h.finished == 1 })
 			if h.err != nil {
 				t.Fatal(h.err)
+			}
+		})
+	}
+}
+
+func TestFramedReceiptServiceWindow(t *testing.T) {
+	for _, tc := range []struct {
+		length int
+		slices []int32
+	}{
+		{0, []int32{1}},
+		{1, []int32{1, 1}},
+		{8192, []int32{3, 8192}},
+		{8193, []int32{3, 8192, 1}},
+		{16384, []int32{3, 8192, 8192}},
+	} {
+		t.Run(strconv.Itoa(tc.length), func(t *testing.T) {
+			h := newNativeWireHarnessMode(t, false, false, func(rt *Runtime) {
+				rt.recvStarter = func(Conn) error { return ErrWouldBlock }
+			})
+			rt, f := h.rt, h.rt.opts.Framed
+			c := &f.conns[0]
+			if err := f.End(c.endpoint, Input); err != nil {
+				t.Fatal(err)
+			}
+			rt.recvStarter = nil
+			f.options.OnReceipt = nil
+			// Always reserve two blocks. Only the committed prefix needs service.
+			d, err := f.Borrow(c.endpoint, 16384)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := d.Commit(tc.length)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := f.TrySend(c.endpoint, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := &c.records[receipt.accepted.slot]
+			leavePumpContexts(t, rt.backend, 1)
+			offset := 0
+			for i, want := range tc.slices {
+				t.Run("refuse-at-"+strconv.Itoa(offset), func(t *testing.T) {
+					holdSpareContexts(t, rt.backend)
+					if err := rt.Poll(); err != ErrWouldBlock || head.host || head.offset != offset {
+						t.Fatalf("refused sweep: Poll=%v host=%t offset=%d, want %d", err, head.host, head.offset, offset)
+					}
+				})
+				if err := rt.Poll(); err != nil || !head.host {
+					t.Fatalf("admission at %d: Poll=%v host=%t", offset, err, head.host)
+				}
+				for _, cqe := range collectControlCQEs(t, rt.backend, 1) {
+					// Even a completed final SEND needs owner dispatch to settle its receipt.
+					if result, ok := receipt.Observe(); !ok || result != (SendResult{}) {
+						t.Errorf("before dispatch at %d: receipt=%+v present=%t", offset, result, ok)
+					}
+					rt.handleExtCQE(t.Context(), &cqe)
+					if cqe.Res != want {
+						t.Fatalf("SEND at %d completed %d bytes, want %d", offset, cqe.Res, want)
+					}
+				}
+				offset += int(want)
+				expected := SendResult{}
+				if i+1 == len(tc.slices) {
+					expected = SendResult{Done: true, Released: true, Written: tc.length}
+				}
+				if result, ok := receipt.Observe(); !ok || result != expected || head.offset != offset {
+					t.Fatalf("after %d bytes: receipt=%+v present=%t offset=%d, want %+v", offset, result, ok, head.offset, expected)
+				}
+			}
+			if err := receipt.Return(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

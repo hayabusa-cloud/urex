@@ -26,6 +26,8 @@ The stream pump visits resident slots in increasing order and tries each receive
 
 Even one resident can keep rearming its receive while its send stays queued if each sweep has just one free context. With two free contexts and no competing resident, both directions can submit in the same sweep. [Native regression](../service_internal_test.go)
 
+For a queued Framed record, count the sweeps in which its head can post a SEND. If the host completes each posted slice in full and the owner dispatches that completion before the next sweep, a fresh head needs one opportunity for the header and one per committed 8 KiB payload block. An empty frame needs one. A payload of 8,192 bytes needs two, and 8,193 bytes needs three. The final dispatch settles the local receipt. A short positive completion leaves the rest of its slice for another opportunity. [Receipt service proof](../proofs/Urex/ReceiptService.lean)
+
 ### Datagram hosts and protocol drivers
 
 An open datagram host can submit one receive or read-readiness wait per visit. These operations alternate on one request context owned by the host. A receive needs an available input slot and space in the shared submission queue, even when all ordinary request contexts are in use. A quiet socket can keep its receive armed while another host receives a packet. [Receive service](../datagram_runtime.go)

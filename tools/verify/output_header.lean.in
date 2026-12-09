@@ -41,6 +41,21 @@ theorem committed_header (k : Nat) (legal : k ≤ 16384) : compact k = some (hea
   change (if k ≤ wireLimit ∧ k ≤ mediumLimit ∧ (header k).length ≤ headerCapacity then some (header k) else none) = _
   exact ite_eq_left ⟨wireFits, lengthFits, room⟩
 
+/-- Count from the header encoded for the committed length, including an empty frame.
+    Each qualifying sweep's SEND completes in full by the next observation. -/
+theorem queued_receipt_window {n : Nat} (legal : n ≤ 16384) {bytes : List UInt8}
+    (encoded : compact n = some bytes) (rounds : List Pump.Admission.Round) :
+    Service.serve Receipt.Source.pumpCode bytes.length n 0 rounds = bytes.length+n ↔
+      1 + blocks n ≤ Service.opportunities rounds := by
+  rw [committed_header n legal] at encoded
+  cases encoded
+  have nonempty : 0 < (header n).length := by
+    rw [header_length, width]
+    split <;> decide
+  simpa [Service.pieces, nonempty] using
+    Service.window_iff _ Receipt.Source.pump_body_correct legal
+      (Nat.zero_le ((header n).length+n)) rounds
+
 /-- Commit can write each encoded byte. Returning an owned draft, record
     or released receipt can clear its entire row, including that header. -/
 theorem commit_write (p : OutputMemory.Arrays o recordShape) (s : State) (row : i < o.records)
@@ -87,6 +102,7 @@ theorem selected_prefix (ok : Accounted o s) (fifo : SendQueue.History o.records
   exact ⟨sealed,committed_header k (Nat.le_trans within legal),binding,by rw [held]; rfl,balance,free,queue⟩
 
 #print axioms committed_header
+#print axioms queued_receipt_window
 #print axioms metadata_write
 #print axioms commit_write
 #print axioms return_write
