@@ -186,6 +186,7 @@ run_cmd do
     `Urex.Receipt.Execution.refused_bookings, `Urex.Receipt.Execution.stop_revokes,
     `Urex.Receipt.Execution.remains_closed,
     `Urex.Receipt.Execution.borrow_view, `Urex.Receipt.Execution.refused_borrow, `Urex.Receipt.Execution.end_output_cut,
+    `Urex.Receipt.Execution.shutdown_trace, `Urex.Receipt.Execution.output_after_shutdown_request,
     `Urex.Receipt.Execution.lookup_order_observable,
     `Urex.Receipt.RecordPool.prepare, `Urex.Receipt.RecordPool.take_valid, `Urex.Receipt.RecordPool.put_valid,
     `Urex.Receipt.RecordPool.output_head_skips_message]

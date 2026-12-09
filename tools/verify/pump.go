@@ -6,7 +6,6 @@ package main
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"strings"
 )
@@ -71,8 +70,6 @@ func stoppingBreak(stmt ast.Stmt) (string, error) {
 	return callbackOperand(&g.Cond, test, "stopping", "false", "false")
 }
 
-const outputEndGuard = "c.outputEnd && !c.outputDone && c.head < 0 && e.owner.slots[e.slot].life.live()"
-
 // Work backwards with explicit continuations. A Go continue discards the
 // continuation of this endpoint iteration. Local names share branch tails.
 func (p *pumpBody) block(stmts []ast.Stmt, next string) (string, error) {
@@ -83,12 +80,6 @@ func (p *pumpBody) block(stmts []ast.Stmt, next string) (string, error) {
 			g, err := pumpGuard(v.Cond)
 			if err != nil {
 				return "", err
-			}
-			if test := syntax(v.Cond); test == outputEndGuard || test == outputEndGuard+" && !f.runtime.isStopping()" {
-				v.Cond, err = parser.ParseExpr(outputEndGuard + " && !f.runtime.isStopping()")
-				if err != nil {
-					return "", err
-				}
 			}
 			yes, err := p.block(v.Body.List, next)
 			if err != nil {
@@ -112,12 +103,6 @@ func (p *pumpBody) block(stmts []ast.Stmt, next string) (string, error) {
 				case "_, pending := f.runtime.pendingConns[conn]":
 				case "err := f.runtime.startRecv(conn)":
 					action = "recv"
-					// g already contains the actual guard. Normalize this site
-					// for the separate digest of the surrounding declaration.
-					if c, ok := v.Cond.(*ast.BinaryExpr); ok && c.Op == token.NEQ && syntax(c.X) == "err" &&
-						(syntax(c.Y) == "ErrWouldBlock" || syntax(c.Y) == "nil") {
-						c.Y = ast.NewIdent("ErrWouldBlock")
-					}
 				case "err := f.send(c)":
 					action = "send"
 				case "errno := zcall.Shutdown(uintptr(int32(conn)), zcall.SHUT_WR)":
@@ -128,6 +113,9 @@ func (p *pumpBody) block(stmts []ast.Stmt, next string) (string, error) {
 			} else if syntax(v.Cond) == "f.decode(c)" {
 				action = "decode"
 			}
+			// Lean checks the guard and action above. The declaration digest
+			// still covers the surrounding bindings, calls and branch bodies.
+			v.Cond = ast.NewIdent("pumpGuard")
 			if action != "" {
 				body = "(.act ." + action + " " + body + ")"
 			}

@@ -236,6 +236,10 @@ func (f *Framed) lookup(e Endpoint) *framedConn {
 	return c
 }
 
+func (f *Framed) outputClosed(e Endpoint, c *framedConn) bool {
+	return c == nil || c.outputEnd || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live()
+}
+
 // Draft grants exclusive mutable access to at most two provider blocks. End
 // all byte borrows before Commit or Abort; copies do not duplicate authority.
 type Draft struct {
@@ -247,9 +251,10 @@ type Draft struct {
 
 // Borrow charges the full backing and receipt capacity before lending storage.
 // ErrWouldBlock transfers nothing. A zero-size draft represents an empty frame.
+// Once the runtime receives a shutdown request, Borrow returns ErrClosed.
 func (f *Framed) Borrow(e Endpoint, size int) (Draft, error) {
 	c := f.lookup(e)
-	if c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live() {
+	if f.outputClosed(e, c) {
 		return Draft{}, ErrClosed
 	}
 	if size < 0 || size > f.options.MaxMessage {
@@ -438,7 +443,7 @@ func (f *Framed) TrySend(e Endpoint, record Record) (Receipt, error) {
 		return Receipt{}, ErrInvalidParam
 	}
 	c, r := d.lookup(frameSealed)
-	if r == nil || c.outputEnd || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live() {
+	if f.outputClosed(e, c) {
 		return Receipt{}, ErrClosed
 	}
 	conn := e.owner.slots[e.slot].admission.Conn

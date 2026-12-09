@@ -122,9 +122,8 @@ func outboundCapacity(decls map[string]ast.Node) (string, string, error) {
 func connectFailureSource(decls map[string]ast.Node) (string, error) {
 	complete, routed := decls["*Runtime.onConnect"].(*ast.FuncDecl)
 	fn, ok := decls["*Runtime.finishConnIO"].(*ast.FuncDecl)
-	send, sends := decls["*Framed.TrySend"].(*ast.FuncDecl)
 	take, takes := decls["Inbox.Take"].(*ast.FuncDecl)
-	if !routed || !ok || !sends || !takes || len(fn.Body.List) != 3 {
+	if !routed || !ok || !takes || len(fn.Body.List) != 3 {
 		return "", fmt.Errorf("missing failed-connect dispatch or public observation")
 	}
 	call, err := receiveCall(complete, "r.failConnect", 3)
@@ -172,20 +171,6 @@ func connectFailureSource(decls map[string]ast.Node) (string, error) {
 	}
 	closeCall.Body.List = nil
 
-	// Specialize the source guards to the original sealed record and empty
-	// inbox on an otherwise healthy runtime. Digests keep their early returns
-	// ahead of queue transfer or delivery.
-	guard, err := receiveSite(send, func(s *ast.IfStmt) bool {
-		return len(s.Body.List) == 1 && syntax(s.Body.List[0]) == "return Receipt{}, ErrClosed"
-	})
-	if err != nil {
-		return "", err
-	}
-	const otherStops = "r == nil || c.outputEnd || f.runtime.isStopping()"
-	disabled, err := callbackOperand(&guard.Cond, otherStops+" || !e.owner.slots[e.slot].life.live()", "_revoked", otherStops, "false")
-	if err != nil {
-		return "", err
-	}
 	stored, err := receiveSite(take, func(s *ast.IfStmt) bool { return syntax(s.Cond) == "c.inputErr != nil" })
 	if err != nil || len(stored.Body.List) != 1 {
 		return "", fmt.Errorf("missing first stored inbox error")
@@ -198,5 +183,5 @@ func connectFailureSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(connectFailureProof, hostCause, arguments, actions, disabled, cause, refund, denies, skip, report), nil
+	return fmt.Sprintf(connectFailureProof, hostCause, arguments, actions, cause, refund, denies, skip, report), nil
 }

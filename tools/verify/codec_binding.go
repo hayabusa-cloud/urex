@@ -252,8 +252,12 @@ func compiledCodec(root string, roots, hashes map[string]string, modfile string)
 	if f, ok := dataField.(*types.Var); !ok || !types.Identical(f.Type().Underlying(), types.NewArray(types.Typ[types.Byte], 8192)) {
 		return codecInput{}, fmt.Errorf("unsupported physical input block")
 	}
-	// Each errors.New evaluation returns a distinct non-nil error. Framer's
-	// retry sentinel holds the iox value from initialization.
+	// Refusing a record must return a non-nil error: callers transfer ownership
+	// on nil. The text of a fresh errors.New value does not affect its identity.
+	if !owner.initializedBy("ErrClosed", "errors", "New", true) {
+		return codecInput{}, fmt.Errorf("unsupported urex.ErrClosed initializer: expected a fresh errors.New value")
+	}
+	// Framer's retry sentinel holds the iox value from initialization.
 	if !codec.initializedBy("ErrMore", ioxPath, "ErrMore", false) ||
 		!codec.initializedBy("ErrTooLong", "errors", "New", true) ||
 		!outcomes.initializedBy("ErrMore", "errors", "New", true) {
@@ -422,10 +426,7 @@ func (c *checkedPackage) initializedBy(name, path, source string, fresh bool) bo
 // Check direct writes, including init functions, before relying on sentinel
 // initializers. An address escaping to another package is already a refusal.
 func (c *checkedPackage) sentinelWrites() error {
-	target := func(e ast.Expr) bool {
-		if e == nil {
-			return false
-		}
+	sentinel := func(e ast.Expr) types.Object {
 		var id *ast.Ident
 		switch x := ast.Unparen(e).(type) {
 		case *ast.Ident:
@@ -433,26 +434,33 @@ func (c *checkedPackage) sentinelWrites() error {
 		case *ast.SelectorExpr:
 			id = x.Sel
 		default:
-			return false
+			return nil
 		}
 		obj := c.info.Uses[id]
-		return named(obj, framerPath, "ErrTooLong") || named(obj, framerPath, "ErrMore") || named(obj, ioxPath, "ErrMore") || named(obj, "io", "ErrUnexpectedEOF")
+		if named(obj, urexPath, "ErrClosed") || named(obj, framerPath, "ErrTooLong") ||
+			named(obj, framerPath, "ErrMore") || named(obj, ioxPath, "ErrMore") || named(obj, "io", "ErrUnexpectedEOF") {
+			return obj
+		}
+		return nil
 	}
 	for _, f := range c.files {
-		var changed bool
-		ast.Inspect(f, func(n ast.Node) bool {
+		for n := range ast.Preorder(f) {
+			var targets []ast.Expr
 			switch s := n.(type) {
 			case *ast.AssignStmt:
-				changed = changed || slices.ContainsFunc(s.Lhs, target)
+				targets = s.Lhs
 			case *ast.RangeStmt:
-				changed = changed || target(s.Key) || target(s.Value)
+				targets = []ast.Expr{s.Key, s.Value}
 			case *ast.UnaryExpr:
-				changed = changed || (s.Op == token.AND && target(s.X))
+				if s.Op == token.AND {
+					targets = []ast.Expr{s.X}
+				}
 			}
-			return !changed
-		})
-		if changed {
-			return fmt.Errorf("decoder sentinel reassigned or addressed in %s", c.pkg.Path())
+			for _, target := range targets {
+				if obj := sentinel(target); obj != nil {
+					return fmt.Errorf("%s.%s reassigned or addressed in %s", obj.Pkg().Name(), obj.Name(), c.pkg.Path())
+				}
+			}
 		}
 	}
 	return nil

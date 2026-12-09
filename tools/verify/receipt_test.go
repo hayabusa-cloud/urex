@@ -15,16 +15,32 @@ import (
 
 func TestControlProgram(t *testing.T) {
 	imports := "import Init\n"
-	target := "\nnamespace Control\ntheorem held : True := by\n  exact\n\n    True.intro\ndef unused : Nat := 0\nend Control\n"
-	later := "\nnamespace Later\ntheorem last : True := by trivial\nend Later\n"
+	proof := "\nnamespace Control\ntheorem held : True := by\n  exact\n\n    True.intro\n"
+	target := proof + "def unused : Nat := 0\nend Control\n"
+	lastProof := "\nnamespace Later\ntheorem last : True := by trivial\n"
+	later := lastProof + "end Later\n"
 	sections := []string{imports, target, later}
-	program, first, last := controlProgram(sections, "held")
-	if program != imports+target || first != 4 || last != 7 {
-		t.Fatalf("expected the complete Control section and theorem lines 4–7, got %q, %d–%d", program, first, last)
-	}
-	program, first, last = controlProgram(sections, "last")
-	if program != imports+target+later || first != 12 || last != 12 {
-		t.Fatalf("expected the complete Later section and theorem line 12, got %q, %d–%d", program, first, last)
+	changed := "import Init\ndef added := 1\n"
+	withHelper := "\nnamespace Control\ntheorem held : True := helper\nwhere\n  helper : True := True.intro\nend Control\n"
+	for _, tc := range []struct {
+		name, verdict string
+		sections      []string
+		want          string
+		first, last   int
+	}{
+		{"multiline target", "held", sections, "import ReceiptPart1\n" + proof, 4, 7},
+		{"single-line target", "last", sections, "import ReceiptPart2\n" + later, 4, 4},
+		{"earlier change", "last", []string{changed, target, later}, changed + target + later, 13, 13},
+		{"changed target", "held", []string{imports, strings.ReplaceAll(target, "True", "False"), later},
+			"import ReceiptPart1\n" + strings.ReplaceAll(proof, "True", "False"), 4, 7},
+		{"where continuation", "held", []string{imports, withHelper, later}, "import ReceiptPart1\n" + withHelper, 4, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			program, first, last := controlProgram(sections, tc.sections, tc.verdict)
+			if program != tc.want || first != tc.first || last != tc.last {
+				t.Fatalf("got %q at %d–%d, want %q at %d–%d", program, first, last, tc.want, tc.first, tc.last)
+			}
+		})
 	}
 }
 

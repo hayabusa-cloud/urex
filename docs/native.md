@@ -29,9 +29,11 @@ func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (ure
 }
 ```
 
-`Borrow` returning `ErrWouldBlock` acquires nothing. `TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+`Borrow` returning `ErrWouldBlock` acquires nothing. Once a callback requests runtime shutdown, new borrows on every endpoint return `ErrClosed`, including empty drafts. If you seal a draft you already hold, `TrySend` returns `ErrClosed` and you still own the record.
 
-The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
+`TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+
+The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. A runtime shutdown request ends further send submissions, including retries of an unwritten suffix. An already submitted range can still reach the peer. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
 
 | `receipt.Observe()` | What the caller can do |
 |---|---|

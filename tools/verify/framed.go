@@ -27,7 +27,7 @@ type framedProgram struct {
 	block       int
 	recheck     bool
 	charge      [7][2]int
-	borrowGuard string
+	outputGuard string
 	receive     string
 	packing     string
 	loans       string
@@ -47,25 +47,25 @@ type framedProgram struct {
 	owner       ownerProgram
 }
 
-// Extract the first return after lookup. Only an eligible caller reaches the
-// size check, capacity observation or reservation code covered by the digest.
-func borrowRefusal(fn *ast.FuncDecl) (string, error) {
-	if len(fn.Body.List) < 2 || syntax(fn.Body.List[0]) != "c := f.lookup(e)" {
-		return "", fmt.Errorf("missing initial framed lookup in Borrow")
+// Borrow and TrySend both test this predicate after their respective lookups.
+// The caller digests cover the arguments and the position of each early return.
+func outputRefusal(fn *ast.FuncDecl) (string, error) {
+	if len(fn.Body.List) != 1 {
+		return "", fmt.Errorf("expected a single return in Framed.outputClosed")
 	}
-	guard, ok := fn.Body.List[1].(*ast.IfStmt)
-	if !ok || guard.Init != nil || guard.Else != nil || len(guard.Body.List) != 1 ||
-		syntax(guard.Body.List[0]) != "return Draft{}, ErrClosed" {
-		return "", fmt.Errorf("missing initial ErrClosed return in Borrow")
+	ret, ok := fn.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return "", fmt.Errorf("missing closure predicate in Framed.outputClosed")
 	}
-	code, err := lowerGuard(guard.Cond, map[string]string{
-		"c == nil": "stale", "c.outputEnd": "outputEnd", "e.owner.slots[e.slot].life.live()": "live",
+	code, err := lowerGuard(ret.Results[0], map[string]string{
+		"c == nil": "stale", "c.outputEnd": "outputEnd", "f.runtime.isStopping()": "stopping",
+		"e.owner.slots[e.slot].life.live()": "live",
 	})
 	if err != nil {
 		return "", err
 	}
-	guard.Cond, err = parser.ParseExpr("c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live()")
-	return code, err
+	ret.Results[0] = ast.NewIdent("outputGuard")
+	return code, nil
 }
 
 // Read the ordinary record charge as seven affine functions of the number
@@ -194,7 +194,11 @@ func framedSource(root string, hashes map[string]string) (framedProgram, error) 
 	if guards != 1 {
 		return p, fmt.Errorf("unrecognized deferred finalizer claim test")
 	}
-	p.borrowGuard, err = borrowRefusal(borrow)
+	closed, ok := decls["*Framed.outputClosed"].(*ast.FuncDecl)
+	if !ok {
+		return p, fmt.Errorf("missing Framed.outputClosed")
+	}
+	p.outputGuard, err = outputRefusal(closed)
 	if err != nil {
 		return p, err
 	}
@@ -296,18 +300,18 @@ def deferredClaimCheck : Bool := %t
 def bookedColumns : List (Nat × Nat) := [%s]
 theorem booking_certified : bookedColumns = Framed.ordinaryColumns := by decide
 
-def borrowGuard : Pump.Guard := %s
-theorem borrow_guard_refines (v : Option Execution.BorrowView) :
-    borrowGuard.evalM (Execution.BorrowView.read v) = some (Execution.BorrowView.closed v) := by
+def outputGuard : Pump.Guard := %s
+theorem output_guard_refines (v : Option Execution.BorrowView) :
+    outputGuard.evalM (Execution.BorrowView.read v) = some (Execution.BorrowView.closed v) := by
   cases v with
   | none => decide
-  | some v => rcases v with ⟨ended,live⟩; cases ended <;> cases live <;> decide
+  | some v => rcases v with ⟨ended,stopping,live⟩; cases ended <;> cases stopping <;> cases live <;> decide
 
 theorem borrow_refusal_stutters (i : Nat) (fd : Int) (s : Execution.World h n code) (e : Endpoint)
     (j size : Nat) (fresh present : Bool) (resident : s.life = .live → present = true)
-    (refused : borrowGuard.evalM (Execution.BorrowView.read (s.borrowView e present)) = some true) :
+    (refused : outputGuard.evalM (Execution.BorrowView.read (s.borrowView e present)) = some true) :
     Execution.tick program i fd s (.borrow j e size fresh) = s := by
-  rw [borrow_guard_refines,Execution.borrow_view s e present resident] at refused
+  rw [output_guard_refines,Execution.borrow_view s e present resident] at refused
   exact Execution.refused_borrow program i fd s e (by simpa using refused) j size fresh
 
 theorem issued_amount (blocks : Nat) : Framed.evalColumns bookedColumns blocks = Ledger.framedAmount blocks 8 := by
@@ -330,8 +334,8 @@ theorem routed_refines : Framed.RoutedReturns program := Framed.routed_returns p
 #print axioms routed_refines
 #print axioms posted_extent
 #print axioms finalizer_rechecks
-#print axioms borrow_guard_refines
+#print axioms output_guard_refines
 #print axioms borrow_refusal_stutters
 end Urex.Receipt.Source
-`, p.block, p.recheck, strings.Join(charge, ", "), p.borrowGuard)
+`, p.block, p.recheck, strings.Join(charge, ", "), p.outputGuard)
 }

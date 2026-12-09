@@ -359,8 +359,7 @@ end Urex.Receipt.Source
 `, p.observeFrom, p.returnPhase, p.refusal, p.reclaim, p.recordReject, p.debit)
 }
 
-// Each section closes all the namespaces it opens. Joining any prefix gives
-// Lean the same declarations and imports through the end of that section.
+// Each section closes its scopes and exports the declarations used by later sections.
 func receiptSections(p receiptProgram, f framedProgram, decoder string, codec codecInput) []string {
 	return []string{
 		p.lean(), p.claims.lean(), f.lean(), f.owner.lean(),
@@ -370,6 +369,21 @@ func receiptSections(p receiptProgram, f framedProgram, decoder string, codec co
 	}
 }
 
+func receiptImport(count int) string {
+	if count == 0 {
+		return ""
+	}
+	return fmt.Sprintf("import ReceiptPart%d\n", count)
+}
+
+// Resolve generated modules in this run's fresh directory, ahead of the project's imports.
+func runReceiptLean(proofs, out string, args ...string) ([]byte, []byte, int) {
+	const invoke = `export LEAN_PATH="$1${LEAN_PATH:+:$LEAN_PATH}"; shift; exec lean "$@"`
+	cmd := []string{"./run.sh", "lake", "env", "sh", "-c", invoke, "sh", out,
+		"-DwarningAsError=true", "-R", out}
+	return run(proofs, "sh", append(cmd, args...)...)
+}
+
 func checkReceipt(source, proofs, out string, hashes map[string]string, codec codecInput) {
 	p, err := receiptSource(source, hashes)
 	must(err)
@@ -377,12 +391,20 @@ func checkReceipt(source, proofs, out string, hashes map[string]string, codec co
 	must(err)
 	decoder, err := codecSource(codec.data)
 	must(err)
-	path := filepath.Join(out, "ReceiptSource.lean")
-	must(os.WriteFile(path, []byte(strings.Join(receiptSections(p, framed, decoder, codec), "")), 0600))
-	b, stderr, code := run(proofs, "sh", "./run.sh", "lake", "env", "lean", "-DwarningAsError=true", path)
-	must(os.WriteFile(filepath.Join(out, "receipt-lean.txt"), append(b, stderr...), 0600))
-	if code != 0 {
-		panic("receipt source certificate failed; see receipt-lean.txt")
+	sections := receiptSections(p, framed, decoder, codec)
+	must(os.WriteFile(filepath.Join(out, "ReceiptSource.lean"), []byte(strings.Join(sections, "")), 0600))
+	log, err := os.OpenFile(filepath.Join(out, "receipt-lean.txt"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	must(err)
+	defer log.Close()
+	for i, section := range sections {
+		base := filepath.Join(out, fmt.Sprintf("ReceiptPart%d", i+1))
+		must(os.WriteFile(base+".lean", []byte(receiptImport(i)+section), 0600))
+		stdout, stderr, code := runReceiptLean(proofs, out, "-o", base+".olean", base+".lean")
+		_, err := log.Write(append(stdout, stderr...))
+		must(err)
+		if code != 0 {
+			panic("receipt source certificate failed in " + filepath.Base(base) + "; see receipt-lean.txt")
+		}
 	}
-	checkReceiptControls(source, proofs, out, hashes, codec)
+	checkReceiptControls(source, proofs, out, hashes, codec, sections)
 }

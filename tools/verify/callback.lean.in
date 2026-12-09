@@ -21,6 +21,12 @@ def request : Bool := %s
 
 theorem request_cuts (retired : Bool) : stopping request retired = true := by cases retired <;> decide
 
+theorem shutdown_refuses_output (outputEnd live retired : Bool) :
+    Receipt.Source.outputGuard.evalM (Receipt.Execution.BorrowView.read
+      (some ⟨outputEnd,stopping request retired,live⟩)) = some true := by
+  rw [Receipt.Source.output_guard_refines, request_cuts]
+  simp [Receipt.Execution.BorrowView.closed]
+
 /-- For any eligible visiting order, both loop tests observe the current
     owner. Regrouping the same ordered visits across residents and decoder
     quanta therefore preserves the exact last state and delivered prefix. -/
@@ -141,6 +147,7 @@ theorem stream_origin (p : Nat) (ep : Endpoint) (gen : Nat → UInt64)
   simp [issue_correct,stream_capture,Receive.Source.streamView,Receive.Source.receive_capacity,
     Receive.Source.matched_fields,Receive.complete,Int.not_le.mpr positive,Receive.State.setEnd,Receive.Span.view]
 
+#print axioms shutdown_refuses_output
 #print axioms delivery_prefix
 #print axioms no_later_delivery
 #print axioms booked_loan

@@ -18,6 +18,9 @@ type receiptControl struct {
 	name, file, before, after, verdict string
 }
 
+const outputClosed = "c == nil || c.outputEnd || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live()"
+const outputEndGuard = "c.outputEnd && !c.outputDone && c.head < 0 && e.owner.slots[e.slot].life.live()"
+
 // Scope each replacement to fill6. Other operation encoders store several
 // of the same fields at textually identical assignments.
 const fill6Stores = `func (slot submitSlot) fill6(sqeCtx SQEContext, ioprio uint16, off uint64, addr uint64, n int, uflags uint32) {
@@ -51,7 +54,7 @@ const connectReturn = connectRevocation + `
 // Apply a typed change at a unique source site and send it through the same
 // recognizers and Lean checker as the candidate. The verifier also requires a
 // diagnostic on the intended theorem, so a missing import cannot pass a control.
-func checkReceiptControls(source, proofs, out string, hashes map[string]string, codec codecInput) {
+func checkReceiptControls(source, proofs, out string, hashes map[string]string, codec codecInput, candidate []string) {
 	controls := []receiptControl{
 		{"NotifyInsideGuard", "policy.go", "\t\t\treturn ErrPolicyGuard", "\t\t\tp.state.abort(e, ErrPolicyGuard)\n\t\t\treturn ErrPolicyGuard", "frontier_check_quiet"},
 		{"NotifyInsideSubmit", "runtime.go", "func (r *Runtime) submitSend(conn Conn) error {\n\tif err := r.policyEligibility(conn); err != nil {\n\t\treturn err",
@@ -105,7 +108,7 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"ConnectCloseReplacement", "runtime.go", connectReturn, strings.Replace(connectReturn, "r.sends[conn] != state", "false", 1), "connect_close_owner"},
 		{"ConnectRepeatCause", "runtime.go", connectReturn, strings.Replace(connectReturn, "HandleError(ctx, closeErr)", "HandleError(ctx, err)", 1), "connect_close_error"},
 		{"ConnectSilentClose", "runtime.go", connectReturn, strings.Replace(connectReturn, "r.handler.HandleError(ctx, closeErr)", "", 1), "connect_close_error"},
-		{"ConnectOfferAfterStop", "native.go", "r == nil || c.outputEnd || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live()", "r == nil || c.outputEnd || f.runtime.isStopping()", "connect_revoked"},
+		{"ConnectOfferAfterStop", "native.go", outputClosed, "c == nil || c.outputEnd || f.runtime.isStopping() && !e.owner.slots[e.slot].life.live()", "connect_revoked"},
 		{"ConnectInboxCause", "inbox.go", "return Message{}, c.inputErr", "return Message{}, ErrClosed", "connect_input"},
 		{"EraseSendToken", "uring/submit_state.go", "slot.sqe.userData = sqeCtx.Raw()", "slot.sqe.userData = 0", "send_token"},
 		{"PayloadOrdinal", "native_runtime.go", "c.blocks[r.blocks[block]][off%8192", "c.blocks[block][off%8192", "send_block"},
@@ -176,6 +179,8 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"PressureStopsPump", "native_runtime.go", "if err := f.runtime.startRecv(conn); err != ErrWouldBlock", "if err := f.runtime.startRecv(conn); err != nil", "pressure_serves_output"},
 		{"VisitAfterShutdown", "native_runtime.go", "if f.runtime.isStopping() {\n\t\t\tbreak", "if false {\n\t\t\tbreak", "scan_stop_correct"},
 		{"DeliverAfterShutdown", "native_runtime.go", "if f.runtime.isStopping() {\n\t\t\t\tbreak", "if false {\n\t\t\t\tbreak", "callback_stop_correct"},
+		{"SubmitAfterDecoderShutdown", "native_runtime.go", "if !e.owner.slots[e.slot].life.live() || f.runtime.isStopping() {",
+			"if !e.owner.slots[e.slot].life.live() {", "pump_body_correct"},
 		{"GracefulEndAfterStop", "native_runtime.go", outputEndGuard + " && !f.runtime.isStopping()", outputEndGuard, "receipt_stop"},
 		{"RetiredOnly", "runtime.go", "return r.stopRequested || r.stopped", "return r.stopped", "request_cuts"},
 		{"KeepSuccessfulContext", "runtime.go", "cqe == nil || cqe.Ext == nil || cqe.HasMore() || r.ring == nil", "cqe == nil || cqe.Ext == nil || cqe.HasMore() || r.ring == nil || cqe.Res >= 0", "returns_success"},
@@ -219,9 +224,10 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 		{"LostLoanTicket", "native.go", "InputLoan{chunk: c, charge: charge}", "InputLoan{chunk: c, charge: Reservation{ledger: charge.ledger, slot: charge.slot}}", "issue_correct"},
 		{"OverwriteHeldPrefix", "native_input.go", "return b.data[b.end:], nil", "return b.data[0:], nil", "writable_suffix"},
 		{"WrongFreeHead", "assembly.go", "i := c.messageFree", "i := c.record", "takes_message_head"},
-		{"BorrowAfterStop", "native.go", "c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live()", "c == nil || c.outputEnd", "borrow_guard_refines"},
-		{"BorrowAfterOutputEnd", "native.go", "c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live()", "c == nil || !e.owner.slots[e.slot].life.live()", "borrow_guard_refines"},
-		{"BorrowBeforeLookupCheck", "native.go", "c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live()", "c.outputEnd || c == nil || !e.owner.slots[e.slot].life.live()", "borrow_guard_refines"},
+		{"BorrowAfterStop", "native.go", outputClosed, "c == nil || c.outputEnd || f.runtime.isStopping()", "output_guard_refines"},
+		{"BorrowAfterShutdownRequest", "native.go", outputClosed, "c == nil || c.outputEnd || !e.owner.slots[e.slot].life.live()", "output_guard_refines"},
+		{"BorrowAfterOutputEnd", "native.go", outputClosed, "c == nil || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live()", "output_guard_refines"},
+		{"BorrowBeforeLookupCheck", "native.go", outputClosed, "c.outputEnd || c == nil || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live()", "output_guard_refines"},
 		{"KeepChunkPin", "native.go", "block.loans--", "block.loans++", "unpin_correct"},
 		{"ReverseChunkBooking", "native.go", "state.loans++", "state.loans--", "pin_correct"},
 		{"DoubleChunkWaiter", "native.go", "reserve(c.endpoint, Resources{Waiters: 1}, false)", "reserve(c.endpoint, Resources{Waiters: 2}, false)", "charge_correct"},
@@ -258,41 +264,49 @@ func checkReceiptControls(source, proofs, out string, hashes map[string]string, 
 			strings.Replace(fill6Stores, field.before, field.after, 1), field.theorem})
 	}
 	for _, c := range controls {
-		checkReceiptControl(source, proofs, out, hashes, c, codec)
+		checkReceiptControl(source, proofs, out, hashes, c, codec, candidate)
 	}
 }
 
-// A negative check needs the complete section containing its target. Count
-// diagnostics only on the theorem and its indented continuation lines.
-func controlProgram(sections []string, verdict string) (program string, first, last int) {
+// Import only the byte-identical prefix already checked for the candidate.
+// Stop early only at a subsequent declaration. An unindented continuation
+// such as "where" still belongs to the theorem and must reach Lean.
+func controlProgram(candidate, sections []string, verdict string) (program string, first, last int) {
 	marker := "\ntheorem " + verdict + " "
-	preceding := 0
+	shared := 0
 	for i, section := range sections {
 		before, after, found := strings.Cut(section, marker)
 		if !found {
-			preceding += strings.Count(section, "\n")
+			if shared == i && section == candidate[i] {
+				shared++
+			}
 			continue
 		}
-		first = preceding + strings.Count(before, "\n") + 2
+		prefix := receiptImport(shared) + strings.Join(sections[shared:i], "")
+		first = strings.Count(prefix, "\n") + strings.Count(before, "\n") + 2
 		last = first
 		_, body, _ := strings.Cut(after, "\n")
 		line := first
-		for row := range strings.Lines(body) {
+		for body != "" {
+			row, rest, _ := strings.Cut(body, "\n")
 			line++
-			if strings.TrimSpace(row) == "" {
-				continue
+			if strings.TrimSpace(row) != "" {
+				if row[0] != ' ' && row[0] != '\t' {
+					if strings.HasPrefix(row, "theorem ") || strings.HasPrefix(row, "def ") {
+						section = section[:len(section)-len(body)]
+					}
+					break
+				}
+				last = line
 			}
-			if row[0] != ' ' && row[0] != '\t' {
-				break
-			}
-			last = line
+			body = rest
 		}
-		return strings.Join(sections[:i+1], ""), first, last
+		return prefix + section, first, last
 	}
 	panic("missing adverse theorem: " + verdict)
 }
 
-func checkReceiptControl(source, proofs, out string, hashes map[string]string, c receiptControl, codec codecInput) {
+func checkReceiptControl(source, proofs, out string, hashes map[string]string, c receiptControl, codec codecInput, candidate []string) {
 	dir, err := os.MkdirTemp("", "urex-receipt-control-")
 	must(err)
 	defer os.RemoveAll(dir)
@@ -364,10 +378,10 @@ func checkReceiptControl(source, proofs, out string, hashes map[string]string, c
 	must(err)
 	decoder, err := codecSource(codec.data)
 	must(err)
-	program, first, last := controlProgram(receiptSections(receipt, framed, decoder, codec), c.verdict)
+	program, first, last := controlProgram(candidate, receiptSections(receipt, framed, decoder, codec), c.verdict)
 	path := filepath.Join(out, c.name+".lean")
 	must(os.WriteFile(path, []byte(program), 0600))
-	stdout, stderr, exit := run(proofs, "sh", "./run.sh", "lake", "env", "lean", "-DwarningAsError=true", path)
+	stdout, stderr, exit := runReceiptLean(proofs, out, path)
 	log := append(stdout, stderr...)
 	must(os.WriteFile(filepath.Join(out, c.name+"-lean.txt"), log, 0600))
 	if !rejectsControl(path, first, last, exit, string(log)) {

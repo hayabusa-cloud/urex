@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -98,6 +99,84 @@ func TestEmptyReceiptShutdownCut(t *testing.T) {
 	pollLifetimeUntil(t, rt, func() bool { return receipts == 1 })
 	if outputEnds != 0 {
 		t.Errorf("graceful output end after callback shutdown: %d", outputEnds)
+	}
+}
+
+func TestByteStreamShutdownCreditsOnlyPostedRange(t *testing.T) {
+	var rt *urex.Runtime
+	var endpoint urex.Endpoint
+	var receipt urex.Receipt
+	var notices []urex.SendResult
+	rt, stream := streamFixture(t, urex.ByteStreamOptions{
+		OnOpen: func(e urex.Endpoint, _ urex.Admission) { endpoint = e },
+		OnEnd: func(_ urex.Endpoint, direction urex.Direction) {
+			if direction != urex.Input {
+				return
+			}
+			if err := rt.Shutdown(); err != urex.ErrWouldBlock {
+				t.Errorf("shutdown during input-end callback: %v", err)
+			}
+			if s, ok := receipt.Observe(); !ok || s != (urex.SendResult{}) {
+				t.Errorf("receipt before callback returns: %+v, present=%v", s, ok)
+			}
+		},
+		OnReceipt: func(r urex.Receipt) {
+			s, ok := r.Observe()
+			if r != receipt || !ok {
+				t.Fatal("unexpected receipt")
+			}
+			notices = append(notices, s)
+			err := r.Return()
+			if s.Released && err != nil || !s.Released && err != urex.ErrWouldBlock {
+				t.Errorf("return with Released=%v: %v", s.Released, err)
+			}
+		},
+	}, urex.NoopHandler{})
+	peer := lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return endpoint != (urex.Endpoint{}) })
+	prefix := bytes.Repeat([]byte{'a'}, 8192)
+	draft, err := stream.Borrow(endpoint, len(prefix)+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(draft.Bytes(0), prefix)
+	draft.Bytes(1)[0] = 'b'
+	record, err := draft.Commit(len(prefix) + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt, err = stream.TrySend(endpoint, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	// Flush the first SEND without reaping its completion. Seeing one byte
+	// at the peer leaves the size of a possible short write to the kernel.
+	if n, err := rt.Ring().WaitExtended(nil); err != nil || n != 0 {
+		t.Fatalf("flush first SEND: %d, %v", n, err)
+	}
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil || first[0] != prefix[0] {
+		t.Fatalf("first byte: %q, %v", first, err)
+	}
+	if err := stream.End(endpoint, urex.Input); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := io.ReadAll(peer)
+	written := 1 + len(tail)
+	if err != nil || written > len(prefix) || !bytes.Equal(tail, prefix[1:written]) {
+		t.Fatalf("peer received %d bytes, expected a prefix of the first block: %v", written, err)
+	}
+	want := []urex.SendResult{
+		{Done: true, Err: urex.ErrClosed},
+		{Done: true, Released: true, Written: written, Err: urex.ErrClosed},
+	}
+	if !slices.Equal(notices, want) {
+		t.Fatalf("receipt notifications: %+v, want %+v", notices, want)
 	}
 }
 

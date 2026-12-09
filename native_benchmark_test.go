@@ -202,7 +202,7 @@ func BenchmarkNativeByteStreamRoundTrip33(b *testing.B) {
 // compares this fixed callback fragment, not arbitrary profiles or interpreters.
 func directNativeEcho32(f *Framed, e Endpoint, data []byte) error {
 	c := &f.conns[e.slot]
-	if c.outputEnd || !e.owner.slots[e.slot].life.live() {
+	if c.outputEnd || f.runtime.isStopping() || !e.owner.slots[e.slot].life.live() {
 		return ErrClosed
 	}
 	if c.record < 0 || c.freeN == 0 {

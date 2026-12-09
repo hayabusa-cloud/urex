@@ -67,7 +67,7 @@ The Go adapters exercise refusal, both completion orders and all 24 orders of ta
 
 ## What the Go source checks establish
 
-The verifier resolves selected methods and operands in the Go packages used for the build and translates those decisions into Lean obligations. `ReceiptSource.lean` contains the generated declarations. `receipt-lean.txt` records their check. For each source mutation, the changed Go package must compile and Lean must report a proof failure at the named theorem. The proof guide gives the hypotheses for each translation. [Source verification](../tools/verify) · [Proof guide](../proofs/README.md)
+The verifier resolves selected methods and operands in the Go packages used for the build and translates those decisions into Lean obligations. `ReceiptSource.lean` contains the generated declarations. Lean checks them in order as modules and writes the diagnostics to `receipt-lean.txt`. For each source mutation, the changed Go package must compile. The verifier imports the preceding modules whose source is byte-identical and checks the changed declarations through the named theorem. Only a proof failure at that theorem satisfies the control. [Source verification](../tools/verify) · [Proof guide](../proofs/README.md)
 
 ### Admission, identity and retained input
 
@@ -76,6 +76,8 @@ First framed admission must fund both ordinary and control reservations. Refusin
 A retained chunk pins its physical block and identifies its own waiter ticket. Writes within the submitted suffix preserve the borrowed bytes. For framed TCP the checker binds `Decode` and `Finish` to the same resident decoder. At EOF a partial header or unfinished payload yields `io.ErrUnexpectedEOF`. [Retained input](../proofs/README.md#retained-input) · [EOF check](../tools/verify/decoder_end.go)
 
 ### Send order, callbacks and release
+
+Callers transfer a sealed record on a nil error from `TrySend`. The source check verifies that shutdown returns an empty receipt and that the compiled package initializes `ErrClosed` with a fresh error. It rejects assignments to the sentinel and uses of its address in the checked source. [Output admission checks](../tools/verify/codec_binding_test.go)
 
 A shorter commit retains the record's original reservation. The checked range is 0 through 16,384 payload bytes, with a three-byte header starting at 254. For an ordinary framed send the checks follow the physical block, slice offset, descriptor, address, length and token into the submission. A matched positive completion credits a prefix of that slice under the host contract. [From a sealed record to the socket](../proofs/README.md#from-a-sealed-record-to-the-socket)
 

@@ -51,8 +51,9 @@ func NewByteStream(o ByteStreamOptions) (*ByteStream, error) {
 	return s, nil
 }
 
-// Borrow reserves an output draft. Commit seals exactly the requested bytes;
-// an empty record completes in FIFO order without submitting a socket send.
+// Borrow reserves an output draft and returns ErrClosed once shutdown is requested.
+// Commit seals the chosen prefix. An empty record completes in FIFO order
+// without submitting a socket send.
 func (s *ByteStream) Borrow(e Endpoint, size int) (Draft, error) {
 	return s.storage.Borrow(e, size)
 }

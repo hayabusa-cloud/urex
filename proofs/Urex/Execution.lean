@@ -97,6 +97,8 @@ structure World (h n closed : Nat) where
   endpoint : Endpoint
   life : Life
   outputEnd : Bool
+  /-- Runtime shutdown can be requested while this endpoint is still live. -/
+  stopping : Bool
   captured : UInt64
   /-- Zero quarantines the selected record after its generation wraps. -/
   generation : UInt64
@@ -104,22 +106,25 @@ structure World (h n closed : Nat) where
 def World.admits (s : World h n closed) (e : Endpoint) : Bool :=
   s.life == .live && e == s.endpoint
 
-def World.canBorrow (s : World h n closed) (e : Endpoint) : Bool := s.admits e && !s.outputEnd
+def World.canBorrow (s : World h n closed) (e : Endpoint) : Bool :=
+  s.admits e && !(s.outputEnd || s.stopping)
 
 structure BorrowView where
   outputEnd : Bool
+  stopping : Bool
   live : Bool
 
 /-- After lookup, a missing connection has no readable fields. -/
 def BorrowView.read (v : Option BorrowView) : Pump.Atom → Option Bool
   | .stale => some v.isNone
   | .outputEnd => v.map BorrowView.outputEnd
+  | .stopping => v.map BorrowView.stopping
   | .live => v.map BorrowView.live
   | _ => none
 
 def BorrowView.closed : Option BorrowView → Bool
   | none => true
-  | some v => v.outputEnd || !v.live
+  | some v => v.outputEnd || v.stopping || !v.live
 
 /-- Two guards agree on every total truth assignment. A missing connection
     distinguishes safe refusal from reading a field before checking lookup. -/
@@ -136,7 +141,7 @@ theorem lookup_order_observable :
       simp [missing,ended,revoked,Pump.Guard.eval,Pump.Guard.evalM,Bind.bind,Pure.pure,hm,he]
 
 def World.borrowView (s : World h n code) (e : Endpoint) (present : Bool) : Option BorrowView :=
-  if present && e == s.endpoint then some ⟨s.outputEnd,s.life == .live⟩ else none
+  if present && e == s.endpoint then some ⟨s.outputEnd,s.stopping,s.life == .live⟩ else none
 
 /-- Revocation has the same booking observation before and after physical
     retirement. Only a live incarnation must still have a resident slot. -/
@@ -153,6 +158,7 @@ inductive Command where
   | borrow (i : Nat) (ep : Endpoint) (size : Nat) (fresh : Bool)
   | dropDraft (i : Nat)
   | endOutput
+  | requestShutdown
   | stop (batch : List (Nat × Nat))
   | close (other : List Close.Route) (batch : List (Nat × Nat)) (loans : Nat)
   | receipt (matching : Bool)
@@ -168,11 +174,12 @@ def turn (p : Program) (i : Nat) (fd : Int) (s : World h n closed) : Command →
   | .stop batch => .stop batch
   | .close other batch loans => .settle (s.life == .stopped) fd (liveRoutes fd s.sending.route ++ other) batch loans
   | .receipt matching => .returnOutput i (matching && s.generation == s.captured && releaseDecision p h s.sending.flight)
-  | .host _ | .endOutput => .idle
+  | .host _ | .endOutput | .requestShutdown => .idle
 
 def tick (p : Program) (i : Nat) (fd : Int) (s : World h n closed) (c : Command) : World h n closed :=
   let op := turn p i fd s c
   let sending := match c with
+    | .host (.post tok) => if s.stopping then s.sending else service s.sending (.post tok)
     | .host op => service s.sending op
     | .stop _ => stopFlight s.sending
     | _ => s.sending
@@ -192,7 +199,8 @@ def tick (p : Program) (i : Nat) (fd : Int) (s : World h n closed) (c : Command)
   let outputEnd := match c with
     | .endOutput => s.outputEnd || s.life == .live
     | _ => s.outputEnd
-  {s with heap := advance proper Close.checked s.heap op, sending, life, generation, outputEnd}
+  let stopping := match c with | .requestShutdown => true | _ => s.stopping
+  {s with heap := advance proper Close.checked s.heap op, sending, life, generation, outputEnd, stopping}
 
 theorem tick_heap (p : Program) (i : Nat) (fd : Int) (s : World h n closed) (c : Command) :
     (tick p i fd s c).heap = advance proper Close.checked s.heap (turn p i fd s c) := rfl
@@ -207,6 +215,46 @@ theorem refused_bookings (p : Program) (i : Nat) (fd : Int) (s : World h n close
 theorem refused_borrow (p : Program) (i : Nat) (fd : Int) (s : World h n closed) (e : Endpoint)
     (refused : s.canBorrow e = false) (j size : Nat) (fresh : Bool) :
     tick p i fd s (.borrow j e size fresh) = s := by simp [tick,turn,refused,advance]
+
+/-- Shutdown suppresses attempts to book a new draft or post a new SEND range. -/
+def Command.keptAfterShutdown : Command → Bool
+  | .borrow .. | .host (.post _) => false
+  | _ => true
+
+/-- Move a shutdown request past any finite trace by omitting the output it
+    would refuse. Physical stop, close, returns and host observations keep
+    their order. Equality includes the custody ledger and routed history. -/
+theorem shutdown_trace (p : Program) (i : Nat) (fd : Int) (s : World h n closed) (cs : List Command) :
+    cs.foldl (tick p i fd) (tick p i fd s .requestShutdown) =
+      tick p i fd ((cs.filter Command.keptAfterShutdown).foldl (tick p i fd) s) .requestShutdown := by
+  induction cs generalizing s with
+  | nil => rfl
+  | cons c cs ih =>
+    have kept := ih (tick p i fd s c)
+    cases c with
+    | host op =>
+      cases op with
+      | post _ => exact ih s
+      | _ => exact kept
+    | borrow j e size fresh =>
+      have refused := refused_borrow p i fd (tick p i fd s .requestShutdown) e
+        (by simp [World.canBorrow,tick]) j size fresh
+      rw [List.foldl_cons,refused]
+      exact ih s
+    | _ => exact kept
+
+/-- A shutdown request closes both draft issue and the next SEND submission,
+    even if reaping a posted target has made its suffix ready. -/
+theorem output_after_shutdown_request (p : Program) (i : Nat) (fd : Int) (s : World h n closed)
+    (rest : List Command) (e : Endpoint) (j size tok : Nat) (fresh : Bool) :
+    let after := rest.foldl (tick p i fd) (tick p i fd s .requestShutdown)
+    tick p i fd after (.borrow j e size fresh) = after ∧ tick p i fd after (.host (.post tok)) = after := by
+  dsimp only
+  rw [shutdown_trace]
+  constructor
+  · apply refused_borrow
+    simp [World.canBorrow,tick]
+  · rfl
 
 /-- Output end changes future admission. An existing receipt and the input
     owner still take the same turns against exactly the same resources. -/
@@ -250,7 +298,7 @@ def enter (o cap ctl inputBlocks spans sibling selected borrowed size h closed :
   let w := claim w (.output selected) ep (Ledger.framedAmount ((borrowed+8191)/8192) 8) false true
   if size ≤ borrowed && sibling != selected && (w.fields .input).isSome && (w.fields .control).isSome &&
       (w.fields (.message 0)).isSome && (w.fields (.output sibling)).isSome && (w.fields (.output selected)).isSome then
-    some ⟨returnMessage proper 0 false 0 w,newFlight h size closed,ep,.live,false,1,1⟩
+    some ⟨returnMessage proper 0 false 0 w,newFlight h size closed,ep,.live,false,false,1,1⟩
   else none
 
 theorem entry_stable {o cap ctl inputs spans sibling i borrowed n h closed e w}
