@@ -117,6 +117,8 @@ printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 
 如果键的长度有误，或重试前发送权限被撤销，客户端会直接读到 EOF，收不到回复。[重试与权限撤销](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [使用 takt 驱动计算](examples/runner/README.md)
 
+如果回复丢失，玩家可以换个名称重试同一请求。[dispatch](dispatch) 将操作码和路径映射到同一个动作，[lobby](lobby) 返回原来的决定。在这个示例中，只有玩家加入或离开房间时，[队友能看到的玩家](examples/testdata/roomview/README.md)才会变化。
+
 ## 安装
 
 ```sh

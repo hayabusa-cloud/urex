@@ -117,6 +117,8 @@ The command sends key `07 35` and prints `00 2a`. The status byte `00` means the
 
 If the key has the wrong length or the send permission is revoked before a retry, the client reads EOF without a reply. [Retry and revocation](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Running a computation with takt](examples/runner/README.md)
 
+A player who loses a reply can retry the same request under another name. [Dispatch](dispatch) maps a code and a path to one action. The [lobby](lobby) returns the original decision. Only a change of membership updates [what teammates can see](examples/testdata/roomview/README.md) in this example.
+
 ## Installation
 
 ```sh

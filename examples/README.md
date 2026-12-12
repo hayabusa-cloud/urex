@@ -28,6 +28,12 @@ These examples construct handlers you can pass to `ListenAndServe`. The [TCP ech
 
 For a service that combines these ideas, follow one two-byte TCP request through EOF, a local session exchange, a permission check and a socket write. The blocked and revoked cases show which work the owner can still perform. [Follow one reply](guarded-runtime/README.md#follow-one-reply)
 
+## Admit a player to a room
+
+[Define the actions](match/README.md) in Go. A room request can use a numeric code or a path. Retry a lost reply with the other name and check that the player still holds one seat.
+
+[Project the room](../interest/examples/scene/README.md) through Locus. Two players can stand still and become visible to each other when they join the same room. [Compare the checkpoints](testdata/roomview/README.md) for direct calls and for requests from [two TCP loops](lobbytcp/README.md).
+
 ## Follow one operation through completion
 
 | Example | What you can trace |

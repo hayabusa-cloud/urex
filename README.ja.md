@@ -117,6 +117,8 @@ printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 
 キーの長さが誤っている場合や、送信を再試行する前に許可が取り消された場合は、クライアントに応答が届かず EOF になります。[再試行と許可の取り消し](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [takt で計算を進める](examples/runner/README.md)
 
+応答が届かないとき、プレイヤーは別の名前で同じ要求を再送できます。[dispatch](dispatch) はコードとパスを同じアクションに対応付け、[lobby](lobby) は最初の判定結果を返します。この例で[仲間に見えるプレイヤー](examples/testdata/roomview/README.md)が変わるのは、誰かが入室または退室したときだけです。
+
 ## インストール
 
 ```sh

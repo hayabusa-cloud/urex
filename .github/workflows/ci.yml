@@ -38,21 +38,36 @@ jobs:
             go -C "$module" mod tidy -diff
             go -C "$module" vet ./...
           done
-      - name: Check interest core dependencies
+      - name: Check application package boundaries
         run: |
-          deps=$(go -C interest list -mod=readonly -deps -f '{{if .Module}}{{.Module.Path}}{{else}}{{.ImportPath}}{{end}}' .)
-          if grep -Ex 'net(/.*)?|code\.hybscloud\.com/(framer|sox|urex|uring)' <<< "$deps"; then
-            echo 'The spatial interest core imports a network or runtime package.' >&2
+          routes=$(go list -mod=readonly -deps ./dispatch)
+          rooms=$(go list -mod=readonly -deps ./lobby ./lobby/bridge)
+          match=$(go list -mod=readonly -deps ./examples/match)
+          scene=$(go -C interest list -mod=readonly -deps . ./examples/scene)
+          if printf '%s\n' "$routes" "$rooms" "$match" "$scene" |
+             grep -Ex 'net(/.*)?|code\.hybscloud\.com/(urex|(framer|sox|uring|zqic|zws)(/.*)?)'; then
+            echo 'Application packages must be independent of transport.' >&2
+            exit 1
+          fi
+          if grep -Ex 'code\.hybscloud\.com/(locus|urex/lobby)(/.*)?' <<< "$routes" ||
+             grep -Ex 'code\.hybscloud\.com/(locus|urex/dispatch)(/.*)?' <<< "$rooms" ||
+             grep -Ex 'code\.hybscloud\.com/locus(/.*)?' <<< "$match" ||
+             grep -Ex 'code\.hybscloud\.com/urex/(dispatch|lobby|examples)(/.*)?' <<< "$scene"; then
+            echo 'Compose the independent application packages in the example.' >&2
             exit 1
           fi
       - name: Cross-build packages and tests for supported Linux targets
         run: |
+          work=$(mktemp -d)
+          go -C "$work" work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/interest"
+          GOWORK="$work/go.work" go vet -mod=readonly ./examples/testdata/roomview
           for arch in amd64 arm64 riscv64 loong64; do
             export GOOS=linux GOARCH="$arch" CGO_ENABLED=0
             for module in . interest; do
               go -C "$module" build -mod=readonly ./...
               go -C "$module" test -mod=readonly -c -o /dev/null ./...
             done
+            GOWORK="$work/go.work" go test -mod=readonly -c -o /dev/null ./examples/testdata/roomview
           done
       - name: Check offline tools and generated example
         run: |
@@ -161,6 +176,20 @@ jobs:
             grep -q '^code\.hybscloud\.com/urex/interest/' "$logs/interest-coverage.out"
             run_suite ./framed-interest-coverage.test framed-interest-coverage "-test.coverprofile=$logs/framed-interest-coverage.out"
             grep -q '^code\.hybscloud\.com/urex/interest/framed/' "$logs/framed-interest-coverage.out"
+            check_coverage() {
+              local suite=$1 profile="$logs/$1-coverage.out" pkg
+              shift
+              run_suite "./$suite-coverage.test" "$suite-coverage" "-test.coverprofile=$profile"
+              for pkg in "$@"; do
+                awk -v pkg="code.hybscloud.com/urex/$pkg" '
+                  $3 > 0 { sub(/\/[^/]+$/, "", $1); if ($1 == pkg) hit=1 }
+                  END { if (!hit) { print "No executed blocks in " pkg > "/dev/stderr"; exit 1 } }
+                ' "$profile"
+              done
+            }
+            packages=(dispatch lobby lobby/bridge examples/match examples/lobbytcp interest/examples/scene)
+            for pkg in "${packages[@]}"; do check_coverage "${pkg##*/}" "$pkg"; done
+            check_coverage roomview "${packages[@]}"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
@@ -182,6 +211,13 @@ jobs:
           - {package: root, profile: coverage.out}
           - {package: interest, profile: interest-coverage.out}
           - {package: framed-interest, profile: framed-interest-coverage.out}
+          - {package: dispatch, profile: dispatch-coverage.out}
+          - {package: lobby, profile: lobby-coverage.out}
+          - {package: bridge, profile: bridge-coverage.out}
+          - {package: match, profile: match-coverage.out}
+          - {package: lobbytcp, profile: lobbytcp-coverage.out}
+          - {package: scene, profile: scene-coverage.out}
+          - {package: roomview, profile: roomview-coverage.out}
     timeout-minutes: 5
     permissions:
       contents: read

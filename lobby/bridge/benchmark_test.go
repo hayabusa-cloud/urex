@@ -1,0 +1,152 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package bridge
+
+import (
+	"strconv"
+	"testing"
+
+	"code.hybscloud.com/urex/lobby"
+)
+
+func roundTrip(t testing.TB) func() {
+	b := owner(t, 2, 1, 1)
+	o := b.Origin(0)
+	s, err := o.Claim(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Step(nil)
+	o.Step(take)
+	t.Cleanup(func() { o.Stop(); b.Step(nil); o.Step(take) })
+	q := lobby.Request{Op: lobby.Fill}
+	return func() {
+		q.Sequence++
+		if o.Submit(s, q) != nil || !b.Step(nil) || !o.Step(take) {
+			panic("incomplete round trip")
+		}
+	}
+}
+
+func TestBridgeAllocations(t *testing.T) {
+	if n := testing.AllocsPerRun(100, roundTrip(t)); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func TestStalledOfferAllocations(t *testing.T) {
+	b := owner(t, 1, 2, 2)
+	o := b.Origin(0)
+	slow, _ := o.Claim(1)
+	fast, _ := o.Claim(2)
+	if !b.Step(nil) || !b.Step(nil) || !o.Step(take) || !o.Step(take) {
+		t.Fatal("claims")
+	}
+	offer := func(d lobby.Decision) bool { return d.Session == fast }
+	q := lobby.Request{Sequence: 1, Op: lobby.Status}
+	if o.Submit(slow, q) != nil || !b.Step(nil) || !o.Step(offer) {
+		t.Fatal("park")
+	}
+	// Each new answer waits behind the same stalled reply for one turn.
+	if n := testing.AllocsPerRun(100, func() {
+		o.Recheck()
+		if !o.Runnable() || o.Submit(fast, q) != nil || !b.Step(nil) ||
+			!o.Step(offer) || !o.Runnable() || !o.Step(offer) || o.Runnable() {
+			panic("incomplete exchange")
+		}
+		q.Sequence++
+	}); n != 0 {
+		t.Fatal(n)
+	}
+	o.Stop()
+	for b.Step(nil) {
+		o.Step(take)
+	}
+	if !o.Settled() {
+		t.Fatal("outstanding offer")
+	}
+}
+
+func TestSaturatedOriginAllocs(t *testing.T) {
+	b := owner(t, 1, 2, 1)
+	o := b.Origin(0)
+	if _, err := o.Claim(1); err != nil {
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		if _, err := o.Claim(2); err == nil {
+			panic("capacity")
+		}
+	}); n != 0 {
+		t.Fatal(n)
+	}
+	o.Stop()
+	for b.Step(nil) {
+	}
+	for o.Step(take) {
+	}
+	if !o.Settled() {
+		t.Fatal("outstanding charge")
+	}
+}
+
+func BenchmarkBridge(b *testing.B) {
+	run := roundTrip(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+}
+
+// Keep all but the last slot occupied across claim and retirement cycles.
+func claimCycle(t testing.TB, slots int) func() {
+	b := owner(t, 1, slots, 1)
+	o := b.Origin(0)
+	grant := func(i int) lobby.Session {
+		s, err := o.Claim(lobby.Player(i + 1))
+		if err != nil || int(s.Slot) != i || !b.Step(nil) || !o.Step(take) || o.lookup(s) == nil {
+			panic("missing grant")
+		}
+		return s
+	}
+	for i := range slots - 1 {
+		grant(i)
+	}
+	t.Cleanup(func() {
+		o.Stop()
+		for b.Step(nil) {
+			o.Step(take)
+		}
+		if !o.Settled() {
+			t.Fatal("outstanding claim")
+		}
+	})
+	return func() {
+		o.Retire(grant(slots - 1))
+		if !b.Step(nil) || !o.Step(take) || o.Pending() {
+			panic("missing retirement")
+		}
+	}
+}
+
+func TestClaimAllocations(t *testing.T) {
+	if n := testing.AllocsPerRun(100, claimCycle(t, 65)); n != 0 {
+		t.Fatal(n)
+	}
+}
+
+func BenchmarkClaim(b *testing.B) {
+	for _, slots := range []int{1, 4097} {
+		b.Run(strconv.Itoa(slots), func(b *testing.B) {
+			run := claimCycle(b, slots)
+			b.ReportAllocs()
+			for b.Loop() {
+				run()
+			}
+		})
+	}
+}
