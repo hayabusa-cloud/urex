@@ -117,6 +117,8 @@ La commande envoie la clé `07 35` et affiche `00 2a`. L’octet d’état `00` 
 
 Si la clé a une longueur incorrecte ou si l’autorisation d’envoi est révoquée avant une nouvelle tentative, le client atteint la fin du flux sans recevoir de réponse. [Nouvelle tentative et révocation](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Exécuter un calcul avec takt](examples/runner/README.md)
 
+Si la réponse se perd, le joueur peut répéter sa demande sous un autre nom. [Dispatch](dispatch) associe un code et un chemin à la même action. Le [lobby](lobby) renvoie la décision initiale. Dans cet exemple, [ce que voient les coéquipiers](examples/testdata/roomview/README.md) ne change que lorsqu’un joueur entre dans la salle ou en sort.
+
 ## Installation
 
 ```sh

@@ -117,6 +117,8 @@ El comando envía la clave `07 35` y muestra `00 2a`. El byte de estado `00` ind
 
 Si la clave tiene una longitud incorrecta o se revoca el permiso antes de reintentar el envío, el cliente recibe EOF sin respuesta. [Reintentos y revocación](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Ejecutar un cálculo con takt](examples/runner/README.md)
 
+Si se pierde una respuesta, el jugador puede repetir la solicitud con otro nombre. [Dispatch](dispatch) asocia un código y una ruta a la misma acción. El [lobby](lobby) devuelve la decisión original. En este ejemplo, [lo que ven los compañeros de equipo](examples/testdata/roomview/README.md) solo cambia cuando alguien entra en la sala o sale de ella.
+
 ## Instalación
 
 ```sh

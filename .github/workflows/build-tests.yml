@@ -46,29 +46,46 @@ jobs:
           printf '%s\n' "$UREX_COMPILER" "$GITHUB_SHA" >> "$bundle/compiler.txt"
           go list -mod=readonly -m all > "$bundle/modules.txt"
           go -C interest list -mod=readonly -m all > "$bundle/interest-modules.txt"
+          # Only integration binaries select both modules from this checkout.
+          work=$(mktemp -d)
+          go -C "$work" work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/interest"
+          echo "JOINT=$work/go.work" >> "$GITHUB_ENV"
       - name: Compile normal and race suites
         if: inputs.benchmarks == false
         run: |
           mkdir "$BUNDLE/race"
+          # go test -c names binaries after the last import path component.
+          names="$RUNNER_TEMP/test-packages"
+          echo roomview > "$names"
+          for module in . interest; do
+            go -C "$module" list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... >> "$names"
+          done
+          duplicates=$(sed -e '/^$/d' -e 's|.*/||' "$names" | sort | uniq -d)
+          if [[ -n "$duplicates" ]]; then echo "Duplicate test binaries: $duplicates" >&2; exit 1; fi
           for module in . interest; do
             go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" ./...
             go -C "$module" test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
           done
+          GOWORK="$JOINT" go test -mod=readonly -c -o "$BUNDLE/normal/" ./examples/testdata/roomview
+          GOWORK="$JOINT" go test -mod=readonly -race -c -o "$BUNDLE/race/" ./examples/testdata/roomview
       - name: Compile benchmark binaries
         if: inputs.benchmarks
         run: |
-          for module in . interest; do
-            go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" .
-          done
+          go test -mod=readonly -c -o "$BUNDLE/normal/" . ./dispatch ./lobby ./lobby/bridge
+          go -C interest test -mod=readonly -c -o "$BUNDLE/normal/" . ./examples/scene
+          GOWORK="$JOINT" go test -mod=readonly -c -o "$BUNDLE/normal/" ./examples/testdata/roomview
       - name: Compile coverage suites
         if: inputs.coverage
         run: |
           go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
           go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
-          # Exercise the adapter with the runtime from this checkout.
-          work=$(mktemp -d)
-          go -C "$work" work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/interest"
-          GOWORK="$work/go.work" go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
+          GOWORK="$JOINT" go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
+          for pkg in dispatch lobby lobby/bridge examples/match examples/lobbytcp; do
+            go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/${pkg##*/}-coverage.test" "./$pkg"
+          done
+          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/scene-coverage.test" ./examples/scene
+          GOWORK="$JOINT" go test -mod=readonly -c -covermode=atomic -coverpkg=./examples/lobbytcp,./examples/match,./lobby/...,./dispatch,./interest/examples/scene \
+            -o "$BUNDLE/roomview-coverage.test" ./examples/testdata/roomview
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"

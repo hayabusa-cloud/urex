@@ -81,6 +81,10 @@ jobs:
           sample_flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
           "$binary" "${sample_flags[@]}" -test.bench "^($families)$" 2>&1 | tee "$report/samples.txt"
           ./normal/interest.test "${sample_flags[@]}" -test.bench '^BenchmarkSenderUnchangedCut$' 2>&1 | tee "$report/interest.txt"
+          for suite in dispatch lobby bridge scene roomview; do
+            chmod u+x "./normal/$suite.test"
+            "./normal/$suite.test" "${sample_flags[@]}" -test.bench . 2>&1 | tee "$report/$suite.txt"
+          done
           for mode in Pooled64 Owned; do
             "$binary" -test.run '^$' -test.bench "^BenchmarkTCPReadPool$/^${mode}$" -test.cpu=1 \
               -test.benchtime=10000x -test.count=1 -test.benchmem -test.timeout=120s \
@@ -91,16 +95,20 @@ jobs:
           printf 'Mean per workload. The artifact contains every sample, TCP latency metrics and the build and runner details.\n\n' > "$summary"
           printf '| Workload | Samples | ns/op | B/op | allocs/op |\n|---|---:|---:|---:|---:|\n' >> "$summary"
           row() {
-            awk -v expected="$1" -v samples="$2" -v iterations="$3" '
+            awk -v expected="$1" -v samples="$2" -v iterations="$3" -v units="${5:-ns/op B/op allocs/op}" '
+              BEGIN { fields=split(units, unit) }
               /^Benchmark/ {
                 name=$1; sub(/-[0-9]+$/, "", name)
                 if (name != expected || $2 !~ /^[1-9][0-9]*$/ || (iterations && $2 != iterations)) next
                 delete value
                 for (i=4; i<=NF; i+=2) value[$i]=$(i-1)
-                if (!(number(value["ns/op"]) && number(value["B/op"]) && number(value["allocs/op"]))) next
                 if (iterations && !(value["bursts"] == iterations && number(value["scheduled-p99.9-ns"]) && number(value["actual-p99.9-ns"]))) next
+                for (i=1; i<=fields; i++) if (!number(value[unit[i]])) {
+                  printf "%s missing or invalid %s\n", expected, unit[i] > "/dev/stderr"
+                  exit 1
+                }
                 count++
-                ns+=value["ns/op"]; bytes+=value["B/op"]; allocs+=value["allocs/op"]
+                for (i=1; i<=fields; i++) total[i]+=value[unit[i]]
               }
               function number(x) { return x ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ }
               END {
@@ -108,12 +116,37 @@ jobs:
                   printf "%s produced %d of %d required samples\n", expected, count, samples > "/dev/stderr"
                   exit 1
                 }
-                printf "| `%s` | %d | %.2f | %.2f | %.2f |\n", expected, count, ns/count, bytes/count, allocs/count
+                printf "| `%s` | %d |", expected, count
+                for (i=1; i<=fields; i++) printf " %.2f |", total[i]/count
+                print ""
               }' "$4" >> "$summary"
           }
           for name in "${cases[@]}"; do row "$name" 10 0 "$report/samples.txt"; done
           for visible in 1 64 4096; do row "BenchmarkSenderUnchangedCut/visible=$visible" 10 0 "$report/interest.txt"; done
+          for layout in unreserved group exact; do row "BenchmarkBuild/$layout" 10 0 "$report/dispatch.txt"; done
+          row BenchmarkDispatch/direct 10 0 "$report/dispatch.txt"
+          for layout in sparse dense; do
+            for key in code path miss; do row "BenchmarkDispatch/$layout/$key" 10 0 "$report/dispatch.txt"; done
+          done
+          row BenchmarkDecision 10 0 "$report/lobby.txt"
+          row BenchmarkLastGrant 10 0 "$report/lobby.txt"
+          row BenchmarkBridge 10 0 "$report/bridge.txt"
+          for slots in 1 4097; do row "BenchmarkClaim/$slots" 10 0 "$report/bridge.txt"; done
+          row BenchmarkRoomProjection 10 0 "$report/scene.txt"
+          for actors in 64 4097; do row "BenchmarkCheckpoint/$actors" 10 0 "$report/scene.txt"; done
+          for mode in direct tcp tcp-delayed; do row "BenchmarkRoomRoundTrip/$mode" 10 0 "$report/roomview.txt"; done
           for mode in Pooled64 Owned; do row "BenchmarkTCPReadPool/$mode" 1 10000 "$report/$mode.txt"; done
+          printf '\nRoom timings in ns from issue. Each column averages the per-sample percentiles. Checkpoints are local.\n\n' >> "$summary"
+          printf '| Workload | Samples | Decision p50 | p99 | Reply p50 | p99 | Checkpoint p50 | p99 |\n|---|---:|---:|---:|---:|---:|---:|---:|\n' >> "$summary"
+          for mode in direct tcp tcp-delayed; do
+            row "BenchmarkRoomRoundTrip/$mode" 10 0 "$report/roomview.txt" \
+              'decision-p50-ns decision-p99-ns reply-p50-ns reply-p99-ns checkpoint-p50-ns checkpoint-p99-ns'
+          done
+          printf '\n| Workload | Samples | Setup ns | First checkpoint ns | Idle CPU ms/s | Owner delay ns/op | Turns/s |\n|---|---:|---:|---:|---:|---:|---:|\n' >> "$summary"
+          for mode in direct tcp tcp-delayed; do
+            row "BenchmarkRoomRoundTrip/$mode" 10 0 "$report/roomview.txt" \
+              'setup-ns first-checkpoint-ns idle-CPU-ms/s owner-delay-ns/op turns/s'
+          done
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
