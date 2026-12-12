@@ -86,31 +86,29 @@ def lastUse (uses : Nat → Bool) : Nat → Nat
   | 0 => 0
   | n + 1 => if uses n then n + 1 else lastUse uses n
 
-private theorem lastUse_le (uses : Nat → Bool) (hi lo : Nat) :
-    lastUse uses hi ≤ lo ↔ ∀ i, lo ≤ i → i < hi → uses i = false := by
+private theorem lt_lastUse (uses : Nat → Bool) (hi lo : Nat) :
+    lo < lastUse uses hi ↔ ∃ i, lo ≤ i ∧ i < hi ∧ uses i = true := by
   induction hi with
   | zero => simp [lastUse]
   | succ n ih =>
-    cases h : uses n with
-    | true =>
-      simp only [lastUse, h, ↓reduceIte]
+    rw [lastUse]
+    split
+    next h =>
+      exact ⟨fun lt => ⟨n, Nat.le_of_lt_succ lt, Nat.lt_succ_self _, h⟩,
+        fun ⟨_,left,right,_⟩ => Nat.lt_of_le_of_lt left right⟩
+    next h =>
+      rw [ih]
       constructor
-      · intro bound i after before
-        omega
-      · intro all
-        by_cases after : lo ≤ n
-        · have bad := all n after (Nat.lt_succ_self _)
-          simp [h] at bad
-        · omega
-    | false =>
-      simp only [lastUse, h, Bool.false_eq_true, ↓reduceIte, ih]
-      constructor
-      · intro all i after before
-        by_cases eq : i = n
-        · simpa [eq] using h
-        · exact all i after (by omega)
-      · intro all i after before
-        exact all i after (by omega)
+      · rintro ⟨i,after,before,used⟩
+        exact ⟨i,after,Nat.lt_succ_of_lt before,used⟩
+      · rintro ⟨i,after,before,used⟩
+        have ne : i ≠ n := fun eq => h (eq ▸ used)
+        exact ⟨i,after,Nat.lt_of_le_of_ne (Nat.le_of_lt_succ before) ne,used⟩
+
+private theorem lastUse_le (uses : Nat → Bool) (hi lo : Nat) :
+    lastUse uses hi ≤ lo ↔ ∀ i, lo ≤ i → i < hi → uses i = false := by
+  rw [← Nat.not_lt, lt_lastUse]
+  simp [not_and]
 
 /-- For the admitted stream, a permission needed only at publication can be
     withdrawn exactly when the confirmed prefix covers its last reachable use. -/
@@ -121,5 +119,94 @@ theorem withdraw_iff [DecidableEq α] (b : Binding α) (report : Option α) (use
   obtain ⟨n,obs⟩ := observed
   have ok := ((publication_range b report n).mp obs).1
   simp only [lastUse_le, still_publish_iff, ok, true_and, and_imp]
+
+/-- The head and the exits suffice to recover last use. An exit records
+    the checkpoint before a requirement disappeared. -/
+theorem lastUse_exits (uses : Nat → Bool) (n : Nat) :
+    lastUse uses (n + 1) =
+      if uses n then n + 1 else lastUse (fun i => uses i && !uses (i + 1)) n := by
+  induction n with
+  | zero => simp [lastUse]
+  | succ n ih =>
+    rw [lastUse]
+    cases h : uses (n + 1)
+    · rw [ih, lastUse]
+      simp [h]
+    · rfl
+
+/-- From a settled cursor q through checkpoint k under one fixed grant. -/
+def PermittedThrough (uses : P → Nat → Bool) (q k : Nat) (grant : P → Prop) : Prop :=
+  ∀ i, q ≤ i → i < k → Covers (fun p => uses p i = true) grant
+
+/-- Offset i needs its permissions at checkpoint i+1. A settled cursor q
+    has already published q checkpoints. The grant stays fixed during replay. -/
+def Replayable (uses : P → Nat → Bool) (head history q : Nat) (grant : P → Prop) : Prop :=
+  head - history ≤ q ∧ PermittedThrough uses q head grant
+
+/-- The earliest cursor from which withholding just p permits full replay. -/
+def replayFloor (uses : P → Nat → Bool) (head history : Nat) (p : P) : Nat :=
+  max (head - history) (lastUse (uses p) head)
+
+theorem replay_iff (uses : P → Nat → Bool) (head history q : Nat) (grant : P → Prop) :
+    Replayable uses head history q grant ↔
+      head - history ≤ q ∧ Covers (fun p => q < replayFloor uses head history p) grant := by
+  have requiredAfter (fits : head - history ≤ q) (p : P) :
+      q < replayFloor uses head history p ↔ ∃ i, q ≤ i ∧ i < head ∧ uses p i = true := by
+    rw [replayFloor, ← lt_lastUse]
+    rw [← Nat.not_le, Nat.max_le, and_iff_right fits, Nat.not_le]
+  constructor
+  · rintro ⟨fits, safe⟩
+    refine ⟨fits, fun p due => ?_⟩
+    obtain ⟨i,lo,hi,need⟩ := (requiredAfter fits p).mp due
+    exact safe i lo hi p need
+  · rintro ⟨fits, safe⟩
+    exact ⟨fits, fun i lo hi p need => safe p ((requiredAfter fits p).mpr ⟨i,lo,hi,need⟩)⟩
+
+/-- With common head and retention, replay answers for all settled cursors
+    and grants identify exactly the last uses clipped by retention. -/
+theorem replay_summary_iff (x y : P → Nat → Bool) (head history : Nat) :
+    (∀ q, q ≤ head → ∀ g, Replayable x head history q g ↔ Replayable y head history q g) ↔
+      replayFloor x head history = replayFloor y head history := by
+  have probe (z : P → Nat → Bool) (p : P) (q : Nat) :
+      Replayable z head history q (fun a => a ≠ p) ↔ replayFloor z head history p ≤ q := by
+    rw [replay_iff, covers_except]
+    exact ⟨fun ⟨_,clear⟩ => Nat.le_of_not_lt clear,
+      fun le => ⟨Nat.le_trans (Nat.le_max_left ..) le, Nat.not_lt_of_ge le⟩⟩
+  have bound (z : P → Nat → Bool) (p : P) : replayFloor z head history p ≤ head := by
+    exact Nat.max_le.mpr ⟨Nat.sub_le .., (lastUse_le _ _ _).mpr
+      fun _ lo hi => False.elim (Nat.not_lt_of_ge lo hi)⟩
+  constructor
+  · intro same
+    funext p
+    have agree (q : Nat) (le : q ≤ head) :=
+      (probe x p q).symm.trans ((same q le _).trans (probe y p q))
+    exact Nat.le_antisymm ((agree _ (bound y p)).mpr (Nat.le_refl _))
+      ((agree _ (bound x p)).mp (Nat.le_refl _))
+  · intro eq q _ grant
+    rw [replay_iff, replay_iff, eq]
+
+/-- Observing how far a replay can publish distinguishes exactly the
+    per-checkpoint requirements in the retained suffix. -/
+theorem replay_prefix_iff (x y : P → Nat → Bool) (head history : Nat) :
+    (∀ q, head - history ≤ q → ∀ k, q ≤ k → k ≤ head → ∀ g,
+      PermittedThrough x q k g ↔ PermittedThrough y q k g) ↔
+    (∀ i, head - history ≤ i → i < head → ∀ p, x p i = y p i) := by
+  constructor
+  · intro same i retained within p
+    have single (z : P → Nat → Bool) :
+        PermittedThrough z i (i+1) (fun a => a ≠ p) ↔ z p i = false := by
+      rw [← Bool.not_eq_true, ← covers_except (fun a => z a i = true)]
+      refine ⟨fun ok => ok i (Nat.le_refl _) (Nat.lt_succ_self _), ?_⟩
+      intro ok j lo hi
+      have eq := Nat.le_antisymm lo (Nat.le_of_lt_succ hi)
+      exact eq ▸ ok
+    have agree := (single x).symm.trans
+      ((same i retained (i+1) (Nat.le_succ _) within _).trans (single y))
+    exact Bool.eq_iff_iff.mpr (by simpa using not_congr agree)
+  · intro same q retained k _ within g
+    have eq (i) (lo : q ≤ i) (hi : i < k) :=
+      same i (Nat.le_trans retained lo) (Nat.lt_of_lt_of_le hi within)
+    exact ⟨fun ok i lo hi p need => ok i lo hi p ((eq i lo hi p).trans need),
+      fun ok i lo hi p need => ok i lo hi p ((eq i lo hi p).symm.trans need)⟩
 
 end Urex.Interest.Disclosure

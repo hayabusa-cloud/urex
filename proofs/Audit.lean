@@ -49,12 +49,23 @@ import Urex.InterestReceiptBounds
 import Urex.InterestDisclosure
 import Urex.InterestService
 import Urex.InterestCutService
+import Urex.Room
 import Lean
 
 open Lean Elab Command in
 run_cmd do
   let environment ← getEnv
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
+    `Urex.Room.aliases, `Urex.Room.prefix_checks_iff, `Urex.Room.promotion_iff,
+    `Urex.Room.paired_step, `Urex.Room.exclusive,
+    `Urex.Room.room_first_iff, `Urex.Room.replay,
+    `Urex.Room.expand_turn, `Urex.Room.expand_eq_iff, `Urex.Room.expand_other,
+    `Urex.Room.departures, `Urex.Room.patchRow_iff, `Urex.Room.check_order_iff,
+    `Urex.Room.leave_iff,
+    `Urex.Room.leave_step_iff, `Urex.Room.row_retained, `Urex.Room.replay_window_iff,
+    `Urex.Room.ticket_iff, `Urex.Room.ticket_space,
+    `Urex.Room.drain_iff, `Urex.Room.admission,
+    `Urex.Room.bypass_iff, `Urex.Room.offer_bound, `Urex.Room.pass_iff,
     `Urex.Interest.spatial_envelope_iff, `Urex.Interest.checkpoint_iff, `Urex.Interest.projection_exact,
     `Urex.Interest.unpublished, `Urex.Interest.published_cut, `Urex.Interest.stale_after_gap,
     `Urex.Interest.edit_preserves_revision, `Urex.Interest.recovery_baseline_iff,
@@ -95,7 +106,9 @@ run_cmd do
     `Urex.Interest.Wire.Reports.Receipts.publication_range, `Urex.Interest.Wire.Reports.Receipts.binding_bound,
     `Urex.Interest.Disclosure.checkpoint_requires, `Urex.Interest.Disclosure.summary_iff,
     `Urex.Interest.Disclosure.unchanged_witness, `Urex.Interest.Disclosure.still_publish_iff,
-    `Urex.Interest.Disclosure.withdraw_iff,
+    `Urex.Interest.Disclosure.withdraw_iff, `Urex.Interest.Disclosure.lastUse_exits,
+    `Urex.Interest.Disclosure.replay_iff, `Urex.Interest.Disclosure.replay_summary_iff,
+    `Urex.Interest.Disclosure.replay_prefix_iff,
     `Urex.PacketRetry.equivalent_iff, `Urex.PacketRetry.realize, `Urex.PacketRetry.no_shared_gate,
     `Urex.GrantHistory.schedule_iff, `Urex.GrantHistory.attainable, `Urex.GrantHistory.minimum,
     `Urex.GrantHistory.fits_budget, `Urex.GrantHistory.alternating_kinds,
