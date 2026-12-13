@@ -299,6 +299,63 @@ func TestSenderProjectionOrder(t *testing.T) {
 	}
 }
 
+// Keep key 1 and insert 7 before the survivors. The old even and odd
+// branches interleave. Key 4 leaves from inside the detached even branch.
+func TestSenderPruneBranches(t *testing.T) {
+	w, ids := projectionSpace(t, 8)
+	w.publish(0, nil)
+	s := senderFor(t, &w, len(ids))
+	accept := func(Offer) error { return nil }
+	until(t, s, accept, func() bool { return s.last.Revision == 1 })
+	before, after := make(map[locus.ID]Value), make(map[locus.ID]Value)
+	for i, key := range [...]uint64{1, 7, 2, 4, 3, 8, 12, 5} {
+		id := s.inside[i].id
+		if key != 7 {
+			before[id] = Value{Key: key}
+		}
+		if key != 4 {
+			after[id] = Value{Key: key}
+		}
+	}
+	w.publish(s.last.Spatial, before)
+	until(t, s, accept, func() bool { return s.last.Revision == 2 })
+	w.publish(s.last.Spatial, after)
+	until(t, s, accept, func() bool { return s.phase == project && s.cursor == len(ids) })
+	// Only keys 2 and 3 start branches. The pending 7 is a negative
+	// child of 3 and must never mark a previous row.
+	for i, marked := range [...]bool{false, true, false, true, true, true} {
+		m := &s.prev[i+1]
+		if (m.link < 0) != marked {
+			t.Fatal("wrong branch mark", m.key, m.link)
+		}
+		if m.key == 4 {
+			prior := slices.Clone(s.prev)
+			err := s.Step(func(o Offer) error {
+				if o.Kind != Leave || o.Key != 4 {
+					t.Fatal("unexpected departure", o)
+				}
+				return iox.ErrWouldBlock
+			})
+			if (err != nil && err != iox.ErrWouldBlock) || !slices.Equal(s.prev, prior) || s.cursor != i+1 {
+				t.Fatal("refusal advanced pruning", err)
+			}
+		}
+		if err := s.Step(accept); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.prev[0].child != [2]int{} || s.prev[0].link < 0 {
+		t.Fatal("incorrect retained root", s.prev[0])
+	}
+	until(t, s, accept, func() bool { return s.last.Revision == 3 })
+	checkBindings(t, s)
+	for i, want := range [...][2]int{{3, 2}, {7, 4}, {5, 0}, {}, {0, 6}, {}, {}} {
+		if s.prev[i].child != want {
+			t.Fatal("incorrect rebuilt children", s.prev[i].key, s.prev[i].child, want)
+		}
+	}
+}
+
 // A reset can interrupt any destructive pass, including the interval
 // after the last value was accepted but before the marker was admitted.
 func TestSenderAbandonRebuild(t *testing.T) {

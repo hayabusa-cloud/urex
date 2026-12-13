@@ -28,8 +28,8 @@ func projectionSpace(t testing.TB, n int) (world, []locus.ID) {
 	return w, ids
 }
 
-// Shift and tail toggle the first and last visible entity respectively.
-// Replace exchanges two disjoint halves. All three keep geometry fixed.
+// Toggle one eligible entity or exchange disjoint halves at fixed geometry.
+// Cluster gives every key the same first 16 branch decisions.
 func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 	t.Helper()
 	var views [2]map[locus.ID]Value
@@ -41,7 +41,11 @@ func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 		if mode == "replace" && i >= len(ids)/2 {
 			side = 1
 		}
-		views[side][id] = Value{Key: uint64(i + 1)}
+		key := uint64(i + 1)
+		if mode == "cluster" {
+			key <<= 16
+		}
+		views[side][id] = Value{Key: key}
 	}
 	s := senderFor(t, &w, len(ids))
 	var checkpoint Cut
@@ -78,10 +82,15 @@ func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 	switch mode {
 	case "stable":
 		views[1] = views[0]
-	case "shift", "tail":
+	case "shift", "middle", "cluster", "tail":
 		views[1] = maps.Clone(views[0])
 		i := 0
-		if mode == "tail" {
+		switch mode {
+		case "middle":
+			i = len(s.inside) / 2
+		case "cluster":
+			i = min(16, len(s.inside)/2)
+		case "tail":
 			i = len(s.inside) - 1
 		}
 		delete(views[1], s.inside[i].id)
@@ -100,7 +109,7 @@ func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 }
 
 func TestSenderChurnAllocations(t *testing.T) {
-	for _, mode := range []string{"stable", "shift", "tail", "replace"} {
+	for _, mode := range []string{"stable", "shift", "middle", "cluster", "tail", "replace"} {
 		w, ids := projectionSpace(t, 64)
 		step := senderCut(t, w, ids, mode)
 		if got := testing.AllocsPerRun(100, step); got != 0 {
@@ -125,7 +134,7 @@ func BenchmarkSenderUnchangedCut(b *testing.B) {
 func BenchmarkSenderChurn(b *testing.B) {
 	for _, n := range []int{8, 64, 4096} {
 		w, ids := projectionSpace(b, n)
-		for _, mode := range []string{"shift", "tail", "replace"} {
+		for _, mode := range []string{"shift", "middle", "cluster", "tail", "replace"} {
 			b.Run(fmt.Sprintf("%s/members=%d", mode, n), func(b *testing.B) {
 				step := senderCut(b, w, ids, mode)
 				b.ReportAllocs()

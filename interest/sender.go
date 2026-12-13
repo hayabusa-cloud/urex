@@ -376,7 +376,13 @@ func (s *Sender) advance(admit func(Offer) error) error {
 				s.bucket(m.id).away = 0
 			}
 			if s.prefix != 0 {
-				*s.suffixLink(m.key, s.prefix) = 0
+				// Only the branch root walks the prefix. Every row
+				// passes the mark to its children, even a marked row.
+				if m.link >= 0 {
+					*s.suffixLink(m.key, s.prefix) = 0
+				}
+				s.markDetached(m.child[0])
+				s.markDetached(m.child[1])
 			}
 			*m = member{}
 			s.cursor++

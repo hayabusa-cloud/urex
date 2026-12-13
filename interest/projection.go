@@ -101,7 +101,7 @@ type name struct {
 
 type member struct {
 	id   locus.ID
-	link int // Next spatial row while in range, next away binding otherwise.
+	link int // Spatial or away successor. Negative marks a detached branch during removals.
 	name
 	version, observation uint64
 }
@@ -146,6 +146,14 @@ func (s *Sender) suffixLink(key uint64, n int) *int {
 		p = &prefix[*p-1].child[bits&1]
 	}
 	return p
+}
+
+// A positive child is a later old row. Capture has detached its
+// resident, if any, so its successor is idle until the row is cleared.
+func (s *Sender) markDetached(child int) {
+	if child > 0 {
+		s.prev[child-1].link = -1
+	}
 }
 
 // Only prefix updates still have a binding. Each other visit extends

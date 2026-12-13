@@ -99,6 +99,54 @@ theorem prune_exact (d : Nat) (t : Tree K) (live : t.Live) (old fresh : List K) 
       remaining, Tree.node.injEq, true_and]
     exact ⟨il _ left _ _, ir _ right _ _⟩
 
+/-- Select the first old insertion below each edge of the retained tree.
+    Different branches may interleave in the scan. -/
+def First (d : Nat) (t : Tree K) (old selected : List K) : Prop :=
+  match t with
+  | .empty => selected = old.take 1
+  | .node _ _ l r =>
+    let lo := List.filter fun k => !bit k d
+    let hi := List.filter fun k => bit k d
+    First (d+1) l (lo old) (lo selected) ∧ First (d+1) r (hi old) (hi selected)
+
+/-- One walk per occupied old branch produces the same tree before row
+    reuse. No shorter list of pruning walks produces that tree. -/
+theorem first_prune_minimal (d : Nat) (t : Tree K) (live : t.Live)
+    (old fresh selected : List K) (first : First bit d t old selected) :
+    let cut := run bit .prune d (run bit .reserve d t (old ++ fresh))
+    cut selected = prune bit d t old fresh ∧
+      ∀ keys, cut keys = prune bit d t old fresh → selected.length ≤ keys.length := by
+  induction t generalizing d old fresh selected with
+  | empty =>
+    change selected = old.take 1 at first
+    subst selected
+    cases old with
+    | nil => exact ⟨rfl, fun _ _ => Nat.zero_le _⟩
+    | cons k ks =>
+      rw [prune_exact bit d .empty live]
+      change let cut := run bit .prune d
+               (run bit .reserve d (.node false k .empty .empty) (ks ++ fresh))
+             cut [k] = .empty ∧ ∀ keys, cut keys = .empty → 1 ≤ keys.length
+      rw [split_run bit (p := .reserve) (Or.inr rfl)]
+      refine ⟨rfl, ?_⟩
+      intro keys hit
+      cases keys with
+      | nil => cases hit
+      | cons => exact Nat.succ_le_succ (Nat.zero_le _)
+  | node b x l r il ir =>
+    obtain ⟨rfl, left, right⟩ := live
+    obtain ⟨lo, hi⟩ := first
+    obtain ⟨leq, lmin⟩ := il _ left _ (fresh.filter fun k => !bit k d) _ lo
+    obtain ⟨req, rmin⟩ := ir _ right _ (fresh.filter fun k => bit k d) _ hi
+    simp only [prune, split_run bit (b := true) (Or.inl rfl), List.filter_append,
+      Tree.node.injEq, true_and]
+    refine ⟨⟨leq, req⟩, ?_⟩
+    intro keys hit
+    rw [List.length_eq_countP_add_countP (fun k => bit k d) (l := selected),
+        List.length_eq_countP_add_countP (fun k => bit k d) (l := keys)]
+    simp only [List.countP_eq_length_filter, decide_not, Bool.decide_eq_true]
+    exact Nat.add_le_add (rmin _ hit.2) (lmin _ hit.1)
+
 theorem suffix_repair_iff (d : Nat) (t : Tree K) (live : t.Live) (old fresh next : List K) :
     run bit .publish d (prune bit d t old fresh) next = run bit .publish d t next ↔
     Covered bit d t old fresh next := by
