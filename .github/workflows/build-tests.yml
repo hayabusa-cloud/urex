@@ -71,7 +71,7 @@ jobs:
       - name: Compile benchmark binaries
         if: inputs.benchmarks
         run: |
-          go test -mod=readonly -c -o "$BUNDLE/normal/" . ./dispatch ./lobby ./lobby/bridge
+          go test -mod=readonly -c -o "$BUNDLE/normal/" . ./dispatch ./lobby ./lobby/bridge ./examples/lobbytcp
           go -C interest test -mod=readonly -c -o "$BUNDLE/normal/" . ./examples/scene
           GOWORK="$JOINT" go test -mod=readonly -c -o "$BUNDLE/normal/" ./examples/testdata/roomview
       - name: Compile coverage suites

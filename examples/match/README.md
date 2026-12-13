@@ -30,7 +30,7 @@ One `Action` call gives all its names the same guard and middleware instances. S
 
 ## Retry under another name
 
-Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a `cove` requirement.
+Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a `cove` requirement. The [TCP example](../lobbytcp/server.go) passes the session and looks up permission only after the message and its exact name are valid.
 
 Pass the request to `Lobby.Decide` only on `dispatch.Hit`. If a local write has to wait, keep the decision for delivery. A new attempt from the client goes through `Decode` again. Once authorized, an exact repeat of the last request in the same live session returns the saved decision and an empty `lobby.Change`.
 

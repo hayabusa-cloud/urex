@@ -92,7 +92,7 @@ jobs:
           for _ in 1 2; do
             run_benchmark urex samples "${sample_flags[@]}" -test.bench "^($families)$"
             run_benchmark interest interest "${sample_flags[@]}" -test.bench '^BenchmarkSenderUnchangedCut$'
-            for suite in dispatch lobby bridge scene roomview; do
+            for suite in dispatch lobby bridge lobbytcp scene roomview; do
               run_benchmark "$suite" "$suite" "${sample_flags[@]}" -test.bench .
             done
           done
@@ -176,6 +176,13 @@ jobs:
           for slots in 1 4097; do row "BenchmarkClaim/$slots" 10 0 "$report/bridge.txt"; done
           for mode in batch scan; do
             for open in 1 4097; do row "BenchmarkStop/$mode/open=$open" 10 0 "$report/bridge.txt"; done
+          done
+          for slots in 1 4097; do
+            for state in live stale; do
+              for index in slot map; do
+                row "BenchmarkReturnPath/$slots/$state/$index" 10 0 "$report/lobbytcp.txt"
+              done
+            done
           done
           row BenchmarkRoomProjection 10 0 "$report/scene.txt"
           for actors in 64 4097; do row "BenchmarkCheckpoint/$actors" 10 0 "$report/scene.txt"; done

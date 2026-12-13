@@ -7,6 +7,7 @@
 package roomview
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -34,16 +35,13 @@ type listener struct {
 
 // Only this goroutine touches the runtime and the origin. Stop while the
 // clients are still connected so retirement needs the other owner's help.
-func serve(o *bridge.Origin, p lobby.Player, ready chan<- listener, stop <-chan struct{}) error {
+func serve(o *bridge.Origin, access lobbytcp.Access, ready chan<- listener, stop <-chan struct{}) error {
 	opts := urex.DefaultRuntimeOptions()
 	opts.MaxConnections, opts.MaxPendingSends, opts.MaxPendingSendBytes = 2, 1, 128
 	opts.Options = append(opts.Options, func(u *uring.Options) {
 		u.Entries, u.LockedBufferMem, u.ReadBufferNum = uring.EntriesNano, uring.BufferSizeLarge, uring.EntriesNano
 	})
-	server, err := lobbytcp.New(o, lobbytcp.Access{
-		Identify: func(urex.ConnContext) lobby.Player { return p },
-		Permit:   func(lobby.Player, lobby.Session) bool { return true },
-	}, opts)
+	server, err := lobbytcp.New(o, access, opts)
 	if err != nil {
 		ready <- listener{err: err}
 		return err
@@ -84,8 +82,11 @@ type pair struct {
 	timeout  *time.Timer
 }
 
-func startPair(t testing.TB) *pair {
+func startPair(t testing.TB, permit func(lobby.Player, lobby.Session) bool) *pair {
 	t.Helper()
+	if permit == nil {
+		permit = func(lobby.Player, lobby.Session) bool { return true }
+	}
 	p := &pair{game: newGame(t)}
 	b, err := bridge.New(p.rooms, 2, 1, 1)
 	if err != nil {
@@ -129,7 +130,11 @@ func startPair(t testing.TB) *pair {
 	for i := range p.clients {
 		ready := make(chan listener, 1)
 		loops++
-		go func() { done <- serve(b.Origin(i), lobby.Player(i+1), ready, stop) }()
+		access := lobbytcp.Access{
+			Identify: func(urex.ConnContext) lobby.Player { return lobby.Player(i + 1) },
+			Permit:   permit,
+		}
+		go func() { done <- serve(b.Origin(i), access, ready, stop) }()
 		l := <-ready
 		if l.err != nil {
 			t.Fatal(l.err)
@@ -191,7 +196,7 @@ func send(t testing.TB, c net.Conn, q lobby.Request, path, split bool) {
 	}
 }
 
-func readReply(t testing.TB, c net.Conn) lobby.Decision {
+func readReply(t testing.TB, c io.Reader) lobby.Decision {
 	var buf [1 + match.ReplySize]byte
 	if _, err := io.ReadFull(c, buf[:]); err != nil {
 		t.Fatal(err)
@@ -204,7 +209,7 @@ func readReply(t testing.TB, c net.Conn) lobby.Decision {
 }
 
 func TestTwoLoops(t *testing.T) {
-	p := startPair(t)
+	p := startPair(t, nil)
 	ref, a, b := claimedGame(t)
 	if p.sessions != [2]lobby.Session{a, b} {
 		t.Fatal("different initial claims", p.sessions)
@@ -285,6 +290,111 @@ func TestTwoLoops(t *testing.T) {
 	}
 }
 
+func TestRefusalCrossesRetry(t *testing.T) {
+	t.Run("granted", func(t *testing.T) { crossRefusal(t, false) })
+	t.Run("revoked", func(t *testing.T) { crossRefusal(t, true) })
+}
+
+func crossRefusal(t *testing.T, revoke bool) {
+	// While the owner is paused, B has no answers to offer. Each grant
+	// check then identifies an input, independent of TCP segmentation.
+	watch := make(chan chan struct{}, 1)
+	revoked := make(chan struct{})
+	p := startPair(t, func(player lobby.Player, _ lobby.Session) bool {
+		if player == 2 {
+			select {
+			case <-revoked:
+				return false
+			case seen := <-watch:
+				close(seen)
+			default:
+			}
+		}
+		return true
+	})
+	ref, a, b := claimedGame(t)
+	fill := lobby.Request{Op: lobby.Fill, Sequence: 1}
+	send(t, p.clients[0], fill, false, false)
+	p.decide(t)
+	seat := ref.decide(t, a, fill)
+	if readReply(t, p.clients[0]) != seat || p.check(t) != ref.check(t) {
+		t.Fatal("initial placement")
+	}
+
+	// Close the only room to new players. Leave B's refusal unread.
+	room := seat.Membership.Room
+	if !p.rooms.SetOpen(room, false) || !ref.rooms.SetOpen(room, false) {
+		t.Fatal("missing room", room)
+	}
+	send(t, p.clients[1], fill, true, false)
+	p.decide(t)
+	refused, x := ref.rooms.Decide(b, fill)
+	if !refused.Decided || refused.Result != lobby.PoolFull || x != (lobby.Change{}) {
+		t.Fatal(refused, x)
+	}
+	in := bufio.NewReader(p.clients[1])
+	if _, err := in.Peek(1); err != nil {
+		t.Fatal(err)
+	}
+	leave := lobby.Request{Op: lobby.Leave, Sequence: 2, Seat: seat.Membership}
+	send(t, p.clients[0], leave, true, false)
+	p.decide(t)
+	left := ref.decide(t, a, leave)
+	empty := ref.check(t)
+	if readReply(t, p.clients[0]) != left || p.check(t) != empty {
+		t.Fatal("departure diverged")
+	}
+
+	input := func(q lobby.Request, path bool) {
+		t.Helper()
+		seen := make(chan struct{})
+		watch <- seen
+		send(t, p.clients[1], q, path, !path)
+		select {
+		case <-seen:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing input", q)
+		}
+	}
+	input(fill, false)
+	pending := match.Pending{Session: b, Request: fill}
+	if got := pending.Step(readReply(t, in)).Observe(); got != refused {
+		t.Fatal("original refusal", got, refused)
+	}
+	next := lobby.Request{Op: lobby.Fill, Sequence: 2}
+	input(next, true)
+	if revoke {
+		close(revoked)
+	}
+
+	// The loop must finish admitting the successor before it can offer
+	// the retry's answer. Only the successor may create a new room.
+	p.decide(t)
+	if again, delta := ref.rooms.Decide(b, fill); again != refused || delta != (lobby.Change{}) || p.check(t) != empty {
+		t.Fatal("replay changed the room", again, delta)
+	}
+	p.decide(t)
+	if revoke {
+		// The second owner turn must retire B without publishing the fill.
+		ref.change(ref.rooms.Retire(b))
+		if p.check(t) != empty || ref.check(t) != empty {
+			t.Fatal("revoked successor changed the room")
+		}
+		if _, err := in.ReadByte(); err != io.EOF {
+			t.Fatal("expected close without a reply", err)
+		}
+		if p.owner.Step(p.change) {
+			t.Fatal("extra owner turn after retirement")
+		}
+		return
+	}
+	want := ref.decide(t, b, next)
+	got := readReply(t, in)
+	if got != want || got.Membership.Room.Generation <= room.Generation || p.check(t) != ref.check(t) {
+		t.Fatal("successor", got, want)
+	}
+}
+
 // Sample the entire process, including the two idle runtimes in TCP cases.
 func processCPU(b *testing.B) int64 {
 	const processClock = 2 // Linux CLOCK_PROCESS_CPUTIME_ID
@@ -295,82 +405,166 @@ func processCPU(b *testing.B) int64 {
 	return ts.Sec*int64(time.Second) + ts.Nsec
 }
 
-// Time the same stationary leave and reentry workload with and without TCP.
+// A joins once. B alternates between filling the remaining seat and leaving.
+// Only the client's last matched decision can supply the seat for a leave.
+func nextRequest(last lobby.Decision) lobby.Request {
+	q := lobby.Request{Sequence: last.Sequence + 1, Op: lobby.Fill}
+	if last.Membership.Generation != 0 {
+		q.Op, q.Seat = lobby.Leave, last.Membership
+	}
+	return q
+}
+
+type roomRun struct {
+	*pair
+	initial uint64
+	a, b    lobby.Decision // last matched reply for each player
+}
+
+func newRoomRun(t testing.TB, network bool) *roomRun {
+	var p *pair
+	if network {
+		p = startPair(t, nil)
+	} else {
+		g, a, b := claimedGame(t)
+		p = &pair{game: g, sessions: [2]lobby.Session{a, b}}
+	}
+	return &roomRun{pair: p, initial: p.world.Revision()}
+}
+
+// A's admission and each turn by B must advance the world exactly once.
+// Predict the checkpoint from the replies alone, including both players' bytes.
+func (r *roomRun) expected() publication {
+	want := publication{
+		revision: r.initial + 1 + r.b.Sequence,
+		seats:    [2]lobby.Membership{r.a.Membership},
+		values:   [2][2]byte{{'A'}},
+	}
+	if r.b.Sequence%2 == 1 {
+		want.seats[1] = r.b.Membership
+		want.values = [2][2]byte{{'A', 'B'}, {'A', 'B'}}
+	}
+	return want
+}
+
+type timing struct {
+	decision, reply, checkpoint, stalled time.Duration
+}
+
+func (r *roomRun) turn(t testing.TB, delay time.Duration) timing {
+	i, last := 1, &r.b
+	if !r.a.Decided {
+		i, last = 0, &r.a
+	}
+	q := nextRequest(*last)
+	var d lobby.Decision
+	var sample timing
+	start := time.Now()
+	if c := r.clients[i]; c != nil {
+		send(t, c, q, false, false)
+		if delay > 0 {
+			since := time.Now()
+			time.Sleep(delay)
+			sample.stalled = time.Since(since)
+		}
+		r.decide(t)
+		sample.decision = time.Since(start)
+		d = readReply(t, c)
+		sample.reply = time.Since(start)
+	} else {
+		var x lobby.Change
+		d, x = r.rooms.Decide(r.sessions[i], q)
+		r.change(x)
+		sample.decision = time.Since(start)
+		sample.reply = sample.decision // The owner returns the reply directly.
+	}
+	pending := match.Pending{Session: r.sessions[i], Request: q}
+	answer := pending.Step(d).Observe()
+	if !answer.Decided || answer.Result != lobby.OK {
+		t.Fatal("unexpected reply", q, d)
+	}
+	r.sync(t)
+	sample.checkpoint = time.Since(start)
+
+	*last = answer
+	if got, want := r.published(t), r.expected(); got != want {
+		t.Fatal("checkpoint", q, got, "want", want)
+	}
+	return sample
+}
+
+func TestRoomRoundTrip(t *testing.T) {
+	for _, name := range []string{"direct", "tcp"} {
+		t.Run(name, func(t *testing.T) {
+			r := newRoomRun(t, name == "tcp")
+			r.turn(t, 0)
+			var generation, observation uint64
+			for range 4 {
+				r.turn(t, 0)
+				m := r.b.Membership
+				obs, _, _ := r.views[0].Lookup(2)
+				if m.Generation <= generation || obs == observation {
+					t.Fatal("reentry reused a seat or observation", m, obs)
+				}
+				generation, observation = m.Generation, obs
+				r.turn(t, 0)
+			}
+		})
+	}
+}
+
+// Two successful fills in place of leave and reentry give the same final
+// visibility without advancing the seat or revision.
+func TestUnchangedFill(t *testing.T) {
+	r := newRoomRun(t, false)
+	r.turn(t, 0)
+	r.turn(t, 0)
+	before := r.published(t)
+	for _, seq := range []uint64{2, 3} {
+		q := lobby.Request{Sequence: seq, Op: lobby.Fill}
+		pending := match.Pending{Session: r.sessions[1], Request: q}
+		r.b = pending.Step(r.game.decide(t, pending.Session, q)).Observe()
+		if !r.b.Decided || r.b.Membership != before.seats[1] {
+			t.Fatal("expected another success in the same seat", r.b)
+		}
+	}
+	// Even the seats in the replies agree. Only the revision exposes the gap.
+	want := before
+	want.revision += 2
+	if got, predicted := r.check(t), r.expected(); got != before || predicted != want {
+		t.Fatal("expected a two-revision gap", got, predicted)
+	}
+}
+
 // Each sample starts at issue. The owner drives the checkpoint after the reply.
 func BenchmarkRoomRoundTrip(b *testing.B) {
 	for _, name := range []string{"direct", "tcp", "tcp-delayed"} {
 		b.Run(name, func(b *testing.B) {
-			network := name != "direct"
 			setup := time.Now()
-			var p *pair
-			if network {
-				p = startPair(b)
-			} else {
-				p = &pair{game: newGame(b)}
-				for i := range p.sessions {
-					s := lobby.Session{Slot: uint32(i), Generation: 1}
-					if p.rooms.Claim(s, lobby.Player(i+1)) != lobby.OK {
-						b.Fatal("claim")
-					}
-					p.sessions[i] = s
-				}
-				b.Cleanup(func() {
-					for _, s := range p.sessions {
-						p.change(p.rooms.Retire(s))
-					}
-					p.sync(b)
-					if err := p.world.Close(); err != nil || !p.world.Settled() {
-						b.Fatal(err)
-					}
-				})
-			}
+			r := newRoomRun(b, name != "direct")
 			provision := time.Since(setup)
-			const limit = 4096
-			var times [3][limit]int64
-			var stalled time.Duration
-			turn := func(i int, q lobby.Request, sample int) {
-				start := time.Now()
-				var d lobby.Decision
-				if network {
-					send(b, p.clients[i], q, false, false)
-					if name == "tcp-delayed" && i == 1 {
-						since := time.Now()
-						time.Sleep(200 * time.Microsecond)
-						stalled += time.Since(since)
-					}
-					p.decide(b)
-				} else {
-					var x lobby.Change
-					d, x = p.rooms.Decide(p.sessions[i], q)
-					p.change(x)
-				}
-				times[0][sample] = time.Since(start).Nanoseconds()
-				if network {
-					d = readReply(b, p.clients[i])
-				}
-				times[1][sample] = time.Since(start).Nanoseconds()
-				pending := match.Pending{Session: p.sessions[i], Request: q}
-				if !pending.Step(d).Observe().Decided || d.Result != lobby.OK {
-					b.Fatal(d)
-				}
-				p.sync(b)
-				times[2][sample] = time.Since(start).Nanoseconds()
-			}
-			turn(0, lobby.Request{Op: lobby.Fill, Sequence: 1}, 0)
-			first := times[2][0]
+			first := r.turn(b, 0).checkpoint
 			idle, cpu := time.Now(), processCPU(b)
 			time.Sleep(100 * time.Millisecond)
 			cpu = processCPU(b) - cpu
 			idleWall := time.Since(idle)
-			seq := uint64(0)
+			var delay, stalled time.Duration
+			if name == "tcp-delayed" {
+				delay = 200 * time.Microsecond
+			}
+			const limit = 4096
+			var times [3][limit]int64
 			b.ReportAllocs()
 			for b.Loop() {
-				q := lobby.Request{Op: lobby.Fill, Sequence: seq + 1}
-				if m := p.seats[1]; m.Generation != 0 {
-					q.Op, q.Seat = lobby.Leave, m
-				}
-				turn(1, q, int(seq%limit))
-				seq++
+				sample := r.turn(b, delay)
+				i := (r.b.Sequence - 1) % limit
+				times[0][i] = sample.decision.Nanoseconds()
+				times[1][i] = sample.reply.Nanoseconds()
+				times[2][i] = sample.checkpoint.Nanoseconds()
+				stalled += sample.stalled
+			}
+			if r.b.Sequence != uint64(b.N) {
+				b.Fatal("turn count", r.b.Sequence, b.N)
 			}
 			b.ReportMetric(float64(provision.Nanoseconds()), "setup-ns")
 			b.ReportMetric(float64(first), "first-checkpoint-ns")

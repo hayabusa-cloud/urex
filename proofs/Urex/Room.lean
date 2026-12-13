@@ -526,6 +526,31 @@ theorem replay (act : W → C → W × D) (w later : W) (l : Ledger C D) (c : C)
     turn act later first.2.1 (l.last + 1) c = (later, first.2.1, first.2.2) := by
   simp [turn, Option.bind]
 
+/-- A client can observe only transferred replies. Ordered requests place
+    the pending number at or beyond the last transfer. Exactly up to a
+    window of one, any later number must cross a replay of its predecessor. -/
+theorem overlap_bound_iff (window : Nat) :
+    (∀ seen sent pending incoming : Nat,
+      seen ≤ sent → sent ≤ pending → incoming ≤ seen + window → pending < incoming →
+      seen = pending ∧ sent = pending ∧ incoming = pending + 1) ↔ window ≤ 1 := by
+  constructor
+  · intro h
+    have := h 1 1 2 3 (by decide) (by decide)
+    omega
+  · intros
+    omega
+
+/-- The binding already transferred the saved decision. Only an exact
+    retry can return another decision at that number. Its turn can then
+    be omitted before running the held successor. -/
+theorem retry_handoff_iff (act : W → C → W × D) (w : W) (n : Nat)
+    (saved retry next : C) (d : D) :
+    let l : Ledger C D := ⟨n, some (saved, d)⟩
+    let r := turn act w l n retry
+    r.2.2.isSome = true ↔ retry = saved ∧ r = (w, l, some d) ∧
+      turn act r.1 r.2.1 (n + 1) next = turn act w l (n + 1) next := by
+  by_cases same : retry = saved <;> simp [turn, Option.bind, same]
+
 /-- A later retry can probe any one of the waiting sessions. Exactly the
     vector of decoded commands must be recoverable, even when the original
     answers coincide and other sessions change the world before the probe. -/
@@ -588,6 +613,59 @@ theorem leave_width (bits : Nat) :
   have size := Nat.log2_lt (n := count - 1) (k := bits) (by decide)
   rw [show (count - 1).log2 = 319 by decide] at size
   omega
+
+-- If one coordinate omits at most 1/m, d coordinates omit at most d/m.
+private theorem powerSlack (a b m : Nat) (small : a ≤ b) (step : m * b ≤ m * a + b)
+    (d : Nat) : m * b ^ d ≤ m * a ^ d + d * b ^ d := by
+  induction d with
+  | zero => simp
+  | succ d ih =>
+    calc
+      m * b ^ (d + 1) = m * b * b ^ d := by rw [Nat.pow_succ', Nat.mul_assoc]
+      _ ≤ (m * a + b) * b ^ d := Nat.mul_le_mul_right _ step
+      _ = a * (m * b ^ d) + b ^ (d + 1) := by
+        rw [Nat.add_mul, Nat.pow_succ']
+        ac_rfl
+      _ ≤ a * (m * a ^ d + d * b ^ d) + b ^ (d + 1) :=
+        Nat.add_le_add_right (Nat.mul_le_mul_left _ ih) _
+      _ = m * a ^ (d + 1) + a * (d * b ^ d) + b ^ (d + 1) := by
+        rw [Nat.mul_add, Nat.pow_succ' (m := a)]
+        ac_rfl
+      _ ≤ m * a ^ (d + 1) + b * (d * b ^ d) + b ^ (d + 1) :=
+        Nat.add_le_add_right (Nat.add_le_add_left (Nat.mul_le_mul_right _ small) _) _
+      _ = m * a ^ (d + 1) + (d + 1) * b ^ (d + 1) := by
+        rw [Nat.succ_mul, Nat.pow_succ' (m := b)]
+        ac_rfl
+
+set_option exponentiation.threshold 320 in
+/-- Fix the sessions and sequence numbers. Even a joint code for independent
+    Leave commands needs 320 bits per wait at every supported depth. Adding
+    Join, Fill, Status and all free links costs no further bits. -/
+theorem successor_width (depth bits : Nat) (limit : depth < 2 ^ 32) :
+    let leave := 2 ^ 128 * (2 ^ 64 - 1) ^ 3
+    let states := leave + (2 ^ 64 * (2 ^ 64 - 1) + 2 ^ 32 + 1 + 2 ^ 32)
+    (leave ^ depth ≤ 2 ^ bits ↔ 320 * depth ≤ bits) ∧
+    (states ^ depth ≤ 2 ^ bits ↔ 320 * depth ≤ bits) := by
+  intro leave states
+  have slack := powerSlack leave (2 ^ 320) (2 ^ 33) (by decide) (by decide) depth
+  have pos : 0 < (2 ^ 320) ^ depth := Nat.pow_pos (by decide)
+  have used := Nat.mul_le_mul_right ((2 ^ 320) ^ depth) (show depth ≤ 2 ^ 32 - 1 by omega)
+  have dense : (2 ^ 320) ^ depth < 2 * leave ^ depth := by omega
+  have lower : leave ^ depth ≤ 2 ^ bits → 320 * depth ≤ bits := by
+    intro fits
+    apply Nat.le_of_not_lt
+    intro short
+    have h := Nat.pow_le_pow_right (by decide : 0 < 2) (show bits + 1 ≤ 320 * depth by omega)
+    rw [Nat.pow_succ, Nat.pow_mul] at h
+    omega
+  have upper : 320 * depth ≤ bits → states ^ depth ≤ 2 ^ bits := by
+    intro fits
+    apply Nat.le_trans _ (Nat.pow_le_pow_right (by decide : 0 < 2) fits)
+    rw [Nat.pow_mul]
+    exact Nat.pow_le_pow_left (by decide) _
+  have sub := Nat.pow_le_pow_left (by decide : leave ≤ states) depth
+  exact ⟨⟨lower, fun h => Nat.le_trans sub (upper h)⟩,
+    ⟨fun h => lower (Nat.le_trans sub h), upper⟩⟩
 
 /-- An origin may read any request bit while the owner fills the answer.
     The owner writes only answer bits outside the request. This protocol
@@ -1266,6 +1344,48 @@ theorem pass_iff (due extra : List Nat) (unique : (due ++ extra).Nodup) :
       simp [fresh] at present
     · intro eq
       exact (fresh (List.mem_of_getLast? (eq.trans endpoint))).elim
+
+/-- Count offers while all n replies stall and no other work arrives.
+    With cross set, continue past a wait already due when service ends.
+    Only the original timer can expire. A fresh interval starts after service. -/
+inductive RefusalRun (n : Nat) (cross : Bool) : Bool → Nat → Nat → Prop where
+  | stop {armed due} : RefusalRun n cross armed due 0
+  | offer {armed due k} :
+      RefusalRun n cross armed due k → RefusalRun n cross armed (due + 1) (k + 1)
+  | expire {due k} : 0 < n → 0 < due + cross.toNat →
+      RefusalRun n cross false (n - 1) k → RefusalRun n cross true due (k + 1)
+
+/-- Expiry just before the last turn permits due + n - 1 offers before
+    the first wait. Expiry during that turn permits due + n through
+    the already due wait. Both bounds are tight and cover every prefix. -/
+theorem refusal_run_iff (n due offers : Nat) (cross armed : Bool) :
+    RefusalRun n cross armed due offers ↔
+      offers ≤ due ∨ armed = true ∧ 0 < due + cross.toNat ∧ offers < due + n + cross.toNat := by
+  have bit : cross.toNat ≤ 1 := by cases cross <;> decide
+  constructor
+  · intro trace
+    induction trace with
+    | stop => exact .inl (Nat.zero_le _)
+    | offer _ ih =>
+      rcases ih with h | ⟨h, _, bound⟩
+      · exact .inl (by omega)
+      · exact .inr ⟨h, by omega, by omega⟩
+    | expire _ allowed _ ih =>
+      simp at ih
+      exact .inr ⟨rfl, allowed, by omega⟩
+  · induction offers generalizing due armed with
+    | zero => exact fun _ => .stop
+    | succ k ih =>
+      intro h
+      rcases h with plain | ⟨rfl, allowed, bound⟩
+      · cases due with
+        | zero => omega
+        | succ due => exact .offer (ih _ _ (.inl (by omega)))
+      · by_cases fits : k < n
+        · exact .expire (by omega) allowed (ih _ _ (.inl (by omega)))
+        · cases due with
+          | zero => omega
+          | succ due => exact .offer (ih _ _ (.inr ⟨rfl, by omega, by omega⟩))
 
 /-- A batch of origins raises the union of their signal bits. -/
 def signals {Origin Bit : Type} (mark : Origin → Bit → Prop)
