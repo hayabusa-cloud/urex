@@ -7,6 +7,7 @@
 package urex
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"testing"
@@ -27,6 +28,88 @@ func attemptState(t *testing.T) (*Datagrams, PacketAttempt) {
 	p.records[p.head].publishedAt = time.Now()
 	p.txToken = 11
 	return p, PacketAttempt{published: r.queued}
+}
+
+func TestPacketWireSubmitPressure(t *testing.T) {
+	h := newPacketWireHarness(t, true)
+	p := h.host
+	spare := h.rt.ring.ExtSQE()
+	if spare == nil {
+		t.Fatal("missing submission context")
+	}
+	holdSpareContexts(t, h.rt.backend)
+
+	// RX has a dedicated context. Refuse the echo, then take the only
+	// available context again between the readiness check and the retry.
+	echo := p.options.OnPacket
+	var packet Packet
+	p.options.OnPacket = func(v PacketView) {
+		p.options.OnPacket = echo
+		echo(v)
+		h.rt.ring.PutExtSQE(spare)
+		packet = h.pending
+		if packet == (Packet{}) || p.txToken != 0 || p.waitKind != PacketWaitSubmit {
+			t.Error("refused echo did not park")
+		}
+	}
+	wakes := 0
+	writable := p.options.OnWritable
+	p.options.OnWritable = func(w PacketWait, err error) {
+		wakes++
+		if wakes == 1 {
+			ctx := h.rt.ring.ExtSQE()
+			if ctx == nil {
+				t.Fatal("missing context at wake")
+			}
+			defer h.rt.ring.PutExtSQE(ctx)
+		}
+		writable(w, err)
+		if wakes == 1 && (h.pending != packet || p.txToken != 0 || p.waitKind != PacketWaitSubmit) {
+			t.Error("advisory wake lost the sealed packet or its successor wait")
+		}
+	}
+	h.cycle()
+	if h.finished != 1 || !bytes.Equal(h.in.data, h.out.data) {
+		t.Fatalf("echo after pressure: finished=%d payload=%q", h.finished, h.in.data)
+	}
+	if wakes < 3 || h.pending != (Packet{}) || p.waitKind != 0 || p.outstanding != 0 {
+		t.Fatalf("unsettled echo: wakes=%d wait=%d outstanding=%d", wakes, p.waitKind, p.outstanding)
+	}
+}
+
+func TestPacketWireAttemptResults(t *testing.T) {
+	for _, tc := range []struct {
+		res   int32
+		retry bool
+		err   error
+	}{
+		{-int32(zcall.EAGAIN), true, nil},
+		{-int32(zcall.EINTR), true, nil},
+		{-int32(zcall.EMSGSIZE), false, zcall.Errno(zcall.EMSGSIZE)},
+		{0, false, io.ErrShortWrite},
+		{2, false, io.ErrShortWrite},
+	} {
+		p, a := attemptState(t)
+		h := &packetWireHarness{host: p}
+		p.options.OnAttempt, p.options.OnWritable = h.attempt, h.writable
+		w, err := p.WaitWritable(PacketWaitSubmit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.complete(packetSend, &uring.ExtCQE{Res: tc.res})
+		pending := h.pending != (Packet{})
+		if _, valid := a.Observe(); valid || h.err != tc.err || h.finished != 0 || pending != tc.retry {
+			t.Fatalf("result %d: valid=%t err=%v finished=%d pending=%v", tc.res, valid, h.err, h.finished, h.pending)
+		}
+		if tc.retry {
+			if p.waitGeneration != w.generation || !p.notifyWait(ErrClosed) || h.err != ErrClosed || h.pending != (Packet{}) {
+				t.Fatalf("result %d: retry did not retire with its original wait", tc.res)
+			}
+		}
+		if p.outstanding != 0 {
+			t.Fatalf("result %d: leaked packet", tc.res)
+		}
+	}
 }
 
 func TestPacketAttemptTerminalControls(t *testing.T) {
@@ -265,5 +348,6 @@ func TestPacketWaitNativeReadinessCancellation(t *testing.T) {
 	if wakes != 1 || observed != v || p.txToken != 0 || p.txCancel != 0 || p.txRetired != nil {
 		t.Fatalf("successor wake: count=%d target=%v cancel=%v", wakes, p.txToken, p.txCancel)
 	}
+	p.options.OnWritable = h.writable
 	h.cycle() // Scoped poll cancellation left the shared UDP host usable.
 }
