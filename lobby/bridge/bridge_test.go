@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"code.hybscloud.com/cove"
 	"code.hybscloud.com/iox"
+	"code.hybscloud.com/kont"
 	"code.hybscloud.com/urex/examples/match"
 	"code.hybscloud.com/urex/lobby"
 )
@@ -31,6 +33,68 @@ func owner(t testing.TB, loops, slots, depth int) *Owner {
 }
 
 func take(lobby.Decision) bool { return true }
+
+func TestPolicyReplay(t *testing.T) {
+	var grants, costs, changes int
+	allowed := false
+	preferred := uint32(1)
+	l, err := lobby.NewWithPolicy(1, []lobby.Pool{{Rooms: 2, Seats: 1}},
+		lobby.RequireEffects(
+			func(lobby.Candidate) kont.Expr[bool] { return kont.ExprPerform(kont.Ask[bool]{}) },
+			lobby.Handle(func(v cove.View[lobby.Candidate, kont.Ask[bool]]) bool {
+				grants++
+				return v.Ctx.Player == 7 && allowed
+			}),
+		),
+		lobby.Prefer(func(c lobby.Candidate) uint64 {
+			costs++
+			if c.Player == 7 && c.Room.Slot == preferred {
+				return 0
+			}
+			return 1
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(l, 1, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := b.Origin(0)
+	s, err := o.Claim(7)
+	if err != nil || !b.Step(nil) || !o.Step(take) {
+		t.Fatal("claim", err)
+	}
+	fill := func(seq uint64) (d lobby.Decision) {
+		t.Helper()
+		if err := o.Submit(s, lobby.Request{Sequence: seq, Op: lobby.Fill}); err != nil {
+			t.Fatal(err)
+		}
+		if !b.Step(func(lobby.Change) { changes++ }) || !o.Step(func(reply lobby.Decision) bool {
+			d = reply
+			return true
+		}) || !d.Decided {
+			t.Fatal("missing decision", seq)
+		}
+		return d
+	}
+	denied := fill(1)
+	allowed = true
+	if d := fill(1); d != denied || d.Result != lobby.Ineligible || grants != 2 || costs != 0 || changes != 0 {
+		t.Fatal(d, grants, costs, changes)
+	}
+	placed := fill(2)
+	preferred = 0
+	if d := fill(2); d != placed || d.Result != lobby.OK || d.Membership.Room.Slot != 1 || grants != 4 || costs != 2 || changes != 1 {
+		t.Fatal(d, grants, costs, changes)
+	}
+	o.Stop()
+	var retired lobby.Change
+	if !b.Step(func(x lobby.Change) { retired = x }) || !o.Step(take) || !o.Settled() || retired.Before != placed.Membership {
+		t.Fatal("retirement", retired)
+	}
+}
 
 // Walk children in logical order, independently of the rank arithmetic.
 // A padding leaf or a retired slot still on loan belongs to neither set.

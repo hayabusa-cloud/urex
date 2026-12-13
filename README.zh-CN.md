@@ -139,6 +139,8 @@ printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 
 服务端会重新检查权限。只要权限仍然有效，在同一会话中沿用序号 1 重发原请求，得到的仍是 `PoolFull`。用序号 2 发起新请求，才有机会获得空位。在[房间视野示例](examples/testdata/roomview/README.md)中，两名玩家即使站在原地不动，进入同一个房间后也能看到彼此。
 
+使用 [lobby.NewWithPolicy](lobby/example_test.go)，可以优先选择人数最少的开放房间，也可以在有玩家入座期间要求新玩家持有邀请。
+
 ## 安装
 
 ```sh

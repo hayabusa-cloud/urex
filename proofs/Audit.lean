@@ -51,6 +51,7 @@ import Urex.InterestDisclosure
 import Urex.InterestService
 import Urex.InterestCutService
 import Urex.Room
+import Urex.Placement
 import Lean
 
 open Lean Elab Command in
@@ -64,6 +65,10 @@ run_cmd do
     `Urex.Room.promotion_iff,
     `Urex.Room.paired_step, `Urex.Room.exclusive,
     `Urex.Room.room_first_iff, `Urex.Room.grant_prefix_iff,
+    `Urex.Room.binding_iff, `Urex.Room.bound_operation,
+    `Urex.Room.shallow_grant_iff, `Urex.Room.shallow_cost_iff,
+    `Urex.Room.ranked_choice, `Urex.Room.ranked_prefix_iff,
+    `Urex.Room.limited_ranked, `Urex.Room.cost_observation_iff, `Urex.Room.final_price_iff,
     `Urex.Room.seat_path_iff, `Urex.Room.seat_storage, `Urex.Room.seat_flip_iff,
     `Urex.Room.replay,
     `Urex.Room.overlap_bound_iff, `Urex.Room.retry_handoff_iff, `Urex.Room.waiting_summary_iff,

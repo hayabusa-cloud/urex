@@ -185,6 +185,10 @@ jobs:
             done
             row BenchmarkDecision 10 0 "$report/lobby.txt"
             row BenchmarkLastGrant 10 0 "$report/lobby.txt"
+            for mode in direct effect bound; do
+              row "BenchmarkPolicy/$mode/ms" 10 0 "$report/lobby.txt"
+              row "BenchmarkPolicy/$mode/us" 10 0 "$report/lobby.txt"
+            done
             for rooms in 1 64 4096; do
               row "BenchmarkPreferredRoom/rooms=$rooms" 10 0 "$report/lobby.txt"
             done

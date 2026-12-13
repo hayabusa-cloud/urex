@@ -139,6 +139,8 @@ Le joueur utilise le code `0x2101` pour la première demande, puis le chemin `/m
 
 Le serveur vérifie de nouveau l’autorisation. Si le joueur est toujours autorisé et répète sa demande dans la même session avec le numéro de séquence 1, il reçoit la décision initiale, `PoolFull`. Une nouvelle demande portant le numéro 2 permet au joueur d’obtenir la place. Dans l’[exemple de visibilité](examples/testdata/roomview/README.md), deux joueurs immobiles peuvent se voir dès qu’ils se retrouvent dans la même salle.
 
+Avec [lobby.NewWithPolicy](lobby/example_test.go), vous pouvez privilégier la salle ouverte la moins occupée ou exiger une invitation tant qu’un joueur occupe une place.
+
 ## Installation
 
 ```sh

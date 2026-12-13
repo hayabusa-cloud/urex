@@ -132,30 +132,40 @@ type argument struct {
 // Pool reserves Rooms slots, each with Seats places. Pool IDs are zero-based.
 type Pool struct{ Rooms, Seats int }
 
-// Eligible checks an unseated player's candidate room on the owner. The
-// grant covers every available seat in that room. For creation the room
-// is prospective. Fill checks live rooms in descending occupancy order,
-// then prospective rooms, breaking ties by slot. It stops at the first
-// grant. The predicate must be bounded, pure and non-reentrant.
+// Eligible grants an unseated player any available seat in a room.
+// For creation, room names the prospective incarnation. The predicate
+// runs on the owner and must be pure, bounded and non-reentrant.
 type Eligible func(player Player, room Room, creating bool) bool
 
 // Lobby remembers the last sequence, operation, argument and result code
-// for each live session.
-// Use the pointer returned by New. A copy would share the claims but
-// have its own root for the player index.
+// for each live session. Use the pointer returned by New or NewWithPolicy.
+// A copy would share the claims but have its own root for the player index.
 type Lobby struct {
-	claims   []claim
-	players  uint32 // Root of the live player index, slot plus one.
-	pools    []pool
-	eligible Eligible
+	claims  []claim
+	players uint32 // Root of the live player index, slot plus one.
+	pools   []pool
+	policy  Policy
 }
 
 // ErrConfig indicates invalid or unrepresentable capacities.
 var ErrConfig = errors.New("lobby: invalid capacities")
 
-// New provisions all slots. A nil predicate allows every player.
-// The caller must provide enough memory for the configured capacities.
+// New provisions all slots. A nil predicate allows every player. Fill stops
+// at the first grant in descending occupancy order, breaking ties by slot.
 func New(sessions int, pools []Pool, eligible Eligible) (*Lobby, error) {
+	if eligible == nil {
+		return NewWithPolicy(sessions, pools)
+	}
+	return NewWithPolicy(sessions, pools, Require(func(c Candidate) bool {
+		return eligible(c.Player, c.Room, c.Occupied == 0)
+	}))
+}
+
+// NewWithPolicy provisions all slots and installs each middleware once,
+// first outermost. Middleware functions must be non-nil. Without middleware
+// it behaves like New with a nil predicate.
+// The caller must provide enough memory for the configured capacities.
+func NewWithPolicy(sessions int, pools []Pool, middleware ...Middleware) (*Lobby, error) {
 	if sessions < 1 || sessions > math.MaxUint32 || len(pools) == 0 || len(pools) > math.MaxUint32 {
 		return nil, ErrConfig
 	}
@@ -176,7 +186,10 @@ func New(sessions int, pools []Pool, eligible Eligible) (*Lobby, error) {
 		nrooms += p.Rooms
 		nwords += p.Rooms * words
 	}
-	l := &Lobby{claims: make([]claim, sessions), pools: make([]pool, len(pools)), eligible: eligible}
+	l := &Lobby{claims: make([]claim, sessions), pools: make([]pool, len(pools))}
+	for i := len(middleware) - 1; i >= 0; i-- {
+		l.policy = middleware[i](l.policy)
+	}
 	rooms, seats := make([]room, nrooms), make([]uint64, nwords)
 	for i, config := range pools {
 		p := &l.pools[i]
@@ -237,6 +250,9 @@ func (l *Lobby) Retire(s Session) Change {
 	}
 	l.removePlayer(c)
 	*c = claim{generation: s.Generation}
+	if delta.Player != 0 && l.policy.Changed != nil {
+		l.policy.Changed(delta)
+	}
 	return delta
 }
 
@@ -305,6 +321,9 @@ func (l *Lobby) Decide(s Session, r Request) (d Decision, change Change) {
 		d.Membership = c.seat.membership(s)
 		if old != c.seat {
 			change = Change{Player: c.player, Before: old.membership(s), After: d.Membership}
+			if l.policy.Changed != nil {
+				l.policy.Changed(change)
+			}
 		}
 	}
 	return d, change

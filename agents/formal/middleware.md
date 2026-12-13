@@ -51,6 +51,16 @@ multi_call_source_projection requires
 
 Both framing middlewares may emit several downstream data events from one raw data event. They are valid host middleware, but the exported behavior does not by itself establish source shallow-handler correspondence.
 
+## Lobby placement
+
+[`RequireEffects` and `PreferEffects`](../../lobby/policy.go) start with all their clauses on each evaluation. `kont.HandleExpr` drives the expression. The handler advances past a clause before forwarding the operation or returning its answer. If clauses run out, `kont` discards the continuation. This denies a requirement or contributes the maximum price to a preference. At each operation the continuation must be free of resource and session obligations.
+
+For one fixed operation whose reply is the result, `RequireOp` and `PreferOp` select the first matching clause during installation. Each clause matches a concrete operation type. Roster changes preserve that type, so [`bound_operation`](../../proofs/Urex/Placement.lean) allows the same selection for every history, even if two matching clauses disagree. Evaluate the reply in the current candidate context. Every `History` advances on each committed change, including histories the query never reaches.
+
+For coherent replies, [`shallow_test_iff`](../../proofs/Urex/Placement.lean) characterizes any test that rejects the fallback. The fully answered result must pass and its realized operation types must occur in order among the clauses. Admission and strict price improvement both satisfy this law.
+
+The `cove.View` for `Policy.Cost` keeps the candidate fixed. A contribution below the ceiling passes the difference downstream. Reaching the ceiling ends that chain. [`limited_ranked`](../../proofs/Urex/Placement.lean) preserves the winner and saturated price. A first grant with no remaining competitor needs only its identity.
+
 ## Layer Invariants
 
 Keep outcome classification with `iox`, suspension with `kont`, contextual meaning with `cove` and submission and polling with the runner. A middleware wrapper borrows runtime data for one call. Bound any per-connection copies, require positive admission capacity, limit the delegated slice’s capacity to the message length, and expose runtime-aware children for binding.

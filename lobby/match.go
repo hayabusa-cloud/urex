@@ -9,6 +9,7 @@ package lobby
 import (
 	"math"
 
+	"code.hybscloud.com/cove"
 	"code.hybscloud.com/urex/lobby/internal/vacancy"
 )
 
@@ -115,15 +116,14 @@ func (l *Lobby) apply(s Session, q *Request) Result {
 	if r == nil || r.height == 0 {
 		return Unavailable
 	}
-	if l.eligible != nil && !l.eligible(c.player, q.Target, false) {
+	p := &l.pools[q.Target.Pool]
+	if !cove.Need(p.candidate(c.player, q.Target, r), l.policy.Eligible) {
 		return Ineligible
 	}
-	c.seat = l.pools[q.Target.Pool].install(q.Target)
+	c.seat = p.install(q.Target)
 	return OK
 }
 
-// The owner indexes vacancies, never grants. Every live candidate has a
-// positive count and precedes every prospective room in the same order.
 func (l *Lobby) fill(c *claim, pool uint32) Result {
 	if int(pool) >= len(l.pools) {
 		return Unavailable
@@ -132,18 +132,65 @@ func (l *Lobby) fill(c *claim, pool uint32) Result {
 	if p.first == 0 {
 		return PoolFull
 	}
-	for link := p.first; link != 0; {
-		r := &p.rooms[link-1]
-		id := Room{pool, link - 1, r.generation}
-		creating := r.count == 0
-		if creating {
-			id.Generation++
+	var id Room
+	if l.policy.Eligible == nil && l.policy.Cost == nil {
+		// Every vacancy is a zero-cost grant in index order.
+		id = p.offer(pool, p.first-1)
+	} else {
+		id = p.choose(pool, c.player, l.policy)
+		if id.Generation == 0 {
+			return Ineligible
 		}
-		if l.eligible == nil || l.eligible(c.player, id, creating) {
-			c.seat = p.install(id)
-			return OK
+	}
+	c.seat = p.install(id)
+	return OK
+}
+
+func (p *pool) offer(pool, slot uint32) Room {
+	r := &p.rooms[slot]
+	id := Room{pool, slot, r.generation}
+	if r.count == 0 {
+		id.Generation++
+	}
+	return id
+}
+
+func (p *pool) candidate(player Player, id Room, r *room) Candidate {
+	return Candidate{Player: player, Room: id, Occupied: r.count, Available: p.capacity - r.count - r.exhausted}
+}
+
+// The index orders vacancies independently of the player. Its first
+// empty slot ends the search if any live room granted admission.
+func (p *pool) choose(poolID uint32, player Player, policy Policy) Room {
+	var best Candidate
+	lowest := uint64(math.MaxUint64)
+	for link := p.first; link != 0; {
+		slot := link - 1
+		r := &p.rooms[slot]
+		if r.count == 0 && best.Occupied != 0 {
+			break
 		}
 		link = r.next
+		id := p.offer(poolID, slot)
+		c := p.candidate(player, id, r)
+		if !cove.Need(c, policy.Eligible) {
+			continue
+		}
+		if policy.Cost == nil {
+			return id
+		}
+		// A first grant at the end of its class has no competitor.
+		if best.Room.Generation == 0 && (link == 0 || r.count != 0 && p.rooms[link-1].count == 0) {
+			return id
+		}
+		cost := policy.Cost(cove.Observe(c, lowest))
+		if cost == 0 {
+			return id
+		}
+		// The first grant wins even if its cost reaches the ceiling.
+		if best.Room.Generation == 0 || cost < lowest {
+			best, lowest = c, cost
+		}
 	}
-	return Ineligible
+	return best.Room
 }

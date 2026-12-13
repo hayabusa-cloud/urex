@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"testing"
 
+	"code.hybscloud.com/cove"
+	"code.hybscloud.com/kont"
 	"code.hybscloud.com/urex/lobby"
 )
 
@@ -80,13 +82,84 @@ func lastSeat(t testing.TB, seats int) *lobby.Lobby {
 	return l
 }
 
-func TestDecisionAllocs(t *testing.T) {
-	for _, l := range []*lobby.Lobby{rooms(t, 1, 8, 4), lastGrant(t, 64, 16), preferredRoom(t, 4096), lastSeat(t, 32769)} {
-		n := uint64(1)
-		if got := testing.AllocsPerRun(100, func() { cycle(l, n); n += 2 }); got != 0 {
-			t.Fatal(l.Capacity(), got)
+// Check every room. The middle 62 tie the first offer on their base
+// cost alone. Only the first and last rooms need the latency query.
+func rankedRooms(t testing.TB, unit uint64, mode string) *lobby.Lobby {
+	t.Helper()
+	const count = 64
+	admitted := func(c lobby.Candidate) bool { return c.Player == 1 && c.Available == 1 }
+	delay := func(c lobby.Candidate) uint64 {
+		if c.Room.Slot == 0 {
+			return 2 * unit
+		}
+		return unit
+	}
+	allow := lobby.Handle(func(v cove.View[lobby.Candidate, invited]) bool { return admitted(v.Ctx) })
+	quote := lobby.Handle(func(v cove.View[lobby.Candidate, latency]) uint64 { return delay(v.Ctx) })
+	var check, price lobby.Middleware
+	switch mode {
+	case "direct":
+		check, price = lobby.Require(admitted), lobby.Prefer(delay)
+	case "bound":
+		check, price = lobby.RequireOp(invited{}, allow), lobby.PreferOp(latency{}, quote)
+	case "effect":
+		invite := kont.ExprPerform(invited{})
+		ping := kont.ExprPerform(latency{})
+		check = lobby.RequireEffects(func(lobby.Candidate) kont.Expr[bool] { return invite }, allow)
+		price = lobby.PreferEffects(func(lobby.Candidate) kont.Expr[uint64] { return ping }, quote)
+	default:
+		t.Fatal(mode)
+	}
+	base := lobby.Prefer(func(c lobby.Candidate) uint64 {
+		if c.Room.Slot == 0 || c.Room.Slot == count-1 {
+			return 0
+		}
+		return 2 * unit
+	})
+	l, err := lobby.NewWithPolicy(1, []lobby.Pool{{Rooms: count, Seats: 1}}, check, base, price)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Claim(session(0), 1) != lobby.OK {
+		t.Fatal("claim")
+	}
+	return l
+}
+
+func TestPolicyUnits(t *testing.T) {
+	q := lobby.Request{Sequence: 1, Op: lobby.Fill}
+	for _, unit := range []uint64{1, 1000} {
+		d, x := rankedRooms(t, unit, "direct").Decide(session(0), q)
+		if d.Result != lobby.OK || d.Membership.Room.Slot != 63 {
+			t.Fatal(unit, d, x)
+		}
+		for _, mode := range []string{"effect", "bound"} {
+			e, y := rankedRooms(t, unit, mode).Decide(session(0), q)
+			if e != d || y != x {
+				t.Fatal(mode, unit, d, x, e, y)
+			}
 		}
 	}
+}
+
+func TestDecisionAllocs(t *testing.T) {
+	check := func(name string, l *lobby.Lobby) {
+		t.Helper()
+		n := uint64(1)
+		if got := testing.AllocsPerRun(100, func() { cycle(l, n); n += 2 }); got != 0 {
+			t.Errorf("%s used %g allocations per cycle", name, got)
+		}
+	}
+	check("Decision", rooms(t, 1, 8, 4))
+	check("LastGrant", lastGrant(t, 64, 16))
+	check("PreferredRoom", preferredRoom(t, 4096))
+	check("LastSeat", lastSeat(t, 32769))
+	for _, mode := range []string{"direct", "bound"} {
+		check(mode+"/ms", rankedRooms(t, 1, mode))
+		check(mode+"/us", rankedRooms(t, 1000, mode))
+	}
+	// The interpreter can allocate when boxing a large reply as kont.Resumed.
+	check("effect/ms", rankedRooms(t, 1, "effect"))
 }
 
 func BenchmarkDecision(b *testing.B) {
@@ -95,6 +168,19 @@ func BenchmarkDecision(b *testing.B) {
 
 func BenchmarkLastGrant(b *testing.B) {
 	benchmarkDecision(b, lastGrant(b, 64, 16))
+}
+
+func BenchmarkPolicy(b *testing.B) {
+	for _, scale := range []struct {
+		name string
+		unit uint64
+	}{{"ms", 1}, {"us", 1000}} {
+		for _, mode := range []string{"direct", "effect", "bound"} {
+			b.Run(mode+"/"+scale.name, func(b *testing.B) {
+				benchmarkDecision(b, rankedRooms(b, scale.unit, mode))
+			})
+		}
+	}
 }
 
 func BenchmarkPreferredRoom(b *testing.B) {

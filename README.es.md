@@ -139,6 +139,8 @@ El jugador usa el código `0x2101` en la primera solicitud y la ruta `/match/fil
 
 El servidor vuelve a comprobar el permiso. Si el jugador sigue autorizado y repite la solicitud en la misma sesión con el número de secuencia 1, obtiene el resultado original, `PoolFull`. Con una nueva solicitud que lleve el número 2 puede conseguir la plaza. En el [ejemplo de visibilidad](examples/testdata/roomview/README.md), dos jugadores pueden verse en cuanto comparten sala, aunque ninguno se mueva.
 
+Con [lobby.NewWithPolicy](lobby/example_test.go) puedes dar prioridad a la sala abierta con menos ocupantes o exigir una invitación mientras haya algún jugador con plaza.
+
 ## Instalación
 
 ```sh

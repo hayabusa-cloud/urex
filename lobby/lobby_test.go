@@ -150,3 +150,41 @@ func TestEligibility(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestPolicyJoin(t *testing.T) {
+	var grants, costs int
+	allowed := false
+	l, err := lobby.NewWithPolicy(2, []lobby.Pool{{Rooms: 2, Seats: 2}},
+		lobby.Require(func(c lobby.Candidate) bool {
+			grants++
+			return c.Player == 7 && c.Occupied == 0 || c.Player == 8 && c.Occupied != 0 && allowed
+		}),
+		lobby.Prefer(func(lobby.Candidate) uint64 {
+			costs++
+			return 0
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := session(0), session(1)
+	if l.Claim(a, 7) != lobby.OK || l.Claim(b, 8) != lobby.OK {
+		t.Fatal("claim")
+	}
+	first, _ := l.Decide(a, lobby.Request{Sequence: 1, Op: lobby.Fill})
+	q := lobby.Request{Sequence: 1, Op: lobby.Join, Target: first.Membership.Room}
+	if d, x := l.Decide(b, q); d.Result != lobby.Ineligible || x != (lobby.Change{}) {
+		t.Fatal(d, x)
+	}
+	allowed = true
+	q.Sequence++
+	d, x := l.Decide(b, q)
+	if d.Result != lobby.OK || d.Membership.Room != q.Target || x.After != d.Membership {
+		t.Fatal(d, x)
+	}
+	allowed = false
+	again, x := l.Decide(b, lobby.Request{Sequence: 3, Op: lobby.Fill})
+	if again.Membership != d.Membership || x != (lobby.Change{}) || grants != 3 || costs != 1 {
+		t.Fatal(again, x, grants, costs)
+	}
+}
