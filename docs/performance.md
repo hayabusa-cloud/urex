@@ -1,6 +1,6 @@
 # Measuring performance
 
-Run from the repository root on native Linux 6.18+ with `io_uring` enabled and the Go compiler with `atomix` intrinsics. Allow 64 MiB of locked memory per default ring, or 128 MiB for two default rings under one account. For comparisons, keep the compiler, target CPU, kernel, power settings and `GOMAXPROCS` consistent. The public benchmark workflow provides individual samples for amd64 and arm64. [Installation](../README.md#installation) · [Benchmark workflow](../.github/workflows/benchmarks.yml)
+Run from the repository root on native Linux 6.18+ with `io_uring` enabled and the Go compiler with `atomix` intrinsics. Allow 64 MiB of locked memory per default ring, or 128 MiB for two default rings under one account. For comparisons, keep the compiler, target CPU, kernel, power settings and `GOMAXPROCS` consistent. The public workflow runs on amd64 and arm64. [Installation](../README.md#installation) · [Benchmark workflow](../.github/workflows/benchmarks.yml)
 
 ## Choose a workload
 
@@ -12,12 +12,20 @@ Run from the repository root on native Linux 6.18+ with `io_uring` enabled and t
 | Where does time go in policy or dispatch? | `BenchmarkPolicyLifecycle`, `BenchmarkPolicyCycle`, `BenchmarkHandlerTreeSearch` | Lifecycle compares direct and residual transitions. Cycle includes admission through retirement. Tree search times lookup with the tree and inherited guard already built. |
 | How does a decoder handle batches and splits? | `BenchmarkMessageBoundaryPreparedInput`, `BenchmarkFramerMiddlewareBatch`, `BenchmarkFramerMiddlewareFragments` | Prepared buffers isolate steady-state parsing. Select a batch or fragment size with a subbenchmark. |
 
-For a completion-paced comparison, run repeated samples with the same settings.
+The workflow collects two batches of five samples per workload, targeting 200 ms per sample. Each TCP read-pool mode runs once for 10,000 waves. The Go test alarm stops before benchmarks begin, so the workflow uses an external 120-second timeout for each invocation. That limit includes setup and calibration.
+
+To reproduce the two batches for a pair of workloads, compile once and run the binary twice.
 
 ```sh
-GOMAXPROCS=1 go test -timeout 120s -run '^$' \
-  -bench '^(BenchmarkNativeFramedRoundTrip32|BenchmarkWorkflowRoundTrip32)$' \
-  -cpu=1 -benchmem -benchtime=200ms -count=10 .
+(
+  set -e
+  go test -c -o urex.test .
+  for _ in 1 2; do
+    GOMAXPROCS=1 timeout --kill-after=5s 120s ./urex.test -test.timeout=120s -test.run '^$' \
+      -test.bench '^(BenchmarkNativeFramedRoundTrip32|BenchmarkWorkflowRoundTrip32)$' \
+      -test.cpu=1 -test.benchmem -test.benchtime=200ms -test.count=5
+  done
+)
 ```
 
 Round-trip timing starts after provisioning. A rounded `allocs/op` can hide a first-use allocation. `TestNativeFramedFreshIOAllocations` and `TestWorkflowFirstAndReusedIOAllocations` exercise first use separately. Keep observation capacity and timestamps consistent across cases. For a capacity test, retain messages or receipts up to the limit and measure refusal and return. [Observations](observations.md) · [Workflow benchmark](../workflow_benchmark_test.go)
@@ -38,7 +46,7 @@ Compare `Pooled64`, which provides 64 pooled read buffers and falls back to owne
 ```sh
 go test -c -o urex.test .
 for mode in Pooled64 Owned; do
-  GOMAXPROCS=1 ./urex.test -test.timeout=120s -test.run '^$' \
+  GOMAXPROCS=1 timeout --kill-after=5s 120s ./urex.test -test.timeout=120s -test.run '^$' \
     -test.bench "^BenchmarkTCPReadPool$/^$mode$" -test.cpu=1 -test.benchtime=10000x -test.benchmem
 done
 ```
@@ -53,7 +61,7 @@ Use `BenchmarkWorkflowOffered32` when new requests arrive independently of repli
 
 ```sh
 go test -c -o urex.test .
-GOMAXPROCS=1 ./urex.test -test.run '^$' -test.bench '^BenchmarkWorkflowOffered32$' \
+GOMAXPROCS=1 timeout --kill-after=5s 120s ./urex.test -test.run '^$' -test.bench '^BenchmarkWorkflowOffered32$' \
   -test.benchtime=1x -test.timeout=120s
 ```
 

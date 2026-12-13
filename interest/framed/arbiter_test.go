@@ -186,15 +186,15 @@ func TestArbiterServiceThroughCheckpoint(t *testing.T) {
 
 	sources[1].setValueAt(after.Revision, []byte("yz"))
 	var arbiter framed.Arbiter
-	// Slot zero also sends on the three visits that acquire the cut,
-	// capture its entity and skip the matched previous observation.
+	// Slot zero also sends while slot one acquires the cut and captures
+	// its entity. The same ordered identity needs no departure visit.
 	frames := [...]framed.Fragment{
 		{Kind: interest.Update, Position: after, Key: 7, Observation: 1, Total: 2, Data: []byte("y")},
 		{Kind: interest.Update, Position: after, Key: 7, Observation: 1, Offset: 1, Total: 2, Data: []byte("z")},
 		{Kind: interest.Checkpoint, Position: after},
 	}
 	delivered := 0
-	for visit, want := range [...]int{0, 0, 0, 0, 1, 0, 1, 0, 1} {
+	for visit, want := range [...]int{0, 0, 0, 1, 0, 1, 0, 1} {
 		slot, r, err := arbiter.Step(senders[:])
 		if err != nil || slot != want || r == (urex.Receipt{}) {
 			t.Fatalf("visit %d: slot %d, want %d, receipt %v, error %v", visit+1, slot, want, r, err)

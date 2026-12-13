@@ -44,37 +44,37 @@ type slot struct {
 // Credits index exchanges from one. Zero means no exchange.
 type credit uint32
 
-// The origin binds one exchange before publishing a claim or command.
-// The owner writes only answer. The origin alone manages the links.
-type exchange struct {
-	player     lobby.Player
-	request    lobby.Request
-	answer     lobby.Decision
-	prev, next credit // Free stack uses next. Ready replies form a ring.
-}
-
 // Origin belongs to one event loop. Retire may run during an offer, including
-// from a connection finalizer. Do not reenter Step or copy an Origin.
+// from a connection finalizer. Do not reenter either step or copy an Origin.
 type Origin struct {
 	// [observed, answered) holds replies and [answered, published) holds
 	// requests. Only the origin publishes and only the owner answers.
 	published, answered   atomic.Uint64
 	observed              uint64
-	order                 []ticket
-	notify                chan<- struct{}
+	order                 ticketOrder
+	word                  *arrivalWord
 	slots                 []slot
-	vacancies             vacancies
+	index                 slotIndex
 	exchanges             []exchange
 	start                 uint32
 	free, ready, offering credit
 	through               credit // Last reply still due a turn in this pass.
 	sealed                bool
-	grants                uint64 // Granted sessions still to retire.
-	provisional           uint64 // Claims awaiting an answer or early retirement.
+	shift                 uint8
+	pass                  int // 1 through depth+1. Zero marks a fresh turn.
+
+	// The counts cover disjoint slot phases and each fits in 32 bits.
+	grants      uint32 // Granted sessions still to retire.
+	provisional uint32 // Claims awaiting an answer or early retirement.
 }
 
-// Capacity is the maximum number of concurrent slot lifetimes.
+// Capacity is the maximum number of concurrent slot lifetimes. Each origin
+// owns that many consecutive session slots. Reuse changes the generation.
 func (o *Origin) Capacity() int { return len(o.slots) }
+
+// Depth is the maximum number of outstanding claims and commands combined.
+// Each occupies one exchange until its answer settles. Retirement is separate.
+func (o *Origin) Depth() int { return len(o.exchanges) }
 
 func (o *Origin) session(i uint32) lobby.Session {
 	return lobby.Session{Slot: o.start + i, Generation: o.slots[i].generation}
@@ -92,14 +92,17 @@ func (o *Origin) lookup(s lobby.Session) *slot {
 	return a
 }
 
-func (o *Origin) publish(s lobby.Session, k kind) {
-	// Each outstanding ticket has its own charge, including this one.
-	// The next index is therefore free even if the owner has stalled.
+func (o *Origin) post(id credit) {
 	n := o.published.Load()
-	o.order[n%uint64(len(o.order))] = ticket{slot: s.Slot - o.start, kind: k}
-	o.published.Store(n + 1)
+	o.order.put(n, uint64(id-1))
+	o.publish(n + 1)
+}
+
+func (o *Origin) publish(end uint64) {
+	o.published.Store(end)
+	o.announce()
 	select {
-	case o.notify <- struct{}{}:
+	case o.word.notify <- struct{}{}:
 	default:
 	}
 }
@@ -110,11 +113,11 @@ func (o *Origin) available(cost uint64) error {
 	}
 	// Each publication also funds its return. A refusal can free a
 	// provisional reservation only before we send the retirement.
-	left := math.MaxUint64 - o.published.Load() - o.grants
+	left := math.MaxUint64 - o.published.Load() - uint64(o.grants)
 	if left < cost {
 		return ErrExhausted
 	}
-	if left-cost < o.provisional || o.free == 0 {
+	if left-cost < uint64(o.provisional) || o.free == 0 {
 		return iox.ErrWouldBlock
 	}
 	return nil
@@ -122,10 +125,12 @@ func (o *Origin) available(cost uint64) error {
 
 func (o *Origin) exchange(id credit) *exchange { return &o.exchanges[id-1] }
 
-func (o *Origin) reserve(a *slot) *exchange {
+func (o *Origin) reserve(i uint32) *exchange {
+	a := &o.slots[i]
 	a.pending = o.free
 	e := o.exchange(a.pending)
 	o.free, e.next = e.next, 0
+	e.slot = i
 	return e
 }
 
@@ -138,7 +143,7 @@ func (o *Origin) Claim(player lobby.Player) (lobby.Session, error) {
 	if err := o.available(2); err != nil {
 		return lobby.Session{}, err
 	}
-	i, ok := o.vacancies.take()
+	i, ok := o.index.claim()
 	if !ok {
 		return lobby.Session{}, iox.ErrWouldBlock
 	}
@@ -148,31 +153,40 @@ func (o *Origin) Claim(player lobby.Player) (lobby.Session, error) {
 	a.generation++
 	a.phase = claiming
 	s := o.session(i)
-	o.reserve(a).player = player
+	o.reserve(i).playerOrSequence = uint64(player)
 	o.provisional++
-	o.publish(s, claim)
+	o.post(a.pending)
 	return s, nil
 }
 
-// Submit coalesces an identical outstanding request. A refusal publishes
-// nothing. Only an owner decision can consume a sequence number.
+// Submit accepts a new request or an identical outstanding copy.
+// Use [Origin.Publish] to distinguish the two.
 func (o *Origin) Submit(s lobby.Session, q lobby.Request) error {
+	_, err := o.Publish(s, q)
+	return err
+}
+
+// Publish reports whether the origin posted a new command to the owner.
+// An identical outstanding request coalesces and returns (false, nil).
+// An error publishes nothing. Only an owner decision consumes a sequence.
+func (o *Origin) Publish(s lobby.Session, q lobby.Request) (bool, error) {
 	a := o.lookup(s)
 	if o.sealed || a == nil || a.phase != granted || !q.Valid() {
-		return ErrSession
+		return false, ErrSession
 	}
 	if a.pending != 0 {
-		if o.exchange(a.pending).request == q {
-			return nil
+		if o.exchange(a.pending).matches(&q) {
+			return false, nil
 		}
-		return ErrPending
+		return false, ErrPending
 	}
 	if err := o.available(1); err != nil {
-		return err
+		return false, err
 	}
-	o.reserve(a).request = q
-	o.publish(s, command)
-	return nil
+	i := s.Slot - o.start
+	o.reserve(i).prepare(&q)
+	o.post(a.pending)
+	return true, nil
 }
 
 // Retire seals the association immediately. Even an unanswered claim can
@@ -182,6 +196,18 @@ func (o *Origin) Retire(s lobby.Session) {
 	if a == nil || a.phase == retiring {
 		return
 	}
+	i := s.Slot - o.start
+	o.index.close(i)
+	n := o.published.Load()
+	if end := o.retire(i, n); end != n {
+		o.publish(end)
+	}
+}
+
+// The caller has removed i from the open set. Only an unobserved claim
+// or grant still owes the owner a ticket. A refusal settles locally.
+func (o *Origin) retire(i uint32, end uint64) uint64 {
+	a := &o.slots[i]
 	if a.phase == refused {
 		a.phase = vacant
 	} else {
@@ -191,25 +217,36 @@ func (o *Origin) Retire(s lobby.Session) {
 			o.provisional--
 		}
 		a.phase = retiring
-		o.publish(s, retire)
+		o.order.put(end, uint64(len(o.exchanges))+uint64(i))
+		end++
 	}
 	if id := a.pending; id != 0 && id != o.offering && o.exchange(id).prev != 0 {
 		o.discharge(a)
 	}
+	return end
 }
 
-func (o *Origin) park(id credit) {
+// The ring holds due answers followed by stalled ones. Insert immediately
+// after the due prefix, preserving the order of both parts.
+func (o *Origin) enqueue(id credit) {
 	e := o.exchange(id)
-	o.through = id
+	e.stalled = 0
 	if o.ready == 0 {
 		e.prev, e.next = id, id
 		o.ready = id
-		return
+	} else {
+		before := o.ready
+		if o.through == 0 {
+			o.ready = id
+		} else {
+			before = o.exchange(o.through).next
+		}
+		next := o.exchange(before)
+		e.prev, e.next = next.prev, before
+		o.exchange(next.prev).next = id
+		next.prev = id
 	}
-	first := o.exchange(o.ready)
-	e.prev, e.next = first.prev, o.ready
-	o.exchange(first.prev).next = id
-	first.prev = id
+	o.through = id
 }
 
 // The turns still due form a prefix of the ring. Retire can remove its
@@ -225,48 +262,56 @@ func (o *Origin) finishTurn(id credit) {
 	}
 }
 
+func (o *Origin) unlink(id credit) {
+	e := o.exchange(id)
+	o.finishTurn(id)
+	if e.next == id {
+		o.ready = 0
+		return
+	}
+	o.exchange(e.prev).next = e.next
+	o.exchange(e.next).prev = e.prev
+	if o.ready == id {
+		o.ready = e.next
+	}
+}
+
 func (o *Origin) discharge(a *slot) {
 	id := a.pending
 	e := o.exchange(id)
 	if e.prev != 0 {
-		o.finishTurn(id)
-		if e.next == id {
-			o.ready = 0
-		} else {
-			o.exchange(e.prev).next = e.next
-			o.exchange(e.next).prev = e.prev
-			if o.ready == id {
-				o.ready = e.next
-			}
-		}
+		o.unlink(id)
 	}
 	// A refused claim can retire inside its own offer. Only now has the
 	// callback returned the last borrow of that slot.
 	if a.phase == vacant {
-		o.vacancies.set(e.answer.Session.Slot-o.start, true)
+		o.index.release(e.slot)
 	}
 	*e = exchange{next: o.free}
 	o.free, a.pending = id, 0
 }
 
-func (o *Origin) receive() bool {
+func (o *Origin) receive(rotate bool) bool {
 	n := o.observed
 	if n == o.answered.Load() {
 		return false
 	}
-	item := o.order[n%uint64(len(o.order))]
+	i, e := o.resolve(o.order.get(n))
 	o.observed = n + 1
-	a := &o.slots[item.slot]
-	if item.kind == retire {
+	a := &o.slots[i]
+	if e == nil {
 		a.phase = vacant
-		o.vacancies.set(item.slot, true)
+		o.index.release(i)
 	} else if a.phase == retiring {
 		o.discharge(a)
 	} else {
-		o.park(a.pending)
-		if item.kind == claim {
+		if rotate {
+			o.Recheck()
+		}
+		o.enqueue(a.pending)
+		if e.op == 0 {
 			o.provisional--
-			if o.exchange(a.pending).answer.Result == lobby.OK {
+			if e.result == lobby.OK {
 				a.phase = granted
 				o.grants++
 			} else {
@@ -279,45 +324,87 @@ func (o *Origin) receive() bool {
 
 // Step drains at most one return and offers the oldest ready answer, if any.
 // The callback returns true after taking independent custody or discarding it.
-// A refusal moves it to the back unless Retire ran. While it stays ready,
-// at most depth-1 other offers can precede its next turn.
+// A refusal moves it to the back unless Retire ran. A new answer renews
+// the pass for all waiting replies. Once due, at most depth-1 other
+// offers can precede a reply that remains live.
 //
 // Step reports progress only for a drained return or a settled offer.
 // Use Runnable to decide whether to continue immediately. Calling Step
 // after a completed pass gives each remaining reply another turn.
 func (o *Origin) Step(offer func(lobby.Decision) bool) bool {
-	received := o.receive()
-	id := o.ready
-	if id == 0 {
+	return o.step(offer, true)
+}
+
+// StepReady drains at most one return and offers the oldest reply due a
+// turn. It has the same custody and progress rules as [Origin.Step].
+// Use StepReady for independent output queues. Only a new answer, a
+// matching [Origin.Wake] or a general [Origin.Recheck] adds work. A
+// refusal leaves that reply waiting for a wake or recheck. Arrange a
+// bounded recheck for missing hints or changes in authority.
+func (o *Origin) StepReady(offer func(lobby.Decision) bool) bool {
+	return o.step(offer, false)
+}
+
+func (o *Origin) step(offer func(lobby.Decision) bool, rotate bool) bool {
+	received := o.receive(rotate)
+	if rotate && o.through == 0 {
+		o.Recheck()
+	}
+	if o.through == 0 {
 		return received
 	}
+	id := o.ready
 	e := o.exchange(id)
-	if o.through == 0 {
-		o.through = e.prev
-	}
-	a := &o.slots[e.answer.Session.Slot-o.start]
+	i := e.slot
+	a := &o.slots[i]
 	// Keep the head linked and charged. Retire can remove other answers
 	// during the callback, so read the successor only after it returns.
 	o.offering = id
-	taken := offer(e.answer)
+	taken := offer(e.reply(o.session(i)))
 	o.offering = 0
 	if !taken && (a.phase == granted || a.phase == refused) {
 		o.finishTurn(id)
+		e.stalled = o.pass
 		o.ready = e.next
 		return received
 	}
 	if a.phase == refused {
+		o.index.close(i)
 		a.phase = vacant
 	}
 	o.discharge(a)
 	return true
 }
 
-// Recheck gives every ready reply a turn, including those already tried
-// in this pass. Call between steps when output capacity may have changed.
+// Wake gives one stalled reply a turn behind all turns already due.
+// It returns false for a stale session, a missing reply or one already due.
+// Call between steps. Repeated hints cannot postpone an existing turn.
+func (o *Origin) Wake(s lobby.Session) bool {
+	a := o.lookup(s)
+	if a == nil || a.pending == 0 || o.exchange(a.pending).stalled != o.pass {
+		return false
+	}
+	o.unlink(a.pending)
+	o.enqueue(a.pending)
+	return true
+}
+
+// Recheck gives every stalled reply a turn. Call between steps.
 func (o *Origin) Recheck() {
-	if o.ready != 0 {
-		o.through = o.exchange(o.ready).prev
+	if o.ready == 0 {
+		return
+	}
+	last := o.exchange(o.ready).prev
+	if o.through == last {
+		return
+	}
+	o.through = last
+	// An old mark survives this promotion and at most depth-1 more.
+	// Each further advance requires a fresh refusal ahead of that reply.
+	// New turns join behind it, so depth+1 labels prevent a false wake.
+	o.pass++
+	if o.pass > o.Depth()+1 {
+		o.pass = 1
 	}
 }
 
@@ -329,11 +416,23 @@ func (o *Origin) Runnable() bool { return o.through != 0 || o.observed != o.answ
 // Seal stops new work while permitting accepted requests to finish.
 func (o *Origin) Seal() { o.sealed = true }
 
-// Stop seals and retires every slot. Continue calling Step until Settled.
+// Stop seals the origin and withdraws its open sessions in slot order.
+// Continue calling Step until Settled.
 func (o *Origin) Stop() {
 	o.Seal()
-	for i := range o.slots {
-		o.Retire(o.session(uint32(i)))
+	n := o.published.Load()
+	end := n
+	for {
+		i, ok := o.index.withdraw()
+		if !ok {
+			break
+		}
+		end = o.retire(i, end)
+	}
+	// Each retirement already owns a position. Expose the entire suffix
+	// with one store and one wake, even when the ring wraps.
+	if end != n {
+		o.publish(end)
 	}
 }
 

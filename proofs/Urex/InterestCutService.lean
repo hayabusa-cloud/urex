@@ -281,8 +281,8 @@ theorem unrestricted_budget (first : Nat) (rest : List Nat) (peers ahead : List 
     | cons r rs ih => simp [budget, unrestricted_cost, ih, Nat.succ_mul]; omega
   simp [budget, unrestricted_cost, tail]; omega
 
-/-- The old rows followed by the new rows, each labeled with the number of
-    frames it emits. A zero-label row takes one local step. Finish with the
+/-- Each visited row is labeled with the number of frames it emits.
+    A zero-label row takes one local step. Finish with the
     checkpoint. The result counts local steps preceding each physical frame. -/
 def projection (localSteps : Nat) : List Nat → List Nat
   | [] => [localSteps]
@@ -299,9 +299,20 @@ private theorem projection_counts (localSteps : Nat) (rows : List Nat) :
     | zero => obtain ⟨len, total⟩ := ih (localSteps+1); simp [projection, len, total]; omega
     | succ k => obtain ⟨len, total⟩ := ih 0; simp [projection, len, total]; omega
 
+private theorem projection_budget (inside : Nat) (rows peers ahead : List Nat) :
+    budget peers ahead ((projection (1+inside) rows).map unrestricted) =
+      2 + inside + ahead.length + rows.sum * (peers.length + 1) + rows.count 0 := by
+  obtain ⟨len, localCount⟩ := projection_counts (1+inside) rows
+  cases plan : projection (1+inside) rows with
+  | nil => simp [plan] at len
+  | cons first rest =>
+    simp [plan] at len localCount
+    rw [unrestricted_budget, len]
+    omega
+
 /-- Start at an available successor with its geometry already covered.
     Acquisition and the marker cost two visits. Capture every spatial member,
-    visit every old and new row, and count each fragment after a row's first.
+    visit the selected rows, and count each fragment after a row's first.
     Only receipts give the peers another chance to get ahead of the target. -/
 theorem successor_budget (inside : Nat) (rows peers ahead : List Nat) :
     budget peers ahead ((projection (1+inside) rows).map unrestricted) =
@@ -310,12 +321,21 @@ theorem successor_budget (inside : Nat) (rows peers ahead : List Nat) :
     induction rows with
     | nil => simp
     | cons n rows ih => cases n <;> simp <;> omega
-  obtain ⟨len, localCount⟩ := projection_counts (1+inside) rows
-  cases plan : projection (1+inside) rows with
-  | nil => simp [plan] at len
-  | cons first rest =>
-    simp [plan] at len localCount
-    rw [unrestricted_budget, Nat.mul_add]
-    simp [len]; omega
+  rw [projection_budget, Nat.mul_add, Nat.mul_one]
+  omega
+
+/-- When visible identities keep their order, visit only updates. Each
+    omitted row saves exactly one opportunity, independent of fragmentation
+    and competition. The checkpoint is required even for an empty list. -/
+theorem ordered_budget (inside : Nat) (rows peers ahead : List Nat) :
+    let cost := fun xs => budget peers ahead ((projection (1+inside) xs).map unrestricted)
+    cost (rows.filter (· != 0)) = 2 + inside + ahead.length + rows.sum * (peers.length + 1) ∧
+    cost rows = cost (rows.filter (· != 0)) + rows.count 0 := by
+  have frames : (rows.filter (· != 0)).sum = rows.sum := by
+    induction rows with
+    | nil => rfl
+    | cons k ks ih => cases k <;> simp [ih]
+  have silent : (rows.filter (· != 0)).count 0 = 0 := List.count_eq_zero.mpr (by simp)
+  simp only [projection_budget, frames, silent, Nat.add_zero, and_self]
 
 end Urex.Interest.Wire.CutService

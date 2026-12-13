@@ -1,0 +1,84 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+package dispatch_test
+
+import (
+	"fmt"
+
+	"code.hybscloud.com/cove"
+	"code.hybscloud.com/urex/dispatch"
+)
+
+// A player asks to move by a signed distance. The game supplies the
+// current position and permission on each turn.
+func Example() {
+	type Player struct {
+		X       int
+		CanMove bool
+	}
+	routes := dispatch.New[Player, int, int](dispatch.Limits{})
+	routes.Require(cove.ExprAtom(func(p Player) bool { return p.CanMove }))
+	move := dispatch.Code(0x1001)
+	routes.Action(func(v cove.View[Player, int]) int {
+		return v.Ctx.X + v.Value
+	}, move)
+	table, err := routes.Build()
+	if err != nil {
+		panic(err)
+	}
+
+	player := Player{X: 10, CanMove: true}
+	if x, status := table.Apply(move, cove.Observe(player, 3)); status == dispatch.Hit {
+		player.X = x
+	}
+	fmt.Println(player.X)
+
+	player.CanMove = false
+	_, status := table.Apply(move, cove.Observe(player, 2))
+	fmt.Println(status == dispatch.Denied)
+	// Output:
+	// 13
+	// true
+}
+
+// A path can stand alone. To give an action an alias, put both names
+// in the same call. Here each action has one move available per table.
+func ExampleRoutes_Action() {
+	type View = cove.View[struct{}, int]
+	type Handler = dispatch.Handler[struct{}, int, int]
+	routes := dispatch.New[struct{}, int, int](dispatch.Limits{PathBytes: 24, Depth: 2})
+	routes.Use(func(next Handler) Handler {
+		remaining := 1
+		return func(v View) int {
+			if remaining == 0 {
+				return 0
+			}
+			remaining--
+			return next(v)
+		}
+	})
+	left := dispatch.Path("/move/left")
+	right := dispatch.Path("/move/right")
+	code := dispatch.Code(0x1002)
+	routes.Action(func(v View) int { return -v.Value }, left)
+	routes.Action(func(v View) int { return v.Value }, right, code)
+	table, err := routes.Build()
+	if err != nil {
+		panic(err)
+	}
+
+	for _, name := range []dispatch.Name{left, right, code} {
+		dx, status := table.Apply(name, cove.Observe(struct{}{}, 3))
+		if status == dispatch.Hit {
+			fmt.Println("step", dx)
+		}
+	}
+	// Output:
+	// step -3
+	// step 3
+	// step 0
+}

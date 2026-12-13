@@ -39,14 +39,13 @@ type Permit[M comparable] func(Disclosure[M]) error
 // Use the exact pointer returned by Attach. Do not copy a View. Serialize
 // all operations on the world owner.
 type View[R, M comparable] struct {
-	actor, slot int
-	member      M
-	live        bool
-	permit      Permit[M]
-	source      source[R, M]
-	sender      *interest.Sender
-	peer        *interest.Receiver
-	target      targets
+	slot   int
+	member M
+	permit Permit[M]
+	source source[R, M]
+	sender *interest.Sender
+	peer   *interest.Receiver
+	target targets
 }
 
 type priorValue[M comparable] struct {
@@ -70,23 +69,19 @@ type source[R, M comparable] struct {
 func (w *World[R, M]) Attach(key uint64, m M, region locus.Shape, permit Permit[M]) (*View[R, M], error) {
 	i, ok := w.index[key]
 	var empty M
-	if w.closed || !ok || m == empty || w.current(i).member != m || region.Dimensions() != 2 || permit == nil {
+	if w.closed || !ok || m == empty || w.seats[i].member != m || region.Dimensions() != 2 || permit == nil {
 		return nil, interest.ErrInvalid
 	}
-	slot := -1
-	for j, v := range w.views {
-		if v == nil {
-			slot = j
-		} else if v.live && v.actor == i {
-			return nil, interest.ErrInvalid
-		}
+	if w.entities[i].view >= 0 {
+		return nil, interest.ErrInvalid
 	}
-	if slot < 0 {
+	if len(w.free) == 0 {
 		return nil, iox.ErrWouldBlock
 	}
+	slot := w.free[len(w.free)-1]
 	n := len(w.entities)
-	v := &View[R, M]{actor: i, slot: slot, member: m, permit: permit, live: true}
-	v.source = source[R, M]{world: w, actor: i, region: region, base: n + len(w.undo) + slot*n}
+	v := &View[R, M]{slot: slot, member: m, permit: permit}
+	v.source = source[R, M]{world: w, actor: i, region: region, base: (slot + 1) * n}
 	sender, err := interest.NewSender(&v.source, n, 1)
 	if err != nil {
 		return nil, err
@@ -97,7 +92,9 @@ func (w *World[R, M]) Attach(key uint64, m M, region locus.Shape, permit Permit[
 	}
 	v.sender, v.peer = sender, peer
 	v.target = newTargets(n)
+	w.free = w.free[:len(w.free)-1]
 	w.views[slot] = v
+	w.entities[i].view = slot
 	return v, nil
 }
 
@@ -108,8 +105,9 @@ func (s *source[R, M]) Open() (locus.Subscription, interest.Cut, error) {
 		return locus.Subscription{}, interest.Cut{}, err
 	}
 	s.activation = watch.Version()
+	copy(w.seats[s.base:], w.seats[:len(w.entities)])
 	for i := range w.entities {
-		w.copyRow(s.base+i, w.entities[i].cell)
+		w.copyValue(s.base+i, w.entities[i].cell)
 	}
 	s.cut = interest.Cut{Revision: w.Revision(), Spatial: s.activation}
 	return watch, s.cut, nil
@@ -128,12 +126,16 @@ func (s *source[R, M]) Next(after interest.Cut) (interest.Cut, error) {
 	}
 	// The sender advances only from its last accepted checkpoint. Every
 	// other actor already has the correct row in this view's image.
-	c := w.recent[after.Revision%uint64(len(w.recent))]
+	c := &w.recent[(after.Revision-1)%uint64(len(w.recent))]
 	// Only this actor can leave the fixed projection. Its seat and value
 	// may change again before permission to name the departure is granted.
-	old := &w.rows[s.base+c.actor]
-	s.prior = priorValue[M]{w.entities[c.actor].key, old.member, old.version}
-	w.copyRow(s.base+c.actor, c.cell)
+	dst := s.base + c.actor
+	s.prior = priorValue[M]{w.entities[c.actor].key, w.seats[dst].member, w.values[dst].version}
+	if c.after < 0 {
+		w.seats[dst].toggle(c.occupied)
+	} else {
+		w.copyValue(dst, c.after)
+	}
 	s.cut = interest.Cut{Revision: after.Revision + 1, Spatial: max(s.activation, c.spatial)}
 	return s.cut, nil
 }
@@ -144,12 +146,13 @@ func (s *source[R, M]) Value(_ interest.Cut, id locus.ID) (interest.Value, bool)
 	if !ok {
 		return interest.Value{}, false
 	}
-	row := &w.rows[s.base+i]
+	cell := s.base + i
+	seat := &w.seats[cell]
 	var zero M
-	if !row.visible || row.member == zero || row.room != w.rows[s.base+s.actor].room {
+	if !w.values[cell].visible || seat.member == zero || seat.room != w.seats[s.base+s.actor].room {
 		return interest.Value{}, false
 	}
-	return interest.Value{Key: w.entities[i].key, Version: row.version, Data: w.bytes(s.base + i)}, true
+	return interest.Value{Key: w.entities[i].key, Version: w.values[cell].version, Data: w.bytes(cell)}, true
 }
 
 func (s *source[R, M]) Release(interest.Cut) {
@@ -159,12 +162,12 @@ func (s *source[R, M]) Release(interest.Cut) {
 
 func (v *View[R, M]) checkRow(d Disclosure[M], i int) error {
 	w := v.source.world
-	row := &w.rows[v.source.base+i]
-	current := w.current(i)
-	if !current.visible || current.member != row.member || current.room != w.current(v.actor).room {
+	cell := v.source.base + i
+	current := &w.seats[i]
+	if !w.values[w.entities[i].cell].visible || current.member != w.seats[cell].member || current.room != w.seats[v.source.actor].room {
 		return interest.ErrDenied
 	}
-	d.Key, d.Member, d.Version = w.entities[i].key, row.member, row.version
+	d.Key, d.Member, d.Version = w.entities[i].key, w.seats[cell].member, w.values[cell].version
 	return v.permit(d)
 }
 
@@ -222,7 +225,7 @@ func (v *View[R, M]) registered() bool {
 // Step performs one bounded sender step. Only a checkpoint publishes data.
 // On a terminal error close the view. Retry iox.ErrWouldBlock after progress.
 func (v *View[R, M]) Step() error {
-	if !v.live || !v.registered() {
+	if !v.registered() || v.source.world.entities[v.source.actor].view != v.slot {
 		return interest.ErrClosed
 	}
 	err := v.sender.Step(v.admit)
@@ -249,7 +252,12 @@ func (v *View[R, M]) Lookup(key uint64) (uint64, []byte, bool) {
 }
 
 func (v *View[R, M]) end() {
-	v.live = false
+	// A delayed Close may find a newer attachment on the same actor.
+	e := &v.source.world.entities[v.source.actor]
+	if e.view != v.slot {
+		return
+	}
+	e.view = -1
 	v.peer.End()
 	v.target = targets{}
 }
@@ -267,10 +275,10 @@ func (v *View[R, M]) Close() error {
 		return err
 	}
 	w, base := v.source.world, v.source.base
-	clear(w.rows[base : base+len(w.entities)])
+	clear(w.seats[base : base+len(w.entities)])
 	w.views[v.slot] = nil
-	v.sender = nil
-	v.source = source[R, M]{}
-	v.permit = nil
+	w.free = w.free[:len(w.free)+1]
+	w.free[len(w.free)-1] = v.slot
+	*v = View[R, M]{}
 	return nil
 }

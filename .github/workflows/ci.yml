@@ -189,7 +189,7 @@ jobs:
             }
             packages=(dispatch lobby lobby/bridge examples/match examples/lobbytcp interest/examples/scene)
             for pkg in "${packages[@]}"; do check_coverage "${pkg##*/}" "$pkg"; done
-            check_coverage roomview "${packages[@]}"
+            check_coverage roomview "${packages[@]}" lobby/internal/vacancy
           fi
       - uses: actions/upload-artifact@v7
         if: always()

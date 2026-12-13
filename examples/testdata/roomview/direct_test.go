@@ -107,12 +107,12 @@ func (g *game) step() bool {
 }
 
 func (g *game) sync(t testing.TB) {
-	t.Helper()
 	for range 256 {
 		if g.step() {
 			return
 		}
 	}
+	t.Helper()
 	t.Fatal("views did not converge")
 }
 
@@ -128,8 +128,16 @@ type publication struct {
 func (g *game) check(t testing.TB) publication {
 	t.Helper()
 	g.sync(t)
+	return g.published(t)
+}
+
+// Inspect exactly the sampled checkpoint without driving another step.
+func (g *game) published(t testing.TB) publication {
 	out := publication{revision: g.world.Revision(), seats: g.seats}
 	for i, v := range g.views {
+		if g.closing[i] != nil {
+			t.Fatal("view still closing", i)
+		}
 		if (v == nil) != (g.seats[i].Generation == 0) {
 			t.Fatal("view disagrees with seat", i, g.seats[i])
 		}
@@ -155,7 +163,7 @@ func (g *game) check(t testing.TB) publication {
 	return out
 }
 
-func claimedGame(t *testing.T) (*game, lobby.Session, lobby.Session) {
+func claimedGame(t testing.TB) (*game, lobby.Session, lobby.Session) {
 	t.Helper()
 	g := newGame(t)
 	a, b := lobby.Session{Generation: 1}, lobby.Session{Slot: 1, Generation: 1}

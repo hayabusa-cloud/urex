@@ -180,7 +180,14 @@ func TestSparseCheckpoints(t *testing.T) {
 }
 
 func TestCheckpointOrder(t *testing.T) {
-	w := world(t, Config{2, 1, 1, 1})
+	// Actor 1 lives in the child of the root's first bit. Actor 2
+	// lives in the next bit of the root, across the wrap.
+	actors := []Actor{actor(1, 0, true, 1)}
+	for key := uint64(3); key <= 65; key++ {
+		actors = append(actors, actor(key, 10, true, 3))
+	}
+	actors = append(actors, actor(2, 1, true, 2))
+	w := seated(t, Config{2, 1, 1, 1}, actors)
 	var trace []uint64
 	var answer [3]error
 	resets := 0
@@ -357,8 +364,8 @@ func TestPinnedSeatReplacedBeforeCheckpoint(t *testing.T) {
 	if err := w.Seat(2, 1, 9); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Close(); err != nil || w.rows[old].member != 2 || w.current(1).member != 9 {
-		t.Fatal(err, w.rows[old], w.current(1))
+	if err := b.Close(); err != nil || w.seats[old].member != 2 || w.seats[1].member != 9 {
+		t.Fatal(err, w.seats[old], w.seats[1])
 	}
 	current := w.Revision()
 	for range 128 {
@@ -370,8 +377,8 @@ func TestPinnedSeatReplacedBeforeCheckpoint(t *testing.T) {
 			t.Fatal("published a retired seat", pos)
 		}
 		if pos.Revision == current {
-			if _, _, ok := a.Lookup(2); !ok || w.rows[old].member != 9 || pos.Generation != 2 {
-				t.Fatal("new baseline", pos, w.rows[old])
+			if _, _, ok := a.Lookup(2); !ok || w.seats[old].member != 9 || pos.Generation != 2 {
+				t.Fatal("new baseline", pos, w.seats[old])
 			}
 			return
 		}

@@ -13,6 +13,277 @@ theorem aliases {Name Action State : Type} (resolve : Name → Action)
   simpa only [List.foldl_map, Function.comp_def] using
     congrArg (fun as => List.foldl run s as) same
 
+/-- Pick one name per action. To detect every observable alias difference,
+    allow arbitrary earlier names but use only the chosen names after the
+    substitution. Events can carry the body and current grant unchanged. -/
+theorem alias_checks_iff {Event Action Obs : Type} (resolve : Event → Action)
+    (pick : Action → Event) (sectionLaw : ∀ a, resolve (pick a) = a)
+    (observe : List Event → Obs) :
+    (∀ xs ys : List Event, xs.map resolve = ys.map resolve → observe xs = observe ys) ↔
+    ∀ past e (future : List Action), observe (past ++ e :: future.map pick) =
+      observe (past ++ pick (resolve e) :: future.map pick) := by
+  constructor
+  · intro same past e future
+    apply same
+    simp [sectionLaw]
+  · intro check
+    have normalize (past rest : List Event) :
+        observe (past ++ rest) = observe (past ++ (rest.map resolve).map pick) := by
+      induction rest generalizing past with
+      | nil => simp
+      | cons e rest ih =>
+        have tail := ih (past ++ [e])
+        simp only [List.append_assoc, List.singleton_append] at tail
+        exact tail.trans (check past e (rest.map resolve))
+    intro xs ys same
+    have left := normalize [] xs
+    rw [same] at left
+    simpa using left.trans (normalize [] ys).symm
+
+/-- Every nontrivial comparison is necessary for unrestricted observations.
+    Mark the histories with the specified past, alternative spelling and
+    resolved future. Only the specified comparison crosses this boundary. -/
+theorem alias_check_needed {Event Action : Type} (resolve : Event → Action)
+    (pick : Action → Event) (sectionLaw : ∀ a, resolve (pick a) = a)
+    (past : List Event) (e : Event) (future : List Action) (alt : e ≠ pick (resolve e)) :
+    ∃ observe : List Event → Prop, (∀ z : List Action, ¬ observe (z.map pick)) ∧
+      ∀ p x z, (observe (p ++ x :: z.map pick) ≠ observe (p ++ pick (resolve x) :: z.map pick)) ↔
+        p = past ∧ x = e ∧ z = future := by
+  have other (a : Action) : pick a ≠ e := by
+    intro eq
+    apply alt
+    rw [← eq, sectionLaw]
+  induction past with
+  | nil =>
+    refine ⟨fun xs => ∃ ys, xs = e :: ys ∧ ys.map resolve = future, ?_, ?_⟩
+    · intro z
+      cases z <;> simp [other]
+    · intro p x z
+      cases p <;> simp [and_assoc, other, List.map_map, Function.comp_def, sectionLaw]
+  | cons a past ih =>
+    obtain ⟨observe, clean, test⟩ := ih
+    refine ⟨fun xs => ∃ ys, xs = a :: ys ∧ observe ys, ?_, ?_⟩
+    · intro z
+      cases z <;> simp [clean]
+    · intro p x z
+      cases p with
+      | nil => simp [and_assoc, clean]
+      | cons b p =>
+        by_cases h : b = a <;> simp [h, test]
+
+/-- Rotate the wrapped difference by moving the residue above the quotient.
+    One comparison then checks both the residue and the window boundary. -/
+theorem code_index_iff {n : Nat} (delta : BitVec n) (s width i : Nat)
+    (shift : s ≤ n) (bound : width ≤ 2^(n-s)) :
+    (let k := (delta.rotateRight s).toNat
+     k < width ∧ k = i) ↔ i < width ∧ delta.toNat = 2^s * i := by
+  dsimp
+  have pos := Nat.two_pow_pos s
+  have rotate : (delta.rotateRight s).toNat =
+      delta.toNat / 2^s + delta.toNat % 2^s * 2^(n-s) := by
+    rcases Nat.eq_or_lt_of_le shift with rfl | lt
+    · simp [BitVec.toNat_rotateRight, Nat.shiftLeft_eq,
+        Nat.div_eq_of_lt delta.isLt, Nat.mod_eq_of_lt delta.isLt]
+    have split : 2^n = 2^s * 2^(n-s) := by rw [← Nat.pow_add, Nat.add_sub_of_le shift]
+    have low : delta.toNat / 2^s < 2^(n-s) := by
+      rw [Nat.div_lt_iff_lt_mul pos, Nat.mul_comm, ← split]
+      exact delta.isLt
+    rw [BitVec.toNat_rotateRight, Nat.mod_eq_of_lt lt, Nat.shiftRight_eq_div_pow,
+      Nat.shiftLeft_eq, split, Nat.mul_mod_mul_right, Nat.or_comm, Nat.add_comm,
+      Nat.mul_comm (delta.toNat % 2^s), Nat.two_pow_add_eq_or_of_lt low]
+  rw [rotate]
+  constructor
+  · rintro ⟨lt, eq⟩
+    have zero : delta.toNat % 2^s = 0 := by
+      apply Nat.eq_zero_of_not_pos
+      intro h
+      have lower := Nat.mul_le_mul_right (2^(n-s)) (show 1 ≤ delta.toNat % 2^s from h)
+      rw [Nat.one_mul] at lower
+      exact Nat.not_le_of_lt (Nat.lt_of_lt_of_le lt bound) (Nat.le_trans lower (Nat.le_add_left _ _))
+    rw [eq] at lt
+    rw [zero, Nat.zero_mul, Nat.add_zero] at eq
+    have div := Nat.mod_add_div delta.toNat (2^s)
+    rw [eq, zero, Nat.zero_add] at div
+    exact ⟨lt, div.symm⟩
+  · rintro ⟨hi, eq⟩
+    simp [eq, Nat.mul_div_cancel_left _ pos, hi]
+
+/-- A circular window omits one gap and spans the remaining distance.
+    Cutting at a largest gap and counting trailing zeros in the union of
+    the truncated steps meets the rotation bound and minimizes the width. -/
+theorem shortest_page (n gap s budget : Nat) (gaps : List Nat)
+    (cut : gap ∈ gaps) (positive : 0 < gap) (longest : ∀ g ∈ gaps, g ≤ gap)
+    (shift : s ≤ n)
+    (trailing : let steps := gaps.foldr (fun g acc => g % 2^n ||| acc) 0
+                2^s ∣ steps ∧ (s < n → ¬ 2^(s+1) ∣ steps)) :
+    (2^n - gap) / 2^s < 2^(n-s) ∧
+    ((∃ g ∈ gaps, ∃ t ≤ n, (∀ x ∈ gaps, 2^t ∣ x) ∧
+      0 < budget ∧ 2^n - g ≤ (budget - 1) * 2^t) ↔ (2^n - gap) / 2^s < budget) := by
+  have common (t : Nat) (ht : t ≤ n) (xs : List Nat) :
+      2^t ∣ xs.foldr (fun g acc => g % 2^n ||| acc) 0 ↔ ∀ x ∈ xs, 2^t ∣ x := by
+    induction xs with
+    | nil => simp
+    | cons x xs ih =>
+      rw [List.foldr_cons, List.forall_mem_cons, ← ih, Nat.dvd_iff_mod_eq_zero,
+        Nat.or_mod_two_pow, Nat.or_eq_zero_iff, Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 ht)]
+      simp only [Nat.dvd_iff_mod_eq_zero]
+  constructor
+  · rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos s), ← Nat.pow_add, Nat.sub_add_cancel shift]
+    exact Nat.sub_lt (Nat.two_pow_pos n) positive
+  have aligned := (common s shift gaps).mp trailing.1
+  have integral := Nat.div_mul_cancel (Nat.dvd_sub (Nat.pow_dvd_pow 2 shift) (aligned gap cut))
+  constructor
+  · rintro ⟨g, mem, t, ht, divides, nonempty, fits⟩
+    have largest : t ≤ s := by
+      apply Nat.le_of_not_gt
+      intro h
+      exact trailing.2 (Nat.lt_of_lt_of_le h ht)
+        (Nat.dvd_trans (Nat.pow_dvd_pow 2 h) ((common t ht gaps).mpr divides))
+    have more := Nat.mul_le_mul_left (budget - 1) (Nat.pow_le_pow_right (by decide : 0 < 2) largest)
+    have le : (2^n - gap) / 2^s ≤ budget - 1 := by
+      apply Nat.le_of_mul_le_mul_right _ (Nat.two_pow_pos s)
+      rw [integral]
+      exact Nat.le_trans (Nat.sub_le_sub_left (longest g mem) _) (Nat.le_trans fits more)
+    exact Nat.lt_of_le_of_lt le (Nat.sub_lt nonempty Nat.zero_lt_one)
+  · intro room
+    refine ⟨gap, cut, s, shift, aligned, Nat.zero_lt_of_lt room, ?_⟩
+    simpa only [integral] using Nat.mul_le_mul_right (2^s) (Nat.le_sub_one_of_lt room)
+
+/-- Each target in a bitmap word's interval has exactly one set bit.
+    The population below that bit gives the target's relative index. -/
+theorem ranked_slot_iff {w : Nat} (word : BitVec w) (base slot : Nat) :
+    (base ≤ slot ∧ slot < base + word.cpop.toNat) ↔
+    ∃ i, i < w ∧ word.getLsbD i = true ∧ base + (word.setWidth i).cpop.toNat = slot ∧
+      ∀ j, j < w → word.getLsbD j = true → base + (word.setWidth j).cpop.toNat = slot → j = i := by
+  simp only [BitVec.toNat_cpop, BitVec.cpopNatRec_setWidth_of_le word (Nat.le_refl _)]
+  have step (i : Nat) :
+      word.cpopNatRec (i+1) 0 = word.cpopNatRec i 0 + (word.getLsbD i).toNat := by
+    rw [BitVec.cpopNatRec_succ, Nat.zero_add, BitVec.cpopNatRec_eq (word.getLsbD i).toNat]
+  have strict {i j : Nat} (bit : word.getLsbD i = true) (lt : i < j) :
+      word.cpopNatRec i 0 < word.cpopNatRec j 0 := by
+    have h := BitVec.cpopNatRec_le_of_pos_le (x := word) (acc := 0) (Nat.succ_le_of_lt lt)
+    rw [step, bit, Bool.toNat_true] at h
+    exact Nat.lt_of_succ_le h
+  constructor
+  · rintro ⟨lo, hi⟩
+    have find (n : Nat) (room : slot < base + word.cpopNatRec n 0) :
+        ∃ i, i < n ∧ word.getLsbD i = true ∧ base + word.cpopNatRec i 0 = slot := by
+      induction n with
+      | zero => simp [Nat.not_lt_of_le lo] at room
+      | succ n ih =>
+        by_cases prev : slot < base + word.cpopNatRec n 0
+        · obtain ⟨i, lt, hit⟩ := ih prev
+          exact ⟨i, by omega, hit⟩
+        rw [step] at room
+        cases bit : word.getLsbD n <;> simp [bit] at room
+        · omega
+        · exact ⟨n, by omega, bit, by omega⟩
+    obtain ⟨i, lt, bit, addr⟩ := find w hi
+    refine ⟨i, lt, bit, addr, ?_⟩
+    intro j _ set eq
+    rcases Nat.lt_trichotomy j i with h | h | h
+    · have := strict set h
+      omega
+    · exact h
+    · have := strict bit h
+      omega
+  · rintro ⟨i, lt, bit, addr, _⟩
+    have := strict bit lt
+    omega
+
+/-- Occupied offsets fit within their window. In the other direction,
+    the final assignments cover every reserved slot. In each case equal
+    counts certify an exact placement, even in arbitrary declaration order. -/
+theorem placement_iff {required available : List Nat}
+    (distinct : required.Nodup) (covered : required ⊆ available) :
+    required.length = available.length ↔ required.Perm available := by
+  refine ⟨?_, fun p => p.length_eq⟩
+  intro size
+  induction required generalizing available with
+  | nil =>
+    rw [List.eq_nil_of_length_eq_zero size.symm]
+  | cons x xs ih =>
+    obtain ⟨fresh, rest⟩ := List.nodup_cons.mp distinct
+    have found : x ∈ available := covered List.mem_cons_self
+    refine List.cons_perm_iff_perm_erase.mpr ⟨found, ih rest ?_ ?_⟩
+    · intro y hy
+      have ne : y ≠ x := fun eq => fresh (eq ▸ hy)
+      exact (List.mem_erase_of_ne ne).mpr (covered (List.mem_cons_of_mem _ hy))
+    · rw [List.length_erase_of_mem found, ← size, List.length_cons, Nat.add_sub_cancel]
+
+/-- List the action of each distinct code once, by whether it addresses a
+    slot directly or stores a target. With one slot per action the lower
+    bound is attained exactly when every target has a direct name. Then
+    any need for a target leaves room for a miss in the same bit width. -/
+theorem alias_targets {width : Nat} {direct other owners : List Nat}
+    (slots : direct.Nodup) (unique : owners.Nodup)
+    (image : ∀ a, a ∈ owners ↔ a ∈ direct ++ other)
+    (domain : direct.length + other.length ≤ 2^width) :
+    direct.length + other.length - owners.length ≤ other.length ∧
+    (direct.length + other.length - owners.length = other.length ↔ other ⊆ direct) ∧
+    (other ⊆ direct → other ≠ [] → owners.length < 2^width) := by
+  have into : direct ⊆ owners := fun {_} h => (image _).mpr (List.mem_append_left _ h)
+  have small := slots.length_le_of_subset into
+  have covered : owners ⊆ direct ++ other := fun {_} h => (image _).mp h
+  have large := unique.length_le_of_subset covered
+  rw [List.length_append] at large
+  have exactSize : direct.length = owners.length ↔ other ⊆ direct := by
+    rw [placement_iff slots into]
+    constructor
+    · exact fun p {_} h => p.symm.subset ((image _).mpr (List.mem_append_right _ h))
+    · intro all
+      exact (List.perm_ext_iff_of_nodup slots unique).mpr fun a =>
+        ⟨fun h => into h, fun h => (List.mem_append.mp (covered h)).elim id (fun x => all x)⟩
+  refine ⟨by omega, ?_, ?_⟩
+  · rw [← exactSize]
+    omega
+  · intro all someOther
+    have := List.length_pos_iff.mpr someOther
+    rw [← exactSize.mpr all]
+    omega
+
+/-- Start with the numeric slots. Each literal path either refers back
+    to an occupied slot or opens the next slot. This local rule is
+    equivalent to exact coverage at every prefix of the sorted paths.
+    The number of earlier aliases also determines the direct rank. -/
+theorem path_ranks_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
+    (count : Nat → Nat) (empty : count 0 = 0)
+    (pop : ∀ i, i < paths.length → count (i + 1) = count i + (redirect i).toNat) :
+    (∀ i (h : i < paths.length), if redirect i then paths[i] < base + (i - count i)
+      else paths[i] = base + (i - count i)) ↔
+    ∀ i, i ≤ paths.length → ∀ a, a < base + (i - count i) ↔ a < base ∨ a ∈ paths.take i := by
+  have step (i) (h : i < paths.length) :
+      (if redirect i then paths[i] < base + (i - count i) else paths[i] = base + (i - count i)) ↔
+      ∀ a, a < base + (i + 1 - count (i + 1)) ↔ a < base + (i - count i) ∨ a = paths[i] := by
+    have bound (j) (hj : j ≤ paths.length) : count j ≤ j := by
+      induction j with
+      | zero => exact Nat.le_of_eq empty
+      | succ j ih =>
+        have := ih (by omega)
+        rw [pop j hj]
+        cases redirect j <;> simp <;> omega
+    have := bound i (Nat.le_of_lt h)
+    rw [pop i h]
+    constructor
+    · intro rule a
+      cases e : redirect i <;> simp [e] at rule ⊢ <;> omega
+    · intro all
+      have old := all paths[i]
+      have fresh := all (base + (i - count i))
+      cases e : redirect i <;> simp [e] at old fresh ⊢ <;> omega
+  constructor
+  · intro rule i hi a
+    induction i with
+    | zero => simp
+    | succ i ih =>
+      rw [(step i hi).mp (rule i hi), ih (Nat.le_of_lt hi), List.take_succ_eq_append_getElem hi]
+      simp only [List.mem_append, List.mem_singleton, or_assoc]
+  · intro covered i h
+    apply (step i h).mpr
+    intro a
+    rw [covered (i+1) h, covered i (Nat.le_of_lt h), List.take_succ_eq_append_getElem h]
+    simp only [List.mem_append, List.mem_singleton, or_assoc]
+
 /-- A word is a code's bits or a path's segments. With a possible owner
     outside the action's branch, a fixed list of prefix checks suffices for
     every reservation map exactly when it covers every possible width. -/
@@ -131,8 +402,16 @@ def assign (s : Seating) (p i : Nat) (takeSeat : Bool) : Seating :=
 
 theorem paired_step (s : Seating) (ok : Paired s) (p i : Nat) (b : Bool)
     (left : s.seat p = if b then none else some i)
-    (right : s.player i = if b then none else some p) :
+    (vacant : b = true → ∀ q, s.seat q ≠ some i) :
     Paired (assign s p i b) := by
+  -- Release needs only the forward assignment. No operation reads the inverse.
+  have right : s.player i = if b then none else some p := by
+    cases b with
+    | false => exact (ok p i).mp left
+    | true =>
+      cases h : s.player i with
+      | none => rfl
+      | some q => exact (vacant rfl q ((ok q i).mpr h)).elim
   intro q j
   by_cases hp : q = p
   · subst q
@@ -184,6 +463,47 @@ theorem room_first_iff {R : Type} (rank : R → R → Prop) (refl : ∀ r, rank 
       intro q j h ok
       exact ⟨best q ⟨j, h⟩ ((uniform q j).mp ok), fun eq => least j (eq.symm ▸ h)⟩
 
+/-- Observe each refusal and the first success, if there is one. -/
+def CheckedThroughGrant {R : Type} (grant : R → Bool) (seen : R → Prop) : List R → Prop
+  | [] => True
+  | r :: rs => seen r ∧ (grant r = false → CheckedThroughGrant grant seen rs)
+
+/-- An observation fixes the choice under every completion of the other
+    answers precisely when it includes the prefix through the winner. -/
+theorem grant_prefix_iff {R : Type} (grant : R → Bool) (seen : R → Prop) (rooms : List R) :
+    (∀ other : R → Bool, (∀ r, seen r → other r = grant r) →
+      rooms.find? other = rooms.find? grant) ↔ CheckedThroughGrant grant seen rooms := by
+  classical
+  induction rooms with
+  | nil => simp [CheckedThroughGrant]
+  | cons r rs ih =>
+    constructor
+    · intro fixed
+      have head : seen r := by
+        apply Classical.byContradiction
+        intro missing
+        let flip := fun q => if q = r then !(grant q) else grant q
+        have same := fixed flip (by
+          intro q known
+          have ne : q ≠ r := fun eq => missing (eq ▸ known)
+          simp [flip, ne])
+        cases h : grant r with
+        | false =>
+          have yes : flip r = true := by simp [flip, h]
+          rw [List.find?_cons_of_pos yes] at same
+          exact Bool.false_ne_true (h.symm.trans (List.find?_some same.symm))
+        | true =>
+          rw [List.find?_cons_of_pos h] at same
+          have yes := List.find?_some same
+          simp [flip, h] at yes
+      refine ⟨head, fun denied => ih.mp ?_⟩
+      intro other agree
+      simpa [agree r head, denied] using fixed other agree
+    · rintro ⟨head, tail⟩ other agree
+      cases h : grant r with
+      | false => simpa [agree r head, h] using ih.mpr (tail h) other agree
+      | true => simp [agree r head, h]
+
 /-- One authorized session. Fresh decisions include negative answers.
     The delta is an independent observation, never stored in the ledger. -/
 structure Ledger (C D : Type) where
@@ -205,6 +525,176 @@ theorem replay (act : W → C → W × D) (w later : W) (l : Ledger C D) (c : C)
     let first := turn act w l (l.last + 1) c
     turn act later first.2.1 (l.last + 1) c = (later, first.2.1, first.2.2) := by
   simp [turn, Option.bind]
+
+/-- A client can observe only transferred replies. Ordered requests place
+    the pending number at or beyond the last transfer. Exactly up to a
+    window of one, any later number must cross a replay of its predecessor. -/
+theorem overlap_bound_iff (window : Nat) :
+    (∀ seen sent pending incoming : Nat,
+      seen ≤ sent → sent ≤ pending → incoming ≤ seen + window → pending < incoming →
+      seen = pending ∧ sent = pending ∧ incoming = pending + 1) ↔ window ≤ 1 := by
+  constructor
+  · intro h
+    have := h 1 1 2 3 (by decide) (by decide)
+    omega
+  · intros
+    omega
+
+/-- The binding already transferred the saved decision. Only an exact
+    retry can return another decision at that number. Its turn can then
+    be omitted before running the held successor. -/
+theorem retry_handoff_iff (act : W → C → W × D) (w : W) (n : Nat)
+    (saved retry next : C) (d : D) :
+    let l : Ledger C D := ⟨n, some (saved, d)⟩
+    let r := turn act w l n retry
+    r.2.2.isSome = true ↔ retry = saved ∧ r = (w, l, some d) ∧
+      turn act r.1 r.2.1 (n + 1) next = turn act w l (n + 1) next := by
+  by_cases same : retry = saved <;> simp [turn, Option.bind, same]
+
+/-- A later retry can probe any one of the waiting sessions. Exactly the
+    vector of decoded commands must be recoverable, even when the original
+    answers coincide and other sessions change the world before the probe. -/
+theorem waiting_summary_iff {H I B : Type} (command : H → I → C) (save : H → B)
+    (act : W → C → W × D) (before later : H → I → W) (ledger : I → Ledger C D) :
+    (∃ predict : B → I → C → Bool, ∀ h i p,
+      let n := (ledger i).last + 1
+      let first := turn act (before h i) (ledger i) n (command h i)
+      predict (save h) i p = (turn act (later h i) first.2.1 n p).2.2.isSome) ↔
+      ∀ a b, save a = save b → command a = command b := by
+  classical
+  have probe (h : H) (i : I) (p : C) :
+      let n := (ledger i).last + 1
+      let first := turn act (before h i) (ledger i) n (command h i)
+      (turn act (later h i) first.2.1 n p).2.2.isSome = decide (p = command h i) := by
+    by_cases same : p = command h i <;> simp [turn, Option.bind, same]
+  simp only [probe]
+  constructor
+  · rintro ⟨predict, correct⟩ a b same
+    funext i
+    have h := correct a i (command a i)
+    rw [same, correct] at h
+    simpa using h
+  · intro recover
+    refine ⟨fun key i p => decide (∃ h, save h = key ∧ p = command h i), ?_⟩
+    intro h i p
+    have eq : (∃ a, save a = save h ∧ p = command a i) ↔ p = command h i := by
+      constructor
+      · rintro ⟨a, same, rfl⟩
+        exact congrFun (recover a h same) i
+      · exact fun hp => ⟨h, rfl, hp⟩
+    simp [eq]
+
+/-- With other observations fixed, a family of n distinct vectors of
+    pending commands admits exact replay using m states iff n ≤ m.
+    A probe observes only whether the owner returned a decision. -/
+theorem replay_capacity_iff {I : Type} {n m : Nat} (command : Fin n → I → C)
+    (distinct : Function.Injective command)
+    (act : W → C → W × D) (before later : Fin n → I → W) (ledger : I → Ledger C D) :
+    (∃ save : Fin n → Fin m, ∃ predict : Fin m → I → C → Bool, ∀ h i p,
+      let k := (ledger i).last + 1
+      let first := turn act (before h i) (ledger i) k (command h i)
+      predict (save h) i p = (turn act (later h i) first.2.1 k p).2.2.isSome) ↔ n ≤ m := by
+  simp only [waiting_summary_iff command _ act before later ledger]
+  constructor
+  · rintro ⟨save, recover⟩
+    have unique : ((List.finRange n).map save).Nodup := by
+      apply List.pairwise_map.mpr
+      exact (List.nodup_finRange n).imp fun diff eq => diff (distinct (recover _ _ eq))
+    have sub : (List.finRange n).map save ⊆ List.finRange m := fun v _ => List.mem_finRange v
+    simpa using unique.length_le_of_subset sub
+  · intro fits
+    exact ⟨Fin.castLE fits, fun a b h => congrArg command (Fin.ext (congrArg (@Fin.val m) h))⟩
+
+/-- Four unrestricted 32-bit indices and three nonzero 64-bit
+    generations in the argument of a well-formed Leave. -/
+theorem leave_width (bits : Nat) :
+    2 ^ 128 * (2 ^ 64 - 1) ^ 3 ≤ 2 ^ bits ↔ 320 ≤ bits := by
+  let count := 2 ^ 128 * (2 ^ 64 - 1) ^ 3
+  have size := Nat.log2_lt (n := count - 1) (k := bits) (by decide)
+  rw [show (count - 1).log2 = 319 by decide] at size
+  omega
+
+-- If one coordinate omits at most 1/m, d coordinates omit at most d/m.
+private theorem powerSlack (a b m : Nat) (small : a ≤ b) (step : m * b ≤ m * a + b)
+    (d : Nat) : m * b ^ d ≤ m * a ^ d + d * b ^ d := by
+  induction d with
+  | zero => simp
+  | succ d ih =>
+    calc
+      m * b ^ (d + 1) = m * b * b ^ d := by rw [Nat.pow_succ', Nat.mul_assoc]
+      _ ≤ (m * a + b) * b ^ d := Nat.mul_le_mul_right _ step
+      _ = a * (m * b ^ d) + b ^ (d + 1) := by
+        rw [Nat.add_mul, Nat.pow_succ']
+        ac_rfl
+      _ ≤ a * (m * a ^ d + d * b ^ d) + b ^ (d + 1) :=
+        Nat.add_le_add_right (Nat.mul_le_mul_left _ ih) _
+      _ = m * a ^ (d + 1) + a * (d * b ^ d) + b ^ (d + 1) := by
+        rw [Nat.mul_add, Nat.pow_succ' (m := a)]
+        ac_rfl
+      _ ≤ m * a ^ (d + 1) + b * (d * b ^ d) + b ^ (d + 1) :=
+        Nat.add_le_add_right (Nat.add_le_add_left (Nat.mul_le_mul_right _ small) _) _
+      _ = m * a ^ (d + 1) + (d + 1) * b ^ (d + 1) := by
+        rw [Nat.succ_mul, Nat.pow_succ' (m := b)]
+        ac_rfl
+
+set_option exponentiation.threshold 320 in
+/-- Fix the sessions and sequence numbers. Even a joint code for independent
+    Leave commands needs 320 bits per wait at every supported depth. Adding
+    Join, Fill, Status and all free links costs no further bits. -/
+theorem successor_width (depth bits : Nat) (limit : depth < 2 ^ 32) :
+    let leave := 2 ^ 128 * (2 ^ 64 - 1) ^ 3
+    let states := leave + (2 ^ 64 * (2 ^ 64 - 1) + 2 ^ 32 + 1 + 2 ^ 32)
+    (leave ^ depth ≤ 2 ^ bits ↔ 320 * depth ≤ bits) ∧
+    (states ^ depth ≤ 2 ^ bits ↔ 320 * depth ≤ bits) := by
+  intro leave states
+  have slack := powerSlack leave (2 ^ 320) (2 ^ 33) (by decide) (by decide) depth
+  have pos : 0 < (2 ^ 320) ^ depth := Nat.pow_pos (by decide)
+  have used := Nat.mul_le_mul_right ((2 ^ 320) ^ depth) (show depth ≤ 2 ^ 32 - 1 by omega)
+  have dense : (2 ^ 320) ^ depth < 2 * leave ^ depth := by omega
+  have lower : leave ^ depth ≤ 2 ^ bits → 320 * depth ≤ bits := by
+    intro fits
+    apply Nat.le_of_not_lt
+    intro short
+    have h := Nat.pow_le_pow_right (by decide : 0 < 2) (show bits + 1 ≤ 320 * depth by omega)
+    rw [Nat.pow_succ, Nat.pow_mul] at h
+    omega
+  have upper : 320 * depth ≤ bits → states ^ depth ≤ 2 ^ bits := by
+    intro fits
+    apply Nat.le_trans _ (Nat.pow_le_pow_right (by decide : 0 < 2) fits)
+    rw [Nat.pow_mul]
+    exact Nat.pow_le_pow_left (by decide) _
+  have sub := Nat.pow_le_pow_left (by decide : leave ≤ states) depth
+  exact ⟨⟨lower, fun h => Nat.le_trans sub (upper h)⟩,
+    ⟨fun h => lower (Nat.le_trans sub h), upper⟩⟩
+
+/-- An origin may read any request bit while the owner fills the answer.
+    The owner writes only answer bits outside the request. This protocol
+    works for arbitrary initial contents exactly when the common bits
+    agree and every answer bit beyond the request is written. -/
+theorem exchange_fields_iff (q a : Nat) (request answer write : Nat → Bool) :
+    ((∀ i, write i = true → q ≤ i ∧ i < a) ∧
+      ∀ (initial : Nat → Bool) i, i < a →
+        (if write i then answer i else if i < q then request i else initial i) = answer i) ↔
+    (∀ i, i < q → i < a → request i = answer i) ∧
+      (∀ i, write i = true ↔ q ≤ i ∧ i < a) := by
+  constructor
+  · rintro ⟨disjoint, exactAnswer⟩
+    constructor
+    · intro i input output
+      have keep : write i ≠ true := fun h => Nat.not_le.mpr input (disjoint i h).1
+      simpa [keep, input] using exactAnswer request i output
+    · intro i
+      refine ⟨disjoint i, fun ⟨outside, output⟩ => ?_⟩
+      apply Classical.byContradiction
+      intro skipped
+      have h := exactAnswer (fun j => !answer j) i output
+      simp [skipped, Nat.not_lt.mpr outside] at h
+  · rintro ⟨agree, fields⟩
+    refine ⟨fun i => (fields i).mp, ?_⟩
+    intro initial i output
+    by_cases input : i < q
+    · simp [fields, input, Nat.not_le.mpr input, agree i input output]
+    · simp [fields, Nat.le_of_not_lt input, output]
 
 /-- Reconstruct a full ledger from the live state and the saved result. -/
 def expand {R : Type} (reply : W → D → R) (w : W) (l : Ledger C D) : Ledger C R :=
@@ -252,6 +742,87 @@ theorem departures (head occupants limit : Nat) (funded : head + occupants ≤ l
     (k : Nat) (h : k ≤ occupants) :
     head + k ≤ limit ∧ head + k + (occupants - k) ≤ limit := by omega
 
+/-- After all seats leave, each unreturned handle still holds one view slot.
+    Closing the same original handle again has no effect. -/
+def unreturnedViews (owed closed : List Nat) : Nat :=
+  (owed.filter fun h => h ∉ closed).length
+
+/-- Try shutdown or a burst of fresh attachments after closing old handles.
+    A burst withholds all new handles, even after their actors leave. -/
+def ViewTests (slots closes opens : Nat) (a b : List Nat) : Prop :=
+  ∀ returned : List Nat, returned.length ≤ closes →
+    (unreturnedViews a returned = 0 ↔ unreturnedViews b returned = 0) ∧
+    ∀ n, n ≤ opens → (unreturnedViews a returned + n ≤ slots ↔ unreturnedViews b returned + n ≤ slots)
+
+/-- Shutdown first distinguishes different debts by returning the smaller set.
+    Admission first distinguishes them one beyond the smaller free capacity.
+    Equal counts require returning one disputed handle before that burst. -/
+theorem view_tests_iff {slots closes opens : Nat} {a b : List Nat}
+    (ua : a.Nodup) (ub : b.Nodup) (fa : a.length ≤ slots) (fb : b.length ≤ slots) :
+    ViewTests slots closes opens a b ↔ a.Perm b ∨
+      (closes < min a.length b.length ∧
+        (max a.length b.length + opens ≤ slots ∨ closes = 0 ∧ a.length = b.length)) := by
+  have empty (x r : List Nat) : unreturnedViews x r = 0 ↔ x ⊆ r := by
+    simp [unreturnedViews, List.filter_eq_nil_iff, List.subset_def]
+  have full (x : List Nat) : unreturnedViews x [] = x.length := by
+    apply List.length_filter_eq_length_iff.mpr
+    simp
+  have size (x r : List Nat) : unreturnedViews x r ≤ x.length := List.length_filter_le ..
+  constructor
+  · intro tests
+    by_cases eq : a.Perm b
+    · exact .inl eq
+    have short : closes < min a.length b.length := by
+      have shutdown (r : List Nat) (hr : r.length ≤ closes) : a ⊆ r ↔ b ⊆ r := by
+        simpa only [empty] using (tests r hr).1
+      have miss (ha : a.length ≤ closes) : False := by
+        have ba := (shutdown a ha).mp (List.Subset.refl _)
+        have ab := (shutdown b (Nat.le_trans (ub.length_le_of_subset ba) ha)).mpr (List.Subset.refl _)
+        exact eq ((List.perm_ext_iff_of_nodup ua ub).mpr fun _ => ⟨fun h => ab h, fun h => ba h⟩)
+      have miss' (hb : b.length ≤ closes) : False := by
+        have ab := (shutdown b hb).mpr (List.Subset.refl _)
+        exact miss (Nat.le_trans (ua.length_le_of_subset ab) hb)
+      exact Nat.lt_min.mpr ⟨Nat.lt_of_not_ge miss, Nat.lt_of_not_ge miss'⟩
+    refine .inr ⟨short, ?_⟩
+    by_cases room : max a.length b.length + opens ≤ slots
+    · exact .inl room
+    let n := slots - max a.length b.length + 1
+    have probe (r : List Nat) (hr : r.length ≤ closes) := (tests r hr).2 n (by unfold n; omega)
+    have burst := probe [] (by simp)
+    simp only [full, n] at burst
+    have same : a.length = b.length := by
+      rw [Nat.max_def] at burst
+      split at burst <;> omega
+    refine .inr ⟨?_, same⟩
+    apply Decidable.byContradiction
+    intro h
+    apply eq
+    refine (List.perm_ext_iff_of_nodup ua ub).mpr fun i => ?_
+    have detects (x : List Nat) (hx : x.length = a.length) :
+        unreturnedViews x [i] + n ≤ slots ↔ i ∈ x := by
+      have less : unreturnedViews x [i] < x.length ↔ i ∈ x := by
+        simp [unreturnedViews, List.length_filter_lt_length_iff_exists]
+      rw [← less]
+      unfold n
+      rw [same, Nat.max_self]
+      omega
+    exact (detects a rfl).symm.trans ((probe [i] (by simp; omega)).trans (detects b same.symm))
+  · rintro (eq | ⟨short, room⟩) r hr
+    · have same : unreturnedViews a r = unreturnedViews b r := (eq.filter _).length_eq
+      simp [same]
+    · obtain ⟨small, small'⟩ := Nat.lt_min.mp short
+      have left (e : unreturnedViews a r = 0) := ua.length_le_of_subset ((empty a r).mp e)
+      have right (e : unreturnedViews b r = 0) := ub.length_le_of_subset ((empty b r).mp e)
+      refine ⟨⟨fun e => by have := left e; omega, fun e => by have := right e; omega⟩, ?_⟩
+      intro n hn
+      rcases room with enough | ⟨zero, same⟩
+      · have ha := size a r
+        have hb := size b r
+        rw [Nat.max_def] at enough
+        split at enough <;> omega
+      · have er : r = [] := List.length_eq_zero_iff.mp (by omega)
+        simp only [er, full, same, iff_self]
+
 /-- The full row includes both the value and its historical eligibility. -/
 def patchRow {Row : Type} (base : Nat → Row) (i : Nat) (value : Row) : Nat → Row :=
   fun j => if j = i then value else base j
@@ -267,6 +838,44 @@ theorem patchRow_iff {Row : Type} (before after : Nat → Row) (i : Nat) :
   · intro keep
     constructor <;> funext j <;> by_cases h : j = i
     all_goals first | subst j; simp [patchRow] | simp [patchRow, h, keep j h]
+
+/-- Change the occupancy of a seat, leaving the actor's value alone. -/
+def seatStep {S : Type} (seat : S) : Option S → Option S
+  | none => some seat
+  | some _ => none
+
+/-- The same edit works in both directions exactly on a crossing
+    between vacancy and the specified occupancy. -/
+theorem seat_step_iff {S : Type} (seat : S) (a b : Option S) :
+    (seatStep seat a = b ∧ seatStep seat b = a) ↔
+    (a = none ∧ b = some seat) ∨ (a = some seat ∧ b = none) := by
+  cases a <;> cases b <;> simp [seatStep, eq_comm]
+
+/-- Fix the actor. One decoder can replay and undo any edit from a mark
+    and the current occupancy iff each mark identifies the occupied end.
+    The direction of the crossing need not be recoverable from the mark. -/
+theorem seat_summary_iff {I S Mark : Type} (before after : I → Option S)
+    (seat : I → S) (mark : I → Mark)
+    (legal : ∀ i, (before i = none ∧ after i = some (seat i)) ∨
+      (before i = some (seat i) ∧ after i = none)) :
+    (∃ step : Mark → Option S → Option S, ∀ i,
+      step (mark i) (before i) = after i ∧ step (mark i) (after i) = before i) ↔
+    ∀ i j, mark i = mark j → seat i = seat j := by
+  constructor
+  · rintro ⟨step, spec⟩ i j same
+    have read (k : I) : step (mark k) none = some (seat k) := by
+      rcases legal k with ⟨a, b⟩ | ⟨a, b⟩
+      · rw [← a, (spec k).1, b]
+      · rw [← b, (spec k).2, a]
+    exact Option.some.inj (by rw [← read i, ← read j, same])
+  · intro unique
+    classical
+    refine ⟨fun m => if h : ∃ i, mark i = m then seatStep (seat h.choose) else id, ?_⟩
+    intro i
+    have h : ∃ j, mark j = mark i := ⟨i, rfl⟩
+    dsimp only
+    rw [dite_eq_left h, unique _ i h.choose_spec]
+    exact (seat_step_iff _ _ _).mpr (legal i)
 
 private theorem skipGrant {α : Type} [DecidableEq α] (p : α → Option Bool)
     (x : α) (xs : List α) (away : x ∉ xs) :
@@ -324,6 +933,189 @@ theorem check_order_iff {α : Type} [DecidableEq α] (xs ys : List α)
         exact special i j c hi hj)
       simp only [List.findSome?_cons] at h
       rwa [skipGrant p a ls ax, skipGrant p a rs ay] at h
+
+/-- Each additional word consumes one bit of its parent. -/
+theorem target_words_iff (n w : Nat) :
+    max 1 ((n + 61) / 63) ≤ w ↔ 0 < w ∧ n + (w - 1) ≤ 64 * w := by
+  omega
+
+/-- Start with a root word. Adding word d+1 replaces terminal bit d by
+    its children at the same position in the depth-first walk. -/
+def targetBits : Nat → List Nat
+  | 0 => List.range' 0 64
+  | d + 1 => (targetBits d).flatMap fun i =>
+      if i = d then List.range' (64 * (d + 1)) 64 else [i]
+
+def targetFirst : Nat → Nat
+  | 0 => 0
+  | d + 1 => if d = targetFirst d then 64 * (d + 1) else targetFirst d
+
+/-- Two runs suffice even when one word contains both links and actors. -/
+private theorem targetRuns (d : Nat) :
+    let b := targetFirst d
+    d ≤ b ∧ b < 64 * (d + 1) ∧ targetBits d =
+      List.range' b (64 * (d + 1) - b) ++ List.range' d (b - d) := by
+  induction d with
+  | zero => simp [targetFirst, targetBits]
+  | succ d ih =>
+    obtain ⟨lo, hi, runs⟩ := ih
+    let expand := fun i => if i = d then List.range' (64 * (d + 1)) 64 else [i]
+    have keep (s n : Nat) (later : d < s) :
+        (List.range' s n).flatMap expand = List.range' s n := by
+      induction n generalizing s with
+      | zero => simp
+      | succ n ih =>
+        rw [List.range'_succ, List.flatMap_cons, ih _ (by omega)]
+        simp [expand, Nat.ne_of_gt later]
+    simp only [targetFirst, targetBits, runs]
+    generalize targetFirst d = b at *
+    split
+    · subst b
+      refine ⟨by omega, by omega, ?_⟩
+      simp only [Nat.sub_self, List.range'_zero, List.append_nil]
+      rw [show 64 * (d + 1) - d = (64 * (d + 1) - (d + 1)) + 1 by omega,
+        List.range'_succ (s := d), List.flatMap_cons, keep _ _ (by omega)]
+      simp [show 64 * (d + 1 + 1) - 64 * (d + 1) = 64 by omega]
+    · refine ⟨by omega, by omega, ?_⟩
+      rw [show b - d = b - (d + 1) + 1 by omega,
+        List.range'_succ (s := d), List.flatMap_append,
+        keep _ _ (by omega), List.flatMap_cons, keep _ _ (by omega), ← List.append_assoc]
+      have join := List.range'_append (s := b) (m := 64 * (d + 1) - b) (n := 64) (step := 1)
+      rw [show b + 1 * (64 * (d + 1) - b) = 64 * (d + 1) by omega,
+        show 64 * (d + 1) - b + 64 = 64 * (d + 1 + 1) - b by omega] at join
+      simp [join]
+
+/-- Encoding by one wrap gives exactly the declaration rank visited by the walk. -/
+theorem target_rank (d i : Nat) (valid : i < 63 * (d + 1) + 1) :
+    let b := targetFirst d
+    let slots := 63 * (d + 1) + 1
+    let p := if b + i < 64 * (d + 1) then b + i else b + i - slots
+    (targetBits d)[i]? = some p ∧ d ≤ p ∧ p < 64 * (d + 1) ∧
+      (if p < b then p + slots - b else p - b) = i := by
+  obtain ⟨lo, hi, runs⟩ := targetRuns d
+  dsimp only
+  rw [runs]
+  split
+  · rw [List.getElem?_append_left (by simp; omega), List.getElem?_range' (by omega)]
+    simp only [Nat.one_mul, true_and]
+    split <;> omega
+  · rw [List.getElem?_append_right (by simp; omega), List.length_range',
+      List.getElem?_range' (by omega)]
+    simp only [Nat.one_mul, Option.some.injEq]
+    split <;> omega
+
+/-- A room starts with a single leaf. Every word replaces one leaf by
+    64 children. In a nontrivial room the first leaf is one plus the
+    first terminal bit in the target layout. -/
+theorem seat_storage (n : Nat) (size : 0 < n ∧ n < 2 ^ 32) :
+    let w := (n + 61) / 63
+    (∀ u, w ≤ u ↔ n ≤ 63 * u + 1) ∧ (w = 0 ↔ n = 1) ∧
+    64 * w < 64 ^ 6 ∧ ∀ d, w = d + 1 → targetFirst d + 1 < 2 ^ 32 := by
+  dsimp only
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro d words
+  have level (k : Nat) : ∃ h, 63 * (targetFirst k + 1) + 1 = 64 ^ h := by
+    induction k with
+    | zero => exact ⟨1, rfl⟩
+    | succ k ih =>
+      obtain ⟨h, eq⟩ := ih
+      rw [targetFirst]
+      split
+      · refine ⟨h + 1, ?_⟩
+        rw [Nat.pow_succ, ← eq]
+        omega
+      · exact ⟨h, eq⟩
+  obtain ⟨h, eq⟩ := level d
+  have bound := (targetRuns d).2.1
+  by_cases short : h ≤ 6
+  · have := Nat.pow_le_pow_right (by decide : 0 < 64) short
+    omega
+  · have := Nat.pow_le_pow_right (by decide : 0 < 64) (show 7 ≤ h by omega)
+    omega
+
+/-- A parent needs no change exactly when another child is still
+    available. This single test works for either direction of a flip. -/
+theorem seat_flip_iff {w : Nat} (old : BitVec w) (i : Nat) (hi : i < w) :
+    let mask := 1#w <<< i
+    let next := old ^^^ mask
+    (next = BitVec.allOnes w ↔ old = BitVec.allOnes w) ↔
+      next ||| mask ≠ BitVec.allOnes w := by
+  let mask := 1#w <<< i
+  let next := old ^^^ mask
+  have bit : mask.getLsbD i = true := by simp [mask, hi]
+  have masked : next ||| mask = if old.getLsbD i then old else next := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro j hj
+    by_cases eq : j = i
+    · subst j
+      split <;> simp_all [next]
+    · have off : mask.getLsbD j = false := by
+        simp [mask, hj, Nat.sub_eq_zero_iff_le]
+        omega
+      split <;> simp [next, off]
+  have cannot (v : BitVec w) (zero : v.getLsbD i = false) : v ≠ BitVec.allOnes w := by
+    intro full
+    simp [full, hi] at zero
+  change (next = _ ↔ old = _) ↔ next ||| mask ≠ _
+  cases h : old.getLsbD i with
+  | false => simp [masked, h, cannot old h]
+  | true =>
+    have zero : next.getLsbD i = false := by rw [BitVec.getLsbD_xor, h, bit]; rfl
+    simp [masked, h, cannot next zero]
+
+/-- Expand bit d into one word. The parent only tests whether that
+    word has a clear bit. Descend into it only if its parent bit wins. -/
+def firstClear : Nat → (Nat → Bool) → Option Nat
+  | 0, clear => (List.range' 0 64).find? clear
+  | d + 1, clear =>
+    let children := fun i => if i = d then List.range' (64 * (d + 1)) 64 else [i]
+    let pick := fun i => (children i).find? clear
+    (firstClear d fun i => (pick i).isSome).bind pick
+
+private theorem firstClear_eq (d : Nat) (clear : Nat → Bool) :
+    firstClear d clear = (targetBits d).find? clear := by
+  have bind (xs : List Nat) (pick : Nat → Option Nat) :
+      (xs.find? fun i => (pick i).isSome).bind pick = xs.findSome? pick := by
+    induction xs with
+    | nil => rfl
+    | cons i xs ih =>
+      cases e : pick i <;> simp [List.find?, List.findSome?, e, ih]
+  induction d generalizing clear with
+  | zero => rfl
+  | succ d ih => rw [firstClear, ih, bind, targetBits, List.find?_flatMap]
+
+def seatRank (d p : Nat) : Nat :=
+  let b := targetFirst d
+  if p < b then p + (63 * (d + 1) + 1) - b else p - b
+
+/-- Clear bits beyond the real prefix are harmless precisely when
+    a real position wins first. An empty search must rule out all padding. -/
+theorem seat_path_iff (free : Nat → Bool) (n d : Nat) (fits : n ≤ 63 * (d + 1) + 1) :
+    (firstClear d (free ∘ seatRank d)).map (seatRank d) = (List.range n).find? free ↔
+      (∃ i, i < n ∧ free i) ∨ ∀ i, n ≤ i → i < 63 * (d + 1) + 1 → free i = false := by
+  have order : (targetBits d).map (seatRank d) = List.range (63 * (d + 1) + 1) := by
+    apply List.ext_getElem?
+    intro i
+    by_cases valid : i < 63 * (d + 1) + 1
+    · obtain ⟨lookup, _, _, rank⟩ := target_rank d i valid
+      rw [List.getElem?_map, lookup, List.getElem?_range valid]
+      exact congrArg some rank
+    · obtain ⟨lo, hi, runs⟩ := targetRuns d
+      rw [List.getElem?_eq_none (by simp [runs]; omega), List.getElem?_eq_none (by simp; omega)]
+  rw [firstClear_eq, ← List.find?_map, order]
+  cases e : (List.range n).find? free with
+  | none =>
+    rw [List.find?_range_eq_none] at e ⊢
+    simp at e ⊢
+    constructor
+    · exact fun all => .inr fun i _ lt => all i lt
+    · rintro (⟨i, lt, yes⟩ | pad) j hj
+      · exact (Bool.false_ne_true ((e i lt).symm.trans yes)).elim
+      · exact if small : j < n then e j small else pad j (Nat.le_of_not_lt small) hj
+  | some i =>
+    rw [List.find?_range_eq_some, List.mem_range] at e ⊢
+    obtain ⟨yes, lt, prior⟩ := e
+    exact iff_of_true ⟨yes, Nat.lt_of_lt_of_le lt fits, prior⟩ (.inl ⟨i, lt, yes⟩)
 
 /-- A single check can represent all departures for every permission rule
     exactly when every lost actor is the one named, with its old tag. -/
@@ -387,18 +1179,34 @@ theorem ticket_iff (r n cap : Nat) (positive : 0 < cap) :
       rw [Nat.succ_mul] at h
       omega
 
-/-- A row published at q and overwritten at u moves to the undo ring at u-2.
-    While q is readable, no later overwrite can reuse that circular slot.
-    For a one-revision window no overwrite is possible in the premise. -/
+/-- Among retained records, the one after the newest in the ring is the
+    only one whose preceding image expires on this turn. -/
+theorem undo_boundary_iff {start now history : Nat} (begun : start ≤ now)
+    (live : now < start + history) :
+    start % history = (now + 1) % history ↔ now + 1 = start + history := by
+  constructor
+  · intro equal
+    apply Nat.le_antisymm (by omega)
+    apply Nat.le_of_not_gt
+    intro earlier
+    have distinct := (ticket_iff start history history (by omega)).mpr (Nat.le_refl _)
+    exact distinct start (now + 1) (by omega) (by omega) earlier equal
+  · intro bound
+    rw [bound, Nat.add_mod_right]
+
+/-- A value installed at q and displaced at u survives both directions
+    of replay. No later write through now can take the backward link at u
+    while the forward record at q is readable. -/
 theorem row_retained {q u now history : Nat} (positive : 0 < q)
     (later : q < u) (saved : u ≤ now) (live : now < q + history) :
     1 < history ∧ ∀ p, u < p → p ≤ now →
-      (u - 2) % (history - 1) ≠ (p - 2) % (history - 1) := by
+      (u - 2) % history ≠ (p - 1) % history := by
   refine ⟨by omega, ?_⟩
   intro p after done
-  have distinct := (ticket_iff (u - 2) (now - u + 1) (history - 1)
-    (by omega)).mpr (by omega)
-  exact distinct (u - 2) (p - 2) (by omega) (by omega) (by omega)
+  rw [show p - 1 = p - 2 + 1 by omega]
+  intro same
+  have := (undo_boundary_iff (by omega) (by omega)).mp same
+  omega
 
 /-- In a stationary room, every replayed roster must be retained and
     its memberships must still be live. Full identities never return after
@@ -440,6 +1248,77 @@ theorem ticket_space (r a p parked ordinary retire d s : Nat)
     (conserved : (p - a) + (a - r) + parked = ordinary + retire)
     (op : ordinary ≤ d) (rp : retire ≤ s) :
     Separate r (p - r) (d + s) := (ticket_iff _ _ _ (by omega)).mpr (by omega)
+
+/-- Two proposed orders of a given bag of live charges. An ordinary
+    exchange can overlap the retirement of its slot, in that order only. -/
+def PreservesOrder {I Slot Label : Type} (slot : I → Slot)
+    (ordinary : I → Prop) (label : I → Label) : Prop :=
+  let before := fun i j => slot i = slot j → ordinary i ∧ ¬ordinary j
+  ∀ xs ys : List I, xs.Pairwise before → ys.Pairwise before →
+    xs.Perm ys → xs.map label = ys.map label → xs = ys
+
+/-- At a fixed assignment, a label can merge charges exactly within
+    one slot. Even a reader given the whole bag must separate slots. -/
+theorem ticket_labels_iff {I Slot Label : Type} (slot : I → Slot)
+    (ordinary : I → Prop) (label : I → Label) :
+    PreservesOrder slot ordinary label ↔ ∀ i j, label i = label j → slot i = slot j := by
+  constructor
+  · intro keep i j same
+    apply Classical.byContradiction
+    intro diff
+    have eq := keep [i, j] [j, i] (by simp [diff]) (by simp [Ne.symm diff])
+      (List.Perm.swap j i []) (by simp [same])
+    exact diff (congrArg slot (List.cons.inj eq).1)
+  · intro separate
+    unfold PreservesOrder
+    intro before xs
+    induction xs with
+    | nil => exact fun ys _ _ h _ => h.symm.eq_nil.symm
+    | cons i xs ih =>
+      rintro (_ | ⟨j, ys⟩) a b perm tags
+      · simp at tags
+      rw [List.map_cons, List.map_cons, List.cons.injEq] at tags
+      have same := separate i j tags.1
+      have eq : i = j := by
+        apply Classical.byContradiction
+        intro diff
+        have hx : j ∈ xs := (List.mem_cons.mp (perm.mem_iff.mpr List.mem_cons_self)).resolve_left (Ne.symm diff)
+        have hy : i ∈ ys := (List.mem_cons.mp (perm.mem_iff.mp List.mem_cons_self)).resolve_left diff
+        exact ((List.pairwise_cons.mp a).1 j hx same).2 ((List.pairwise_cons.mp b).1 i hy same.symm).1
+      subst j
+      exact congrArg (i :: ·) (ih ys (List.pairwise_cons.mp a).2 (List.pairwise_cons.mp b).2
+        (List.Perm.cons_inv perm) tags.2)
+
+/-- It suffices to test two assignments. Exchange i can belong to slot i
+    or the following slot, while each retirement has a permanent slot. -/
+theorem ticket_capacity_iff {d s m : Nat} (fit : d ≤ s) (move : 1 < s) :
+    let slot := fun (rotate : Bool) (i : Fin (d + s)) =>
+      if h : i.val < d then
+        if rotate then
+          if last : i.val + 1 = s then (⟨0, by omega⟩ : Fin s)
+          else ⟨i.val + 1, by omega⟩
+        else ⟨i.val, Nat.lt_of_lt_of_le h fit⟩
+      else ⟨i.val - d, by omega⟩
+    (∃ label : Fin (d + s) → Fin m, ∀ rotate : Bool,
+      PreservesOrder (slot rotate) (fun i => i.val < d) label) ↔ d + s ≤ m := by
+  intro slot
+  simp only [ticket_labels_iff]
+  constructor
+  · rintro ⟨label, keep⟩
+    have inj : Function.Injective label := by
+      intro i j eq
+      have base := congrArg Fin.val (keep false i j eq)
+      have next := congrArg Fin.val (keep true i j eq)
+      apply Fin.ext
+      by_cases hi : i.val < d <;> by_cases hj : j.val < d <;>
+        simp [slot, hi, hj] at base next <;> first | omega | split at next <;> dsimp at next <;> omega
+    have unique : ((List.finRange (d + s)).map label).Nodup := by
+      apply List.pairwise_map.mpr
+      exact (List.nodup_finRange (d + s)).imp fun diff eq => diff (inj eq)
+    have sub : (List.finRange (d + s)).map label ⊆ List.finRange m := fun v _ => List.mem_finRange v
+    simpa using unique.length_le_of_subset sub
+  · intro enough
+    exact ⟨Fin.castLE enough, fun r _ _ h => congrArg (slot r) (Fin.ext (congrArg (@Fin.val m) h))⟩
 
 /-- Final publication count after stopping one origin. The indices count
     publications, unretired grants, unresolved claims and the final position.
@@ -534,6 +1413,50 @@ theorem offer_bound {x n depth : Nat} {q : List Nat} (live : x ∈ q)
   Nat.lt_of_le_of_lt ((bypass_iff live).mp wait)
     (Nat.lt_of_lt_of_le (List.idxOf_lt_length_of_mem live) capacity)
 
+/-- A bulk wake makes a stalled answer due. Each further change of label
+    before its turn needs another refusal ahead of it. Comparing its old
+    mark with the current label works exactly when no block of depth + 1
+    consecutive labels repeats a value. -/
+def WakeLabels {α : Type} (depth : Nat) (label : Nat → α) : Prop :=
+  ∀ (x : Nat) (q : List Nat) (offers changes start : Nat),
+    q.Nodup → x ∈ q → q.length ≤ depth → Bypass x q offers → changes ≤ offers →
+    label start ≠ label (start + changes + 1)
+
+theorem wake_labels_iff {α : Type} (depth : Nat) (label : Nat → α) :
+    WakeLabels depth label ↔ ∀ i j, i < j → j ≤ i + depth → label i ≠ label j := by
+  constructor
+  · intro safe i j lt le
+    -- Stall everyone, then recheck after every refusal before the tail.
+    let k := j - i - 1
+    let q := List.range k ++ [k]
+    have live : k ∈ q := by simp [q]
+    have trace : Bypass k q k := (bypass_iff live).mpr (by simp [q, List.idxOf_append])
+    have short : q.length ≤ depth := by simp [q, k]; omega
+    have unique : q.Nodup := by
+      rw [show q = List.range (k + 1) by exact List.range_succ.symm]
+      exact List.nodup_range
+    have h := safe k q k k i unique live short trace (Nat.le_refl _)
+    rwa [show i + k + 1 = j by unfold k; omega] at h
+  · intro distinct x q offers changes start _ live capacity wait count
+    have := offer_bound live capacity wait
+    exact distinct _ _ (by omega) (by omega)
+
+/-- A cycle of depth + 1 labels attains the bound. -/
+theorem wake_cycle (depth : Nat) : WakeLabels depth (fun i => i % (depth + 1)) := by
+  apply (wake_labels_iff _ _).mpr
+  intro i j lt le
+  let k := j - i
+  have small : k < depth + 1 := by unfold k; omega
+  have positive : 0 < k := by unfold k; omega
+  have bound : i % (depth + 1) < depth + 1 := Nat.mod_lt i (Nat.succ_pos depth)
+  change i % (depth + 1) ≠ j % (depth + 1)
+  rw [show j = i + k by unfold k; omega, Nat.add_mod, Nat.mod_eq_of_lt small]
+  by_cases h : i % (depth + 1) + k < depth + 1
+  · rw [Nat.mod_eq_of_lt h]; omega
+  · rw [Nat.mod_eq_sub_mod (Nat.le_of_not_lt h), Nat.mod_eq_of_lt (show
+        i % (depth + 1) + k - (depth + 1) < depth + 1 by omega)]
+    omega
+
 /-- On one queue of distinct credits, two candidate prefixes of replies
     still owed a turn agree on readiness after every possible withdrawal
     exactly when their last credits agree. The empty prefix has no credit. -/
@@ -556,5 +1479,105 @@ theorem pass_iff (due extra : List Nat) (unique : (due ++ extra).Nodup) :
       simp [fresh] at present
     · intro eq
       exact (fresh (List.mem_of_getLast? (eq.trans endpoint))).elim
+
+/-- Count offers while all n replies stall and no other work arrives.
+    With cross set, continue past a wait already due when service ends.
+    Only the original timer can expire. A fresh interval starts after service. -/
+inductive RefusalRun (n : Nat) (cross : Bool) : Bool → Nat → Nat → Prop where
+  | stop {armed due} : RefusalRun n cross armed due 0
+  | offer {armed due k} :
+      RefusalRun n cross armed due k → RefusalRun n cross armed (due + 1) (k + 1)
+  | expire {due k} : 0 < n → 0 < due + cross.toNat →
+      RefusalRun n cross false (n - 1) k → RefusalRun n cross true due (k + 1)
+
+/-- Expiry just before the last turn permits due + n - 1 offers before
+    the first wait. Expiry during that turn permits due + n through
+    the already due wait. Both bounds are tight and cover every prefix. -/
+theorem refusal_run_iff (n due offers : Nat) (cross armed : Bool) :
+    RefusalRun n cross armed due offers ↔
+      offers ≤ due ∨ armed = true ∧ 0 < due + cross.toNat ∧ offers < due + n + cross.toNat := by
+  have bit : cross.toNat ≤ 1 := by cases cross <;> decide
+  constructor
+  · intro trace
+    induction trace with
+    | stop => exact .inl (Nat.zero_le _)
+    | offer _ ih =>
+      rcases ih with h | ⟨h, _, bound⟩
+      · exact .inl (by omega)
+      · exact .inr ⟨h, by omega, by omega⟩
+    | expire _ allowed _ ih =>
+      simp at ih
+      exact .inr ⟨rfl, allowed, by omega⟩
+  · induction offers generalizing due armed with
+    | zero => exact fun _ => .stop
+    | succ k ih =>
+      intro h
+      rcases h with plain | ⟨rfl, allowed, bound⟩
+      · cases due with
+        | zero => omega
+        | succ due => exact .offer (ih _ _ (.inl (by omega)))
+      · by_cases fits : k < n
+        · exact .expire (by omega) allowed (ih _ _ (.inl (by omega)))
+        · cases due with
+          | zero => omega
+          | succ due => exact .offer (ih _ _ (.inr ⟨rfl, by omega, by omega⟩))
+
+/-- A batch of origins raises the union of their signal bits. -/
+def signals {Origin Bit : Type} (mark : Origin → Bit → Prop)
+    (batch : Origin → Prop) (b : Bit) : Prop := ∃ i, batch i ∧ mark i b
+
+/-- Starting at i distinguishes all origins from all except i. Thus a union
+    summary that identifies every batch needs a private bit for each origin. -/
+theorem signals_iff {Origin Bit : Type} (mark : Origin → Bit → Prop) :
+    (∀ x y, (∀ b, signals mark x b ↔ signals mark y b) → ∀ i, x i ↔ y i) ↔
+    ∀ i, ∃ b, mark i b ∧ ∀ j, mark j b → j = i := by
+  constructor
+  · intro exactBatch i
+    apply Classical.byContradiction
+    intro missing
+    have same : ∀ b, signals mark (fun _ => True) b ↔ signals mark (· ≠ i) b := by
+      intro b
+      constructor
+      · rintro ⟨j, _, raised⟩
+        by_cases eq : j = i
+        · subst j
+          apply Classical.byContradiction
+          intro alone
+          exact missing ⟨b, raised, fun k h => by
+            apply Classical.byContradiction
+            intro other
+            exact alone ⟨k, other, h⟩⟩
+        · exact ⟨j, eq, raised⟩
+      · rintro ⟨j, _, h⟩
+        exact ⟨j, trivial, h⟩
+    exact (exactBatch _ _ same i).mp trivial rfl
+  · intro unique x y same i
+    obtain ⟨b, raised, only⟩ := unique i
+    have readBit (z : Origin → Prop) : signals mark z b ↔ z i := by
+      constructor
+      · rintro ⟨j, member, h⟩
+        exact only j h ▸ member
+      · exact fun h => ⟨i, h, raised⟩
+    exact (readBit x).symm.trans ((same b).trans (readBit y))
+
+/-- Order the publisher's position store and signal against the owner's
+    clear and final position check. Every interleaving exposes the store to
+    that check or leaves a later signal exactly under these two local orders. -/
+theorem arrival_order_iff (storeFirst clearFirst : Bool) :
+    (∀ store signal clear check : Nat,
+      (if storeFirst then store < signal else signal < store) →
+      (if clearFirst then clear < check else check < clear) →
+      signal ≠ clear → store < check ∨ clear < signal) ↔
+    storeFirst = true ∧ clearFirst = true := by
+  constructor
+  · intro safe
+    cases storeFirst <;> cases clearFirst
+    · exact absurd (safe 3 0 2 1 (by decide) (by decide) (by decide)) (by decide)
+    · exact absurd (safe 3 0 1 2 (by decide) (by decide) (by decide)) (by decide)
+    · exact absurd (safe 1 2 3 0 (by decide) (by decide) (by decide)) (by decide)
+    · exact ⟨rfl, rfl⟩
+  · rintro ⟨rfl, rfl⟩ store signal clear check publish reset distinct
+    simp only [ite_true] at publish reset
+    omega
 
 end Urex.Room

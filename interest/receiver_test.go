@@ -85,7 +85,7 @@ func TestReceiverInvalidatesRejectedInput(t *testing.T) {
 			if _, _, ok := r.Lookup(1); ok || r.Position() != (Position{}) || r.Apply(tc.bad) != ErrClosed {
 				t.Fatal("rejected sequence remained live")
 			}
-			if r.published != nil || r.staged != nil || r.storage != nil {
+			if r.rows != nil || r.storage != nil {
 				t.Fatal("ended receiver retained its tables or payload storage")
 			}
 		})

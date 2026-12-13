@@ -28,6 +28,10 @@ type Body struct {
 	Seat     lobby.Membership
 }
 
+func (b Body) request(op lobby.Operation) lobby.Request {
+	return lobby.Request{Op: op, Sequence: b.Sequence, Pool: b.Pool, Target: b.Target, Seat: b.Seat}
+}
+
 // Protocol resolves a complete application request under the current grant.
 type Protocol = dispatch.Table[Access, Body, lobby.Request]
 
@@ -42,17 +46,33 @@ var actions = [...]struct {
 	{lobby.Status, 0x2104, "/match/status"},
 }
 
-// New shares one authorization boundary and one chain across each pair of aliases.
+// Zero marks a name outside the wire vocabulary.
+func namedOperation(name dispatch.Name) lobby.Operation {
+	for _, a := range actions {
+		if name == dispatch.Code(a.code) || name == dispatch.Path(a.path) {
+			return a.op
+		}
+	}
+	return 0
+}
+
+// New checks the session generation and grant supplied with each request.
 func New() (*Protocol, error) {
-	r := dispatch.New[Access, Body, lobby.Request](dispatch.Limits{PathBytes: maxPath, Depth: 2})
+	return NewGuarded(cove.ExprAtom(func(a Access) bool { return a.Session.Generation != 0 && a.Allowed }))
+}
+
+// NewGuarded shares the binding's authorization rule across all room actions.
+// The rule must check the live grant for the supplied context. Decode evaluates
+// it after validating the message and resolving its exact name.
+func NewGuarded[C any](grant cove.ReqExpr[C]) (*dispatch.Table[C, Body, lobby.Request], error) {
+	r := dispatch.New[C, Body, lobby.Request](dispatch.Limits{PathBytes: maxPath, Depth: 2})
 	g := r.Group()
 	g.ReserveBits(0x2100, 8)
 	g.ReservePath("/match")
-	g.Require(cove.ExprAtom(func(a Access) bool { return a.Session.Generation != 0 && a.Allowed }))
+	g.Require(grant)
 	for _, a := range actions {
-		g.Action(func(v cove.View[Access, Body]) lobby.Request {
-			b := v.Value
-			return lobby.Request{Op: a.op, Sequence: b.Sequence, Pool: b.Pool, Target: b.Target, Seat: b.Seat}
+		g.Action(func(v cove.View[C, Body]) lobby.Request {
+			return v.Value.request(a.op)
 		}, dispatch.Code(a.code), dispatch.Path(a.path))
 	}
 	return r.Build()

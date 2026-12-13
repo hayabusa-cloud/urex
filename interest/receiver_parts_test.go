@@ -158,7 +158,8 @@ func TestReceiverDistinguishesUnfinishedValues(t *testing.T) {
 		for _, probe := range choices {
 			r := history(prior)
 			if r.Position() != full.Position() || r.pendingRevision != full.pendingRevision || r.highest != full.highest ||
-				!slices.Equal(r.published, full.published) || !slices.Equal(r.staged, full.staged) || !slices.Equal(r.storage, full.storage) {
+				r.published != full.published || r.staged != full.staged || r.free != full.free ||
+				!slices.Equal(r.rows, full.rows) || !slices.Equal(r.storage, full.storage) {
 				t.Fatalf("history %+v altered the common tables or cut", prior)
 			}
 			var err error

@@ -34,7 +34,7 @@ jobs:
     needs: build
     strategy: *benchmark-matrix
     runs-on: ${{ matrix.target.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     env:
       GOMAXPROCS: '1'
     steps:
@@ -58,8 +58,7 @@ jobs:
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           cd "$RUNNER_TEMP/urex-bench"
           sha256sum --check --quiet SHA256SUMS
-          binary=./normal/urex.test
-          chmod u+x "$binary" ./normal/interest.test
+          chmod u+x ./normal/*.test
           report="$RUNNER_TEMP/urex-benchmark-results"
           mkdir "$report"
           cp compiler.txt modules.txt interest-modules.txt SHA256SUMS "$report/"
@@ -78,21 +77,31 @@ jobs:
             BenchmarkWorkflowRoundTrip32/Interpreted
           )
           families=$(printf '%s\n' "${cases[@]}" | cut -d/ -f1 | sort -u | paste -sd'|' -)
-          sample_flags=(-test.run '^$' -test.cpu=1 -test.benchtime=200ms -test.count=10 -test.benchmem -test.timeout=120s)
-          "$binary" "${sample_flags[@]}" -test.bench "^($families)$" 2>&1 | tee "$report/samples.txt"
-          ./normal/interest.test "${sample_flags[@]}" -test.bench '^BenchmarkSenderUnchangedCut$' 2>&1 | tee "$report/interest.txt"
-          for suite in dispatch lobby bridge scene roomview; do
-            chmod u+x "./normal/$suite.test"
-            "./normal/$suite.test" "${sample_flags[@]}" -test.bench . 2>&1 | tee "$report/$suite.txt"
+          # Go stops the test alarm before benchmarks. Bound the process group,
+          # including the read-pool client, and keep partial logs on failure.
+          run_benchmark() {
+            local suite=$1 output=$2
+            shift 2
+            timeout --verbose --kill-after=5s 120s "./normal/$suite.test" \
+              -test.run '^$' -test.cpu=1 -test.benchmem -test.timeout=120s "$@" \
+              2>&1 | tee -a "$report/$output.txt"
+          }
+
+          # Split ten samples to leave time for calibration on large suites.
+          sample_flags=(-test.benchtime=200ms -test.count=5)
+          for _ in 1 2; do
+            run_benchmark urex samples "${sample_flags[@]}" -test.bench "^($families)$"
+            run_benchmark interest interest "${sample_flags[@]}" -test.bench '^Benchmark(SenderUnchangedCut|SenderChurn|ReceiverCheckpoint|ReceiverTurnover)$'
+            for suite in dispatch lobby bridge lobbytcp scene roomview; do
+              run_benchmark "$suite" "$suite" "${sample_flags[@]}" -test.bench .
+            done
           done
           for mode in Pooled64 Owned; do
-            "$binary" -test.run '^$' -test.bench "^BenchmarkTCPReadPool$/^${mode}$" -test.cpu=1 \
-              -test.benchtime=10000x -test.count=1 -test.benchmem -test.timeout=120s \
-              2>&1 | tee "$report/$mode.txt"
+            run_benchmark urex "$mode" -test.bench "^BenchmarkTCPReadPool$/^${mode}$" -test.benchtime=10000x -test.count=1
           done
 
           summary="$report/summary.md"
-          printf 'Mean per workload. The artifact contains every sample, TCP latency metrics and the build and runner details.\n\n' > "$summary"
+          printf 'Each mean covers two batches of five samples. Each TCP read-pool mode runs once for 10,000 waves. The artifact includes individual samples, TCP latency metrics and build and runner details.\n\n' > "$summary"
           printf '| Workload | Samples | ns/op | B/op | allocs/op |\n|---|---:|---:|---:|---:|\n' >> "$summary"
           row() {
             awk -v expected="$1" -v samples="$2" -v iterations="$3" -v units="${5:-ns/op B/op allocs/op}" '
@@ -122,17 +131,75 @@ jobs:
               }' "$4" >> "$summary"
           }
           for name in "${cases[@]}"; do row "$name" 10 0 "$report/samples.txt"; done
-          for visible in 1 64 4096; do row "BenchmarkSenderUnchangedCut/visible=$visible" 10 0 "$report/interest.txt"; done
+          for slots in 1 64 4096; do
+            row "BenchmarkSenderUnchangedCut/visible=$slots" 10 0 "$report/interest.txt"
+            row "BenchmarkReceiverTurnover/slots=$slots" 10 0 "$report/interest.txt"
+          done
+          for members in 8 64 4096; do
+            for mode in shift replace; do
+              row "BenchmarkSenderChurn/$mode/members=$members" 10 0 "$report/interest.txt"
+            done
+          done
+          for slots in 1 4096; do
+            for updates in 0 1; do
+              row "BenchmarkReceiverCheckpoint/slots=$slots/updates=$updates" 10 0 "$report/interest.txt"
+            done
+          done
           for layout in unreserved group exact; do row "BenchmarkBuild/$layout" 10 0 "$report/dispatch.txt"; done
-          row BenchmarkDispatch/direct 10 0 "$report/dispatch.txt"
-          for layout in sparse dense; do
-            for key in code path miss; do row "BenchmarkDispatch/$layout/$key" 10 0 "$report/dispatch.txt"; done
+          for groups in 1 32 1024; do row "BenchmarkBuildGroups/groups=$groups" 10 0 "$report/dispatch.txt"; done
+          for key in code path; do
+            for size in 16 512 32768; do
+              for result in hit miss; do
+                for index in table map; do
+                  row "BenchmarkDispatch/$key/$size/$result/$index" 10 0 "$report/dispatch.txt"
+                done
+              done
+            done
+          done
+          for index in table map; do
+            row "BenchmarkDispatch/path/32768/invalid/$index" 10 0 "$report/dispatch.txt"
+          done
+          for layout in split paths; do
+            for result in direct alias miss; do
+              for index in table map; do
+                row "BenchmarkDispatch/$layout/1024/$result/$index" 10 0 "$report/dispatch.txt"
+              done
+            done
           done
           row BenchmarkDecision 10 0 "$report/lobby.txt"
           row BenchmarkLastGrant 10 0 "$report/lobby.txt"
+          for rooms in 1 64 4096; do
+            row "BenchmarkPreferredRoom/rooms=$rooms" 10 0 "$report/lobby.txt"
+          done
+          for seats in 32 1024 32768 32769; do
+            row "BenchmarkLastSeat/seats=$seats" 10 0 "$report/lobby.txt"
+          done
           row BenchmarkBridge 10 0 "$report/bridge.txt"
+          for workload in sparse busy; do
+            for origins in 2 64 4097; do
+              for index in bits scan; do row "BenchmarkOrigins/$workload/$origins/$index" 10 0 "$report/bridge.txt"; done
+            done
+          done
+          for depth in 128 4096 32769; do
+            for index in charge slot; do row "BenchmarkTicket/$depth/$index" 10 0 "$report/bridge.txt"; done
+          done
+          for mode in session all; do
+            for depth in 1 64 4096; do row "BenchmarkWake/$mode/$depth" 10 0 "$report/bridge.txt"; done
+          done
           for slots in 1 4097; do row "BenchmarkClaim/$slots" 10 0 "$report/bridge.txt"; done
+          for mode in batch scan; do
+            for open in 1 4097; do row "BenchmarkStop/$mode/open=$open" 10 0 "$report/bridge.txt"; done
+          done
+          for slots in 1 4097; do
+            for state in live stale; do
+              for index in slot map; do
+                row "BenchmarkReturnPath/$slots/$state/$index" 10 0 "$report/lobbytcp.txt"
+              done
+            done
+          done
           row BenchmarkRoomProjection 10 0 "$report/scene.txt"
+          for views in 1 64 4096; do row "BenchmarkSeatTurnover/$views" 10 0 "$report/scene.txt"; done
+          for bytes in 1 65536; do row "BenchmarkSeatReplay/$bytes" 10 0 "$report/scene.txt"; done
           for actors in 64 4097; do row "BenchmarkCheckpoint/$actors" 10 0 "$report/scene.txt"; done
           for mode in direct tcp tcp-delayed; do row "BenchmarkRoomRoundTrip/$mode" 10 0 "$report/roomview.txt"; done
           for mode in Pooled64 Owned; do row "BenchmarkTCPReadPool/$mode" 1 10000 "$report/$mode.txt"; done

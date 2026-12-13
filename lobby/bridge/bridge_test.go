@@ -32,9 +32,47 @@ func owner(t testing.TB, loops, slots, depth int) *Owner {
 
 func take(lobby.Decision) bool { return true }
 
+// Walk children in logical order, independently of the rank arithmetic.
+// A padding leaf or a retired slot still on loan belongs to neither set.
+func checkSlotIndex(t *testing.T, o *Origin) {
+	t.Helper()
+	free, open := o.index.free(), o.index.open()
+	next := 0
+	var visit func(int) (bool, bool)
+	visit = func(node int) (bool, bool) {
+		if node >= len(free) {
+			next++
+			if next > len(o.slots) {
+				return false, false
+			}
+			a := &o.slots[next-1]
+			return a.phase == vacant && a.pending == 0, a.phase != vacant && a.phase != retiring
+		}
+		var f, w uint64
+		for bit := range 64 {
+			canClaim, canWithdraw := visit(64*node + 1 + bit)
+			if !canClaim {
+				f |= 1 << bit
+			}
+			if !canWithdraw {
+				w |= 1 << bit
+			}
+		}
+		if free[node] != f || open[node] != w {
+			t.Fatalf("word %d: got %x/%x, want %x/%x", node, free[node], open[node], f, w)
+		}
+		return f != math.MaxUint64, w != math.MaxUint64
+	}
+	visit(0)
+	if next < len(o.slots) || next-len(o.slots) >= 63 && len(free) > 1 {
+		t.Fatal("unexpected leaf count", next, len(o.slots))
+	}
+}
+
 // Reconstruct the obligations independently of the ticket and ready queues.
 func checkOrigin(t *testing.T, o *Origin) {
 	t.Helper()
+	checkSlotIndex(t, o)
 	var grants, claims uint64
 	var work bool
 	seen := make([]bool, len(o.exchanges)+1)
@@ -45,9 +83,8 @@ func checkOrigin(t *testing.T, o *Origin) {
 		seen[id] = true
 	}
 	for i, a := range o.slots {
-		free := o.vacancies[0][i/64]&(1<<(i%64)) != 0
-		if free != (a.phase == vacant && a.pending == 0) || a.generation > o.published.Load() {
-			t.Fatal("inconsistent slot", i, a, free)
+		if a.generation > o.published.Load() {
+			t.Fatal("unpublished generation", i, a)
 		}
 		switch a.phase {
 		case claiming:
@@ -58,6 +95,9 @@ func checkOrigin(t *testing.T, o *Origin) {
 			work = true
 		}
 		if a.pending != 0 {
+			if e := o.exchange(a.pending); int(e.slot) != i {
+				t.Fatal("wrong credit binding", i, e.slot)
+			}
 			work = true
 			mark(a.pending)
 		}
@@ -70,14 +110,23 @@ func checkOrigin(t *testing.T, o *Origin) {
 			t.Fatal("lost credit", id+1)
 		}
 	}
-	if grants != o.grants || claims != o.provisional || work != o.Pending() || o.Settled() != (!work && grants == 0) {
+	if grants != uint64(o.grants) || claims != uint64(o.provisional) || work != o.Pending() || o.Settled() != (!work && grants == 0) {
 		t.Fatal("inconsistent obligations", grants, claims, work)
 	}
 }
 
 func TestVacancies(t *testing.T) {
-	for _, n := range []int{1, 63, 64, 65, 4095, 4096, 4097} {
-		v := newVacancies(n)
+	for _, n := range []int{1, 2, 63, 64, 65, 66, 126, 127, 128, 4033, 4034, 4095, 4096, 4097, 262145} {
+		var origins [3]Origin
+		initSlotIndexes(origins[:], n)
+		v := origins[1].index
+		words := len(v.free())
+		if words < 1 || 63*words+1 < n || words > 1 && 63*(words-1)+1 >= n {
+			t.Fatal("unexpected size", n, words)
+		}
+		if i, ok := v.withdraw(); ok {
+			t.Fatal(n, "initial open slot", i)
+		}
 		free := make([]bool, n)
 		for i := range free {
 			free[i] = true
@@ -87,21 +136,133 @@ func TestVacancies(t *testing.T) {
 				if !available {
 					continue
 				}
-				if got, ok := v.take(); !ok || int(got) != i {
+				if got, ok := v.claim(); !ok || int(got) != i {
 					t.Fatal(n, "want", i, "got", got, ok)
 				}
 				free[i] = false
 			}
-			if got, ok := v.take(); ok {
+			if got, ok := v.claim(); ok {
 				t.Fatal(n, "extra slot", got)
 			}
 		}
 		drain()
 		for i := n - 1; i >= 0; i -= 3 {
-			v.set(uint32(i), true)
+			v.close(uint32(i))
+			v.release(uint32(i))
 			free[i] = true
 		}
 		drain()
+		for i := range n {
+			if got, ok := v.withdraw(); !ok || int(got) != i {
+				t.Fatal(n, "open", i, got, ok)
+			}
+		}
+		if _, ok := v.withdraw(); ok {
+			t.Fatal(n, "extra open slot")
+		}
+		for _, j := range []int{0, 2} {
+			if i, ok := origins[j].index.claim(); !ok || i != 0 {
+				t.Fatal(n, "neighbor changed", j, i, ok)
+			}
+		}
+	}
+}
+
+func TestSparseStop(t *testing.T) {
+	const slots = 4097
+	b := owner(t, 2, slots, 1)
+	o := b.Origin(1)
+	for i := range slots {
+		if _, err := o.Claim(lobby.Player(i + 1)); err != nil || !b.Step(nil) || !o.Step(take) {
+			t.Fatal("claim", i, err)
+		}
+	}
+	for i := range uint32(slots) {
+		switch i {
+		case 0, 63, 64, 4096:
+			continue
+		}
+		o.Retire(o.session(i))
+		if !b.Step(nil) || !o.Step(take) {
+			t.Fatal("retirement", i)
+		}
+	}
+	// Keep one acknowledgment unread. The remaining tickets straddle
+	// the ring boundary and must include each open slot exactly once.
+	startAt(o, 2*o.order.capacity-2)
+	o.Retire(o.session(63))
+	if !b.Step(nil) {
+		t.Fatal("missing retirement")
+	}
+	checkOrigin(t, o)
+	// Make every hint observable, including any sent by a repeated Stop.
+	hints := make(chan struct{}, 4)
+	o.word.notify = hints
+	o.Seal()
+	o.Stop()
+	o.Stop()
+	checkOrigin(t, o)
+	if len(hints) != 1 || o.published.Load()-o.observed != 4 {
+		t.Fatal("retirement batch", len(hints), o.published.Load()-o.observed)
+	}
+	for j, i := range []uint32{63, 0, 64, 4096} {
+		got, e := o.resolve(o.order.get(o.observed))
+		if got != i || e != nil {
+			t.Fatal("ticket", j, got, e)
+		}
+		if j > 0 && !b.Step(nil) || !o.Step(take) {
+			t.Fatal("missing acknowledgment", j)
+		}
+	}
+	if b.Step(nil) || !o.Settled() {
+		t.Fatal("incomplete stop")
+	}
+	checkOrigin(t, o)
+}
+
+func TestStopDuringRefusal(t *testing.T) {
+	b := owner(t, 1, 4, 3)
+	o := b.Origin(0)
+	startAt(o, math.MaxUint64-6)
+	claim := func() lobby.Session {
+		s, err := o.Claim(1)
+		if err != nil || !b.Step(nil) {
+			t.Fatal("claim", err)
+		}
+		return s
+	}
+	claim()
+	o.Step(take)
+	parked := claim()
+	o.StepReady(func(lobby.Decision) bool { return false })
+	current := claim()
+	o.StepReady(func(d lobby.Decision) bool {
+		if d.Session != current || d.Result != lobby.Conflict {
+			t.Fatal(d)
+		}
+		// This last refusal is answered but unobserved. Stop must
+		// retire it along with the grant, using both final positions.
+		claim()
+		o.Stop()
+		checkOrigin(t, o)
+		if o.published.Load() != math.MaxUint64 || o.slots[parked.Slot].pending != 0 ||
+			o.slots[current.Slot].pending != o.offering || o.offering == 0 {
+			t.Fatal("wrong withdrawal or borrow")
+		}
+		return false
+	})
+	checkOrigin(t, o)
+	if !b.Step(nil) || !b.Step(nil) || b.Step(nil) {
+		t.Fatal("expected two retirements")
+	}
+	for range 3 {
+		if !o.Step(func(lobby.Decision) bool { t.Fatal("offer after stop"); return false }) {
+			t.Fatal("missing return")
+		}
+	}
+	checkOrigin(t, o)
+	if !o.Settled() {
+		t.Fatal("incomplete stop")
 	}
 }
 
@@ -174,12 +335,18 @@ func TestFullTicketInterval(t *testing.T) {
 			}
 			o.Stop()
 			checkOrigin(t, o)
-			if len(o.exchanges) != d || len(o.order) != d+n || o.published.Load()-o.observed != uint64(d+n) || o.answered.Load() != o.observed {
+			if len(o.exchanges) != d || o.order.capacity != uint64(d+n) || o.published.Load()-o.observed != uint64(d+n) || o.answered.Load() != o.observed {
 				t.Fatal("expected one full interval of requests")
 			}
 			changes := 0
+			var placed lobby.Membership
 			for i := range d + n {
-				if !b.Step(func(lobby.Change) { changes++ }) {
+				if !b.Step(func(x lobby.Change) {
+					if changes == 0 {
+						placed = x.After
+					}
+					changes++
+				}) {
 					t.Fatal("missing request")
 				}
 				if o.answered.Load()-o.observed != uint64(i+1) || o.published.Load()-o.observed != uint64(d+n) {
@@ -191,10 +358,10 @@ func TestFullTicketInterval(t *testing.T) {
 			}
 			// The owner has retired the seat, but the origin has yet to
 			// observe the original successful placement.
-			answer := o.exchange(o.slots[0].pending).answer
-			if !answer.Decided || answer.Sequence != q.Sequence || answer.Result != lobby.OK ||
-				answer.Session != sessions[0] || answer.Membership.Session != sessions[0] {
-				t.Fatal("retirement overwrote an unread answer", answer)
+			answer := o.exchange(o.slots[0].pending).reply(o.session(0))
+			want := lobby.Decision{Session: sessions[0], Sequence: q.Sequence, Result: lobby.OK, Decided: true, Membership: placed}
+			if placed.Session != sessions[0] || answer != want {
+				t.Fatal("retirement overwrote an unread answer", answer, want)
 			}
 			for range d + n {
 				if o.Settled() || !o.Runnable() || !o.Step(func(lobby.Decision) bool { t.Fatal("post stop offer"); return false }) {
@@ -429,12 +596,18 @@ func TestCounterReserve(t *testing.T) {
 		t.Fatal("unfunded claim", err)
 	}
 	q := lobby.Request{Sequence: 1, Op: lobby.Fill}
-	if o.Submit(s, q) != nil || o.Submit(s, q) != nil || !b.Step(nil) || !o.Step(take) {
-		t.Fatal("last command or its duplicate")
+	if published, err := o.Publish(s, q); !published || err != nil {
+		t.Fatal("last command", published, err)
+	}
+	if published, err := o.Publish(s, q); published || err != nil {
+		t.Fatal("duplicate at the position limit", published, err)
+	}
+	if !b.Step(nil) || b.Step(nil) || !o.Step(take) {
+		t.Fatal("expected exactly one decision")
 	}
 	q.Sequence++
-	if err := o.Submit(s, q); err != ErrExhausted {
-		t.Fatal(err)
+	if published, err := o.Publish(s, q); published || err != ErrExhausted {
+		t.Fatal("unfunded command", published, err)
 	}
 	o.Retire(s)
 	b.Step(nil)
@@ -536,7 +709,7 @@ func TestPartialOffer(t *testing.T) {
 }
 
 func TestIndependentLoops(t *testing.T) {
-	b := owner(t, 2, 1, 1)
+	b := owner(t, 2, 2, 2)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -587,6 +760,18 @@ func TestIndependentLoops(t *testing.T) {
 						return
 					}
 				}
+			}
+			// Both loops can fill their entire ticket interval while
+			// the owner is reading the claims or waiting for a hint.
+			for j := range 2 {
+				if _, err := o.Claim(lobby.Player(3 + 2*i + j)); err != nil {
+					t.Error("final claim", i, j, err)
+					return
+				}
+			}
+			o.Stop()
+			if !drain(lobby.Decision{}) || !o.Settled() {
+				t.Error("stop", i)
 			}
 		})
 	}

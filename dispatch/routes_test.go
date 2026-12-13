@@ -128,6 +128,9 @@ func TestBadRoutes(t *testing.T) {
 		func(r *routes) { r.Action(body, dispatch.Code(0)) },
 		func(r *routes) { r.Action(body, dispatch.Path("/a")) },
 		func(r *routes) { r.Action(body, dispatch.Path("/.")) },
+		func(r *routes) { r.Action(body, dispatch.Code(1), dispatch.Path("/a/..%")) },
+		func(r *routes) { r.Action(body, dispatch.Path("/b"), dispatch.Path("/b/c/d")) },
+		func(r *routes) { r.Action(body, dispatch.Code(1), dispatch.Path("/1234567890123456")) },
 		func(r *routes) { r.Group().ReservePath("/") },
 		func(r *routes) { r.Group().ReserveBits(0, 0) },
 		func(r *routes) { r.ReserveBits(1, 0) },
@@ -174,7 +177,7 @@ func TestActionScope(t *testing.T) {
 		}
 	})
 	g.Use(func(h handler) handler { return func(v cove.View[bool, int]) int { return 2 * h(v) } })
-	names := []dispatch.Name{dispatch.Code(0), dispatch.Path("/a"), dispatch.Code(0)}
+	names := []dispatch.Name{dispatch.Code(0), dispatch.Path("/a"), dispatch.Code(0), dispatch.Path("/a")}
 	g.Action(body, names...)
 	names[0] = dispatch.Code(9)
 	tbl, err := r.Build()
@@ -195,35 +198,99 @@ func TestActionScope(t *testing.T) {
 	if _, s := tbl.Apply(dispatch.Path("/b"), cove.Observe(true, 2)); s != dispatch.Miss {
 		t.Fatal(s)
 	}
+	// The same path repeated above is harmless within one action.
+	// Giving it to a second action must fail before any new wrapper runs.
+	r.Action(body, dispatch.Path("/z"), dispatch.Path("/a"))
+	if next, err := r.Build(); next != nil || err != dispatch.ErrRoutes || made != 1 {
+		t.Fatal(next, err, made)
+	}
+}
+
+func TestGroupSnapshot(t *testing.T) {
+	r := program()
+	left, right := r.Group(), r.Group()
+	permit := true
+	r.Require(cove.ExprAtom(func(ok bool) bool { return ok }))
+	left.Require(cove.ExprAtom(func(bool) bool { return permit }))
+	made, late := 0, 0
+	r.Use(func(next handler) handler {
+		made++
+		if made == 1 {
+			// Constructors run after every group's declaration has frozen.
+			right.Require(cove.ExprFalse[bool]())
+			left.Use(func(h handler) handler { late++; return h })
+		}
+		id := made
+		return func(v cove.View[bool, int]) int {
+			result := id * next(v)
+			id = 0
+			return result
+		}
+	})
+	one, alias := dispatch.Code(1), dispatch.Path("/one")
+	two, three := dispatch.Path("/two"), dispatch.Code(3)
+	left.Action(body, one, alias)
+	right.Action(body, two)
+	left.Action(body, three)
+
+	first, err := r.Build()
+	if err != nil || made != 3 || late != 0 {
+		t.Fatal(err, made, late)
+	}
+	second, err := r.Build()
+	if err != nil || made != 6 || late != 2 {
+		t.Fatal(err, made, late)
+	}
+	check := func(table *dispatch.Table[bool, int, int], name dispatch.Name, want int, status dispatch.Status) {
+		t.Helper()
+		if got, st := table.Apply(name, cove.Observe(true, 1)); got != want || st != status {
+			t.Fatal(name, got, st, "want", want, status)
+		}
+	}
+	check(first, one, 1, dispatch.Hit)
+	permit = false
+	check(first, alias, 0, dispatch.Denied)
+	check(first, three, 0, dispatch.Denied)
+	check(first, two, 2, dispatch.Hit)
+	permit = true
+	check(first, alias, 0, dispatch.Hit)
+	check(first, three, 3, dispatch.Hit)
+	check(second, alias, 4, dispatch.Hit)
+	check(second, two, 0, dispatch.Denied)
 }
 
 func TestAliasHistories(t *testing.T) {
-	// Compare every two-attempt spelling with the same stateful action.
 	code, path := dispatch.Code(1), dispatch.Path("/one")
-	for _, first := range []dispatch.Name{code, path} {
-		for _, second := range []dispatch.Name{code, path} {
-			r := program()
-			calls := 0
-			r.Use(func(next handler) handler {
-				allowed := true
-				return func(v cove.View[bool, int]) int {
-					if !allowed {
-						return 0
-					}
-					allowed = false
-					return next(v) + next(v)
+	for _, names := range [][]dispatch.Name{{code}, {path}, {code, path}} {
+		r := program()
+		checks := 0
+		r.Require(cove.ExprAtom(func(grant bool) bool { checks++; return grant }))
+		r.Use(func(next handler) handler {
+			allowed := true
+			return func(v cove.View[bool, int]) int {
+				if !allowed {
+					return 0
 				}
-			})
-			r.Action(func(v cove.View[bool, int]) int { calls++; return v.Value }, code, path, path)
-			table, err := r.Build()
-			if err != nil {
-				t.Fatal(err)
+				allowed = false
+				return next(v) + next(v)
 			}
-			v := cove.Observe(true, 7)
-			a, sa := table.Apply(first, v)
-			b, sb := table.Apply(second, v)
-			if sa != dispatch.Hit || sb != dispatch.Hit || a != 14 || b != 0 || calls != 2 {
-				t.Fatal(first, second, a, b, calls)
+		})
+		calls := 0
+		r.Action(func(v cove.View[bool, int]) int { calls++; return v.Value }, names...)
+		for _, first := range names {
+			for _, second := range names {
+				table, err := r.Build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				checks, calls = 0, 0
+				// Denial leaves the allowance intact. Changing the name cannot renew it.
+				_, denied := table.Apply(first, cove.Observe(false, 7))
+				a, sa := table.Apply(first, cove.Observe(true, 7))
+				b, sb := table.Apply(second, cove.Observe(true, 7))
+				if denied != dispatch.Denied || sa != dispatch.Hit || sb != dispatch.Hit || a != 14 || b != 0 || checks != 3 || calls != 2 {
+					t.Fatal(names, first, second, denied, a, b, checks, calls)
+				}
 			}
 		}
 	}
