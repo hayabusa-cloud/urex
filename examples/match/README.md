@@ -1,31 +1,125 @@
-# A request with two names
+# Dispatch a room request
 
-Claim a fresh session for an authenticated player. The player can ask for a seat with code `0x2101` or path `/match/fill`. Both select the same guarded handler. The owner calls `Lobby.Decide` once per admitted attempt. Retain the result until the binding takes it or the path ends. Only a matching decision advances the client.
+Two players ask for the last seat. One gets the seat and the other gets `PoolFull`. Both replies are lost. An authorized retry recovers the original decision, even if the seat has since opened up.
 
-| Code | Path | Argument |
-|---|---|---|
-| 0x2101 | /match/fill | Pool number |
-| 0x2102 | /match/join | Room incarnation |
-| 0x2103 | /match/leave | Exact membership |
-| 0x2104 | /match/status | None |
+The [room protocol](protocol.go) gives the lobby owner a `lobby.Request` containing the operation, sequence and argument. The decoder resolves the name before the owner sees the request. The application chooses how to frame and deliver messages.
 
-[The in-memory exchange](protocol_test.go) loses a reply and retries under the other spelling. Two sessions can use sequence one on the same carrier. One wins the last seat. The other gets the same refusal on replay even if capacity changes. A fresh sequence asks a new question. Retirement releases the claim and its one-row ledger.
+## Name an action
 
-Pass a decoded reply to `Pending.Step` just like a direct decision. It checks the session, sequence and requested operation. A successful join must name the exact room incarnation. A successful fill can name any room in the requested pool. Keep the original request pending until a matching decision arrives or the session ends.
+To accept `Fill` by code alone, build one table per owner with `dispatch.Limits{}`. This is the body of a function returning `(*match.Protocol, error)`. The caller supplies the session and grant in `match.Access`.
 
-[The codec](codec.go) uses big-endian integers. A request starts with an eight-byte sequence and a one-byte name length. Zero selects a two-byte code. Otherwise that many literal path bytes precede the argument. Bind each request to a live session outside the codec. Authenticate the binding and authorize replies at the point of release.
+```go
+routes := dispatch.New[match.Access, match.Body, lobby.Request](dispatch.Limits{})
+routes.Require(cove.ExprAtom(func(a match.Access) bool {
+	return a.Session.Generation != 0 && a.Allowed
+}))
+fill := func(v cove.View[match.Access, match.Body]) lobby.Request {
+	return lobby.Request{Op: lobby.Fill, Sequence: v.Value.Sequence, Pool: v.Value.Pool}
+}
+routes.Action(fill, dispatch.Code(0x2101))
+return routes.Build()
+```
 
-Pool numbers and slots take four bytes each. Generations take eight. A session carries a slot and generation. A room carries a pool, slot and generation. A membership carries the session, room, seat slot and seat generation in that order.
+To use a path alone, set `dispatch.Limits{PathBytes: 24, Depth: 2}` and replace the code with `dispatch.Path("/match/fill")`. To make the names interchangeable, keep those limits and register both at once.
 
-Each 62-byte reply carries the session, sequence, one-byte result, one-byte decision flag and membership. The flag is one for a decision and zero otherwise. Sequence zero identifies a claim response. An absent membership occupies 40 zero bytes. [Wire examples](protocol_test.go)
+```go
+routes.Action(fill, dispatch.Code(0x2101), dispatch.Path("/match/fill"))
+```
+
+One `Action` call gives all its names the same guard and middleware instances. Separate calls build separate chains, even with the same handler. [Move once by either name](../../dispatch/example_test.go)
+
+## Retry under another name
+
+Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a `cove` requirement.
+
+Pass the request to `Lobby.Decide` only on `dispatch.Hit`. If a local write has to wait, keep the decision for delivery. A new attempt from the client goes through `Decode` again. Once authorized, an exact repeat of the last request in the same live session returns the saved decision and an empty `lobby.Change`.
+
+In the [lost-reply test](protocol_test.go), players 7 and 8 both request the last seat in pool 0. Here is one way to choose the names for all six attempts.
+
+| Player | Sequence | Name | Result |
+|---|---|---|---|
+| 7 | 1 | `0x2101` | Wins the seat. The reply is lost. |
+| 8 | 1 | `0x2101` | Gets `PoolFull`. This reply is lost too. |
+| 7 | 1 | `/match/fill` | Permission has been revoked. `dispatch.Denied` stops the retry before it reaches the lobby. |
+| 7 | 1 | `/match/fill` | Permission is restored. The player recovers the same seat. The owner then retires this session, freeing the seat. |
+| 8 | 1 | `/match/fill` | The original decision is still `PoolFull`. |
+| 8 | 2 | `/match/fill` | A new request takes the free seat. |
+
+The test runs all 64 combinations of names. Every run produces the same five decisions and one denial. `TestSingleNameReplay` checks the same exchange with only a code or only a path. [Run both tests](../README.md#admit-a-player-to-a-room)
+
+### Match a reply to a request
+
+Keep one request pending per session. For each decoded reply, update the client with `pending = pending.Step(reply)`. Advance the sequence only when `pending.Observe().Decided` is true. A refusal such as `PoolFull` counts as a decision. Discard pending state when the session ends.
+
+The reply omits the operation. `Step` checks the session and sequence, then uses the pending request to interpret the result. A successful `Join` must name the exact room incarnation. A successful `Fill` can name any room in the requested pool.
+
+In the test, `sess.RunExpr` returns the decision to the client and the roster change to the owner. `tempo.Both` tracks the two pending requests. Delivering player 7’s reply leaves player 8 waiting, even though both used sequence 1.
+
+## Wire format
+
+[The codec](codec.go) uses big-endian integers. A request begins with an eight-byte sequence and a one-byte name length. Zero selects a two-byte code. A positive length specifies how many literal path bytes follow. The argument comes last. Authenticate the session binding outside the codec and authorize replies at delivery.
+
+| Action | Code | Path | Argument | Bytes in argument |
+|---|---|---|---|---:|
+| `Fill` | `0x2101` | `/match/fill` | Pool number | 4 |
+| `Join` | `0x2102` | `/match/join` | Room incarnation | 16 |
+| `Leave` | `0x2103` | `/match/leave` | Exact membership | 40 |
+| `Status` | `0x2104` | `/match/status` | None | 0 |
+
+Four zero bytes select pool 0. Omitting those bytes makes a `Fill` request invalid. The [admission tests](protocol_test.go) check that malformed requests and unknown names leave the action’s allowance intact.
+
+| `Decode` result | Example |
+|---|---|
+| `dispatch.Invalid` | The argument has the wrong size, a required generation or sequence is zero, or the table disallows paths and receives one. |
+| `dispatch.Miss` | A well-formed name is absent from the table or the protocol. A shared table can accept `/match/x` through `Table.Apply` while the room protocol rejects it as unknown. |
+| `dispatch.Denied` | The request is valid and the name resolves, but the current grant fails the guard. |
+| `dispatch.Hit` | The guard passes and the middleware chain returns the original command. |
+
+`Decode` checks the input before running the guard or middleware. It checks the returned command afterward. A chain that changes the command also produces `dispatch.Invalid`.
+
+### Read a reply
+
+Each [reply](protocol_test.go) occupies 62 bytes. The fields appear in this order.
+
+| Field | Bytes | Meaning |
+|---|---:|---|
+| Session | 12 | Slot and generation |
+| Sequence | 8 | Zero identifies a claim response |
+| Result | 1 | Outcome of the attempt |
+| Decision flag | 1 | One for a decision, zero otherwise |
+| Membership | 40 | Session, room, seat slot and seat generation, or 40 zero bytes if absent |
+
+Pool numbers and slots take four bytes each. Generations take eight. A room contains the pool, slot and generation in that order.
 
 ## Measure dispatch
 
-[Build](../../dispatch/benchmark_test.go) compiles the same 1,024 actions with a code and a path each. Compare no reservations, one shared prefix per spelling, and a separate reservation for every name. The timed loop starts after declaration. `BenchmarkDispatch` measures lookup on a built table and includes a direct handler call as a baseline.
+From the repository root on a supported Linux host, compile once and collect two batches of five samples. The external timeout covers calibration and the benchmark loops. [Benchmark setup](../../docs/performance.md)
 
 ```sh
-GOWORK=off go test ./dispatch -run '^$' -bench '^(BenchmarkBuild|BenchmarkDispatch)$' -benchmem -cpu=1 -benchtime=200ms -count=10
+(
+  set -e
+  work=$(mktemp -d)
+  GOWORK=off go test -timeout 120s -c -o "$work/dispatch.test" ./dispatch
+  for batch in 1 2; do
+    GOMAXPROCS=1 timeout --kill-after=5s 120s "$work/dispatch.test" \
+      -test.run '^$' -test.bench . -test.benchmem \
+      -test.cpu=1 -test.benchtime=200ms -test.count=5 -test.timeout=120s
+  done
+)
 ```
+
+The [build benchmarks](../../dispatch/benchmark_test.go) measure compilation after declaration. `BenchmarkBuild` gives each of 1,024 actions a code and a path. Compare no reservations, shared prefixes and individual reservations. `BenchmarkBuildGroups` spreads 1,024 codes across 1, 32 or 1,024 groups. Each action inherits two requirements and one identity wrapper.
+
+[`BenchmarkDispatch`](../../dispatch/lookup_test.go) compares `table` and `map` with the same probes, validation, permission check and handlers. Compare matching sizes and outcomes. The timed loop excludes setup and decoding.
+
+| Case | What the probes exercise |
+|---|---|
+| `code` | With 16 names, each occupied page holds one code. At 512 names, each page holds low bytes 0 and 127 in a bitmap. At 32,768 names, every even code fits a stride-two window. |
+| `path` | Hits and neighboring misses use paths of the form `/match/0000`. The `path/32768/invalid` case sets the high bit of the last byte. Both implementations check segment syntax after an unsuccessful search. |
+| `split/1024` | Each action has one direct code and two aliases. Compare direct hits, alias hits and misses separately. |
+| `paths/1024` | 512 direct paths and 512 aliases. An alias can refer to an action with a code or to an earlier path. |
+
+[How the indexes assign slots](../../proofs/README.md#room-decisions)
 
 ## Measure placement
 

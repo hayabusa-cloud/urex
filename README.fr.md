@@ -48,15 +48,18 @@ UDP préserve les limites et l’adresse source de chaque datagramme, même lors
 
 `HandleData` vous prête le tampon d’entrée le temps du rappel. Pour une écriture TCP non vide, `Runtime.Send` copie les octets qu’il accepte. Vous pouvez réutiliser votre propre tampon d’envoi dès le retour de l’appel.
 
-| Résultat | Suite de l’opération |
-|---|---|
-| `nil` | Le moteur a mis l’écriture en file d’attente ou l’a déjà soumise au noyau. |
-| `iox.ErrWouldBlock` | Les octets sont en file d’attente. Tant que la connexion reste ouverte, `Poll` retente la soumission au noyau. Renvoyer les mêmes octets risque de dupliquer l’écriture. |
-| `ErrSendQueueFull` | Le moteur a refusé les données avant de les copier. Si leur taille tient dans `MaxPendingSendBytes`, réessayez après `HandleWritten` sur cette connexion et vérifiez le résultat. Fractionnez les envois plus volumineux. |
+| Appel | Résultat | Suite à donner |
+|---|---|---|
+| `Runtime.Send` | `nil` | Le moteur a mis l’écriture en file d’attente ou l’a soumise au noyau. `HandleWritten` vous signale sa fin. |
+| `Runtime.Send` | `iox.ErrWouldBlock` | Le moteur a accepté les octets. Tant que la connexion reste ouverte, `Poll` réessaie de soumettre l’écriture. Un nouvel envoi de votre part risque de la dupliquer. |
+| `Runtime.Send` | `ErrSendQueueFull` | Le moteur a refusé les données avant de les copier. Si leur taille ne dépasse pas `MaxPendingSendBytes`, réessayez après `HandleWritten` sur cette connexion et vérifiez le résultat. Fractionnez les envois plus volumineux. |
+| `ByteStream.Borrow` | `iox.ErrWouldBlock` | Vous n’avez pas encore obtenu de tampon d’écriture. Gardez les données et redemandez un tampon dès que de la place se libère. |
 
 Le gestionnaire d’écho signale `ErrSendQueueFull` à `HandleError` et abandonne le bloc. Pour retenter l’envoi dans votre propre gestionnaire, gardez une copie dans un tampon de capacité bornée avant de quitter `HandleData`. `HandleWritten` signale la fin d’une écriture locale. Si vous devez savoir que le destinataire a traité le message, prévoyez un accusé de réception.
 
-`Framed.TrySend` ne prend possession du `Record` scellé que si l’envoi est accepté. Sur le `Receipt` renvoyé, `Observe` indique par `Done` que le résultat local (`Err`) est définitif. `Written` compte les octets de charge utile et peut encore augmenter jusqu’à ce que `Released` signale la libération des blocs. Appelez `Receipt.Return` une fois les deux indicateurs actifs pour libérer l’emplacement. Même si l’envoi échoue avec `Written == 0`, le destinataire peut avoir reçu un message vide. [Suivi d’un envoi](docs/native.md#output) · [Ce que le destinataire peut recevoir](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
+Le `Record` scellé reste à votre charge jusqu’au succès de `Framed.TrySend`. Appelez alors `Observe` sur le `Receipt` renvoyé. `Done` indique que le résultat local (`Err`) est définitif. Le nombre d’octets de charge utile (`Written`) peut encore augmenter jusqu’à la libération des blocs (`Released`). Appelez `Receipt.Return` une fois les deux indicateurs actifs.
+
+Une trame vide contient un en-tête et aucun octet de charge utile. Même si l’envoi échoue avec `Written == 0`, le destinataire peut avoir reçu le message vide en entier. [Suivi d’un envoi](docs/native.md#output) · [Ce que le destinataire peut recevoir](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
 <a name="design-principles"></a>
 
@@ -71,13 +74,24 @@ Dans le modèle Proactor, vous soumettez une opération, puis traitez sa notific
 | [`LoopBackend`](agents/surfaces/loop-backend.md) | Laissez une boucle `takt.Loop` reprendre un calcul suspendu à la fin d’une opération à résultat unique. Pour appeler `Loop.Drain` avant la fin des opérations, enregistrez les jetons natifs renvoyés par `LoopBackend.Submit` et conservez chaque tampon jusqu’à réception du résultat correspondant. |
 | [`StreamBackend`](agents/surfaces/stream.md) | Un seul abonnement fournit plusieurs connexions acceptées ou résultats de lecture. Vérifiez `HasValue` même pour le dernier événement (`More == false`). Si `Value.HasBuffer` est vrai, la réception indique le groupe et l’identifiant du tampon, même en cas d’erreur. Transférez ou fermez chaque socket accepté. |
 
-Si vous travaillez avec un agent de programmation, l’index par tâche vous indique les règles de propriété et les vérifications propres à l’API choisie. [Index par tâche](agents/INDEX.md) · [Politiques de connexion](docs/policy.md) · [Exemples par tâche](examples/README.md)
+Consultez l’[index par tâche](agents/INDEX.md) pour savoir quelles ressources votre code doit gérer et quand il peut les libérer. [Politiques de connexion](docs/policy.md) · [Exemples par tâche](examples/README.md)
 
 ## Du callback au protocole
 
-Pour recevoir, envoyer puis fermer une connexion, passez à `NewEffHandler` une fonction qui renvoie un `kont.Eff` pour chaque connexion acceptée par le serveur. Dans cette fonction, `RecvBind` vous donne les octets reçus et `SendThen` permet de fermer la connexion une fois l’écriture terminée. [Renvoyer un bloc puis fermer](examples/effect-protocol/README.md)
+Pour renvoyer un seul bloc puis fermer la connexion, importez `code.hybscloud.com/kont` et remplacez le corps de `serve` dans le serveur d’écho TCP initial.
 
-Prenons un service TCP qui permet de consulter des mesures de capteurs stockées en mémoire. Le client envoie une clé de deux octets et ferme la connexion en écriture. Un troisième octet rendrait la requête invalide. Le serveur attend donc la fin du flux d’entrée (EOF) pour consulter la mesure. Avec `ByteStream`, il peut encore répondre. S’il doit attendre qu’un tampon se libère, il vérifie de nouveau son autorisation d’envoi au moment de réessayer.
+```go
+echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.SendThen(conn, data, urex.PerformClose(conn))
+	})
+})
+return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
+```
+
+`NewEffHandler` lance un `kont.Eff` pour chaque connexion acceptée. `RecvBind` fournit le premier bloc. Avec `SendThen`, la fermeture demandée par `PerformClose` a lieu une fois l’écriture locale terminée. [Renvoyer un bloc puis fermer](examples/effect-protocol/README.md)
+
+Supposons maintenant qu’un client envoie une clé de deux octets par TCP pour consulter la mesure d’un capteur, puis ferme la connexion en écriture. Un troisième octet invaliderait la requête. Le serveur attend donc la fin du flux d’entrée (EOF) pour consulter la mesure en mémoire. Avec `ByteStream`, il peut encore répondre. S’il doit attendre qu’un tampon se libère, il conserve le résultat et vérifie à nouveau l’autorisation d’envoi à la tentative suivante.
 
 | Ce que vous voulez faire | Comment procéder |
 |---|---|
@@ -117,7 +131,13 @@ La commande envoie la clé `07 35` et affiche `00 2a`. L’octet d’état `00` 
 
 Si la clé a une longueur incorrecte ou si l’autorisation d’envoi est révoquée avant une nouvelle tentative, le client atteint la fin du flux sans recevoir de réponse. [Nouvelle tentative et révocation](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Exécuter un calcul avec takt](examples/runner/README.md)
 
-Si la réponse se perd, le joueur peut répéter sa demande sous un autre nom. [Dispatch](dispatch) associe un code et un chemin à la même action. Le [lobby](lobby) renvoie la décision initiale. Dans cet exemple, [ce que voient les coéquipiers](examples/testdata/roomview/README.md) ne change que lorsqu’un joueur entre dans la salle ou en sort.
+## Réessayer après la perte d’une réponse
+
+Même si le serveur a fini d’écrire la réponse, le client peut ne jamais la recevoir. Dans le [protocole des salles](examples/match/README.md), un joueur demande une place dans le groupe 0. Le [lobby](lobby) renvoie `PoolFull`. La réponse se perd, puis une place se libère.
+
+Le joueur utilise le code `0x2101` pour la première demande, puis le chemin `/match/fill` pour la relancer. Avec [dispatch](dispatch/example_test.go), vous pouvez associer les deux noms à la même action ou en choisir un seul.
+
+Le serveur vérifie de nouveau l’autorisation. Si le joueur est toujours autorisé et répète sa demande dans la même session avec le numéro de séquence 1, il reçoit la décision initiale, `PoolFull`. Une nouvelle demande portant le numéro 2 permet au joueur d’obtenir la place. Dans l’[exemple de visibilité](examples/testdata/roomview/README.md), deux joueurs immobiles peuvent se voir dès qu’ils se retrouvent dans la même salle.
 
 ## Installation
 

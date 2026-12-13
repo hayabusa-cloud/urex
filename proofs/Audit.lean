@@ -56,7 +56,11 @@ open Lean Elab Command in
 run_cmd do
   let environment ← getEnv
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
-    `Urex.Room.aliases, `Urex.Room.prefix_checks_iff, `Urex.Room.promotion_iff,
+    `Urex.Room.aliases, `Urex.Room.alias_checks_iff, `Urex.Room.alias_check_needed,
+    `Urex.Room.code_index_iff, `Urex.Room.shortest_page, `Urex.Room.ranked_slot_iff,
+    `Urex.Room.placement_iff, `Urex.Room.alias_targets, `Urex.Room.path_ranks_iff,
+    `Urex.Room.prefix_checks_iff,
+    `Urex.Room.promotion_iff,
     `Urex.Room.paired_step, `Urex.Room.exclusive,
     `Urex.Room.room_first_iff, `Urex.Room.replay,
     `Urex.Room.expand_turn, `Urex.Room.expand_eq_iff, `Urex.Room.expand_other,

@@ -41,34 +41,29 @@ func BenchmarkBuild(b *testing.B) {
 	}
 }
 
-func BenchmarkDispatch(b *testing.B) {
-	for _, dense := range []bool{false, true} {
-		r := program()
-		name := "sparse"
-		if dense {
-			name = "dense"
-			for i := 1; i < 65536; i++ {
-				r.Action(body, dispatch.Code(uint16(i)))
+// Hold action count, depth and constructor work fixed. Codes avoid path sorting.
+func BenchmarkBuildGroups(b *testing.B) {
+	const actions = 1024
+	for _, count := range []int{1, 32, actions} {
+		b.Run("groups="+strconv.Itoa(count), func(b *testing.B) {
+			r := dispatch.New[bool, int, int](dispatch.Limits{})
+			r.Require(cove.ExprAtom(func(granted bool) bool { return granted }))
+			groups := make([]*routes, count)
+			for i := range groups {
+				g := r.Group()
+				g.Require(cove.ExprTrue[bool]())
+				g.Use(func(h handler) handler { return h })
+				groups[i] = g
 			}
-		}
-		r.Action(body, dispatch.Code(0), dispatch.Path("/match/fill"))
-		t, err := r.Build()
-		if err != nil {
-			b.Fatal(err)
-		}
-		for kind, n := range map[string]dispatch.Name{"code": dispatch.Code(0), "path": dispatch.Path("/match/fill"), "miss": dispatch.Path("/match")} {
-			b.Run(name+"/"+kind, func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					t.Apply(n, cove.Observe(true, 1))
+			for i := range actions {
+				groups[i%count].Action(body, dispatch.Code(uint16(i)))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Build(); err != nil {
+					b.Fatal(err)
 				}
-			})
-		}
+			}
+		})
 	}
-	b.Run("direct", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			body(cove.Observe(true, 1))
-		}
-	})
 }

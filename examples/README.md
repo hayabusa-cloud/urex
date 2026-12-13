@@ -26,13 +26,24 @@ These examples construct handlers you can pass to `ListenAndServe`. The [TCP ech
 | [Ordered middleware](middleware-chain/README.md) | Filter empty data events before another handler sees them. |
 | [Local session echo](session-workflow/README.md) | Exchange Go values with a `sess` peer for a connection. |
 
-For a service that combines these ideas, follow one two-byte TCP request through EOF, a local session exchange, a permission check and a socket write. The blocked and revoked cases show which work the owner can still perform. [Follow one reply](guarded-runtime/README.md#follow-one-reply)
+[Follow one reply](guarded-runtime/README.md#follow-one-reply) from a two-byte TCP request to a local session exchange and a socket write. If the write has to wait, the server keeps the reply and rechecks permission before trying again.
 
 ## Admit a player to a room
 
-[Define the actions](match/README.md) in Go. A room request can use a numeric code or a path. Retry a lost reply with the other name and check that the player still holds one seat.
+A code or literal path can name an action on its own. When both name the same action, switching names preserves its state.
 
-[Project the room](../interest/examples/scene/README.md) through Locus. Two players can stand still and become visible to each other when they join the same room. [Compare the checkpoints](testdata/roomview/README.md) for direct calls and for requests from [two TCP loops](lobbytcp/README.md).
+| Example | What to check |
+|---|---|
+| [Share a move allowance](../dispatch/example_test.go) | In the second example, three moves produce `-3`, `3`, then `0`. Moving right by path uses up the same allowance as moving right by code. Moving left has its own allowance. |
+| [Recover a lost reply](match/README.md#retry-under-another-name) | A player switches from a code to a path on retry. The server checks permission again. If the request is still authorized, the lobby replays the original decision even after a seat opens up. |
+
+Run the movement examples and the room tests in memory.
+
+```sh
+GOWORK=off go test -v -timeout 120s -run '^(Example|ExampleRoutes_Action|TestSingleNameReplay|TestLostReply)$' ./dispatch ./examples/match
+```
+
+[Show the room to its players](../interest/examples/scene/README.md) with Locus. Two players can stand still and become visible to each other when they join the same room. [Compare the checkpoints](testdata/roomview/README.md) for direct calls and requests from [two TCP loops](lobbytcp/README.md).
 
 ## Follow one operation through completion
 

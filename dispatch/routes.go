@@ -4,8 +4,9 @@
 
 //go:build linux
 
-// Package dispatch compiles exact application names to guarded actions.
-// Declare routes during setup. Build one table per application owner.
+// Package dispatch selects a guarded application action by code or literal path.
+// Give each action at least one name. Additional names are aliases.
+// Build one table per application owner during setup.
 package dispatch
 
 import (
@@ -22,19 +23,31 @@ type Name struct {
 	kind uint8
 }
 
+const (
+	codeKind uint8 = iota + 1
+	pathKind
+)
+
 // Code names an action by all sixteen bits, including zero.
-func Code(n uint16) Name { return Name{code: n, kind: 1} }
+func Code(n uint16) Name { return Name{code: n, kind: codeKind} }
 
 // Path names an action by a case-sensitive, slash-led ASCII path.
-func Path(s string) Name { return Name{path: s, kind: 2} }
+func Path(s string) Name { return Name{path: s, kind: pathKind} }
 
-// Limits bounds the bytes and segments in a path. Both zero allows only codes.
+// Limits bounds the bytes and segments in a path. Use the zero value for
+// codes alone. Set both fields to positive values to allow paths.
 type Limits struct{ PathBytes, Depth int }
 
 func (l Limits) valid(s string) bool {
-	if len(s) < 2 || len(s) > l.PathBytes || s[0] != '/' {
-		return false
-	}
+	return l.bounded(s) && l.validSegments(s)
+}
+
+func (l Limits) bounded(s string) bool {
+	return len(s) >= 2 && len(s) <= l.PathBytes && s[0] == '/'
+}
+
+// validSegments takes a bounded, slash-led path.
+func (l Limits) validSegments(s string) bool {
 	s = s[1:]
 	for depth := 1; ; depth++ {
 		part, rest, more := strings.Cut(s, "/")
@@ -58,6 +71,8 @@ func (l Limits) valid(s string) bool {
 type Handler[C, B, R any] func(cove.View[C, B]) R
 
 // Middleware wraps one action. Aliases share the resulting instance.
+// A wrapper may call its handler zero or more times. Passing a different
+// view to the handler does not rerun the group requirements.
 type Middleware[C, B, R any] func(Handler[C, B, R]) Handler[C, B, R]
 
 // ErrRoutes reports an invalid declaration or a nil middleware result.
@@ -83,13 +98,10 @@ type Routes[C, B, R any] struct {
 	invalid      bool
 }
 
-// New starts an empty declaration tree.
+// New starts an empty declaration tree. All its actions share the same
+// context C, body B and result R types.
 func New[C, B, R any](limits Limits) *Routes[C, B, R] {
-	r := &Routes[C, B, R]{
-		limits: limits,
-		codes:  make(map[int]map[uint16]*Routes[C, B, R]),
-		paths:  make(map[int]map[string]*Routes[C, B, R]),
-	}
+	r := &Routes[C, B, R]{limits: limits}
 	r.root = r
 	return r
 }
@@ -111,11 +123,14 @@ func (r *Routes[C, B, R]) Use(w Middleware[C, B, R]) {
 	r.wraps = append(r.wraps, w)
 }
 
-func (r *Routes[C, B, R]) reserve[K comparable](index map[int]map[K]*Routes[C, B, R], width int, key K) {
-	owners := index[width]
+func (r *Routes[C, B, R]) reserve[K comparable](index *map[int]map[K]*Routes[C, B, R], width int, key K) {
+	if *index == nil {
+		*index = make(map[int]map[K]*Routes[C, B, R])
+	}
+	owners := (*index)[width]
 	if owners == nil {
 		owners = make(map[K]*Routes[C, B, R])
-		index[width] = owners
+		(*index)[width] = owners
 	}
 	if owner := owners[key]; owner != nil && owner != r {
 		r.root.invalid = true
@@ -134,7 +149,7 @@ func (r *Routes[C, B, R]) ReserveBits(code uint16, bits uint8) {
 		r.root.invalid = true
 		return
 	}
-	r.reserve(r.root.codes, int(bits), code>>(16-bits))
+	r.reserve(&r.root.codes, int(bits), code>>(16-bits))
 }
 
 // ReservePath restricts whole path segments to this subtree. Only the root may reserve /.
@@ -146,10 +161,13 @@ func (r *Routes[C, B, R]) ReservePath(path string) {
 		r.root.invalid = true
 		return
 	}
-	r.reserve(r.root.paths, len(path), path)
+	r.reserve(&r.root.paths, len(path), path)
 }
 
-// Action declares one handler under one or more exact names.
+// Action registers h under a [Code], a [Path], or several exact names.
+// Names in one call share a guard and middleware instances. Separate
+// calls declare distinct actions even when they use the same h.
+// Build returns [ErrRoutes] if names is empty.
 func (r *Routes[C, B, R]) Action(h Handler[C, B, R], names ...Name) {
 	r.root.actions = append(r.root.actions, declaration[C, B, R]{r, h, append([]Name(nil), names...)})
 }
@@ -161,13 +179,13 @@ func (r *Routes[C, B, R]) permits(n Name, branch []*Routes[C, B, R]) bool {
 		return owner == nil || owner.level < len(branch) && branch[owner.level] == owner
 	}
 	switch n.kind {
-	case 1:
+	case codeKind:
 		for width, owners := range r.codes {
 			if !allowed(owners[n.code>>(16-width)]) {
 				return false
 			}
 		}
-	case 2:
+	case pathKind:
 		if !r.limits.valid(n.path) {
 			return false
 		}

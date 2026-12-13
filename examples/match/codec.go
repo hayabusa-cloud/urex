@@ -84,9 +84,11 @@ func Encode(dst *[MaxRequest]byte, r lobby.Request, path bool) int {
 	return i
 }
 
-// Decode checks one complete message. Only a Hit can be submitted.
-// The command owns all its arguments, including the requested seat.
-func Decode(t *Protocol, a Access, data []byte) (lobby.Request, dispatch.Status) {
+// Decode checks one complete message against the match vocabulary before
+// entering the guard and middleware. Only a Hit returns the original owned
+// command. A shared table can omit or add bindings. Only names in the
+// match vocabulary can reach its actions through Decode.
+func Decode[C any](t *dispatch.Table[C, Body, lobby.Request], ctx C, data []byte) (lobby.Request, dispatch.Status) {
 	var zero lobby.Request
 	if len(data) < 9 || len(data) > MaxRequest {
 		return zero, dispatch.Invalid
@@ -108,23 +110,45 @@ func Decode(t *Protocol, a Access, data []byte) (lobby.Request, dispatch.Status)
 		name = dispatch.Path(string(data[:n]))
 		data = data[n:]
 	}
+	// Keep the argument shape until it agrees with the name. A missing
+	// pool and pool zero would otherwise produce identical bodies.
+	var op lobby.Operation
 	switch len(data) {
 	case 0:
+		op = lobby.Status
 	case 4:
+		op = lobby.Fill
 		b.Pool = order.Uint32(data)
 	case 16:
+		op = lobby.Join
 		b.Target = room(data)
 	case 40:
+		op = lobby.Leave
 		b.Seat = seat(data)
 	default:
 		return zero, dispatch.Invalid
 	}
-	r, status := t.Apply(name, cove.Observe(a, b))
+	q := b.request(op)
+	if !q.Valid() {
+		return zero, dispatch.Invalid
+	}
+	want := namedOperation(name)
+	if want == 0 {
+		// Preserve the table's grammar without invoking an unrelated action.
+		if !t.ValidName(name) {
+			return zero, dispatch.Invalid
+		}
+		return zero, dispatch.Miss
+	}
+	if op != want {
+		return zero, dispatch.Invalid
+	}
+	r, status := t.Apply(name, cove.Observe(ctx, b))
 	if status != dispatch.Hit {
 		return zero, status
 	}
-	size := [...]int{lobby.Join: 16, lobby.Fill: 4, lobby.Leave: 40, lobby.Status: 0}
-	if !r.Valid() || len(data) != size[r.Op] {
+	// The client matches replies against the command it sent.
+	if r != q {
 		return zero, dispatch.Invalid
 	}
 	return r, status

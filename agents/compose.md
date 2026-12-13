@@ -8,6 +8,7 @@ Select an [execution surface](surfaces/INDEX.md) first. Add a protocol, computat
 | `cove` | Context and requirements | Ambient context versus focus; recheck changing requirements at their declared frontier |
 | `tempo` | What remains due after observed events | The owner supplies the events and keeps the actual resource handles. `Both` feeds the same event to two residuals. |
 | `sess` | Endpoint workflows | Explicit duality, scoped/guarded recursion and endpoint ownership |
+| `iox` | Nonblocking outcomes | Check which side owns the data before retrying a write. |
 | `takt` | Abstract execution contracts | Token correlation, polling and independent stream-result/frontier evidence |
 | `urex` | Concrete execution and resource lifetime | Selected surface's admission, completion, waiting and retirement contracts |
 
@@ -15,7 +16,11 @@ Evaluate a changing guard when its protected action runs. After disposing of a s
 
 The [native workflow emitter](../examples/workflow/README.md) accepts a finite set of Inbox and Framed operations. Arbitrary `kont` closures and `sess` protocols require their own interpreters. The generated program counter selects the cleanup call because all paths reaching an instruction agree on which kind of handle the frame owns. `Step` checks eligibility before ordinary work and continues mandatory cleanup after eligibility ends. A receipt return still checks current provider readiness. [Workflow contract](../spec/workflow.md)
 
-In the guarded TCP reply, `tempo` folds input bytes and EOF, two local `sess` endpoints compute the reply, and `kont` holds its wire write. Before each offer, the owner checks the current endpoint grant with `cove`. If it passes, `takt.AdvanceSuspension` dispatches the write. A refused borrow leaves the operation pending. When `ByteStream.TrySend` accepts the sealed record, it returns a receipt. The owner later observes completion on that receipt. [Guarded TCP reply](../examples/guarded-runtime/README.md)
+In the [room exchange](../examples/match/protocol_test.go), a code or a path suffices. Aliases share an action's middleware instance. Check the [wire vocabulary](../examples/match/codec.go) before entering the chain. An extra table alias can otherwise spend an allowance.
+
+On a hit, submit the command once outside that chain. The two `sess` endpoints exchange it and its decision through `kont` expressions. `tempo.Both` lets each player recognize its own reply. The [origin](../lobby/bridge/origin.go) coalesces identical pending requests and the lobby replays a settled decision by session, sequence and command.
+
+If a local write must wait, keep the reply. In the [guarded TCP example](../examples/guarded-runtime/reply.go), `kont` holds the write. Before each offer, the owner checks the current endpoint grant with `cove`. If it passes, `takt.AdvanceSuspension` dispatches the write. A refused borrow leaves the operation pending on `iox.ErrWouldBlock`. When `ByteStream.TrySend` accepts the sealed record, the owner tracks completion on the returned receipt.
 
 ## Ordered Middleware
 

@@ -13,6 +13,277 @@ theorem aliases {Name Action State : Type} (resolve : Name → Action)
   simpa only [List.foldl_map, Function.comp_def] using
     congrArg (fun as => List.foldl run s as) same
 
+/-- Pick one name per action. To detect every observable alias difference,
+    allow arbitrary earlier names but use only the chosen names after the
+    substitution. Events can carry the body and current grant unchanged. -/
+theorem alias_checks_iff {Event Action Obs : Type} (resolve : Event → Action)
+    (pick : Action → Event) (sectionLaw : ∀ a, resolve (pick a) = a)
+    (observe : List Event → Obs) :
+    (∀ xs ys : List Event, xs.map resolve = ys.map resolve → observe xs = observe ys) ↔
+    ∀ past e (future : List Action), observe (past ++ e :: future.map pick) =
+      observe (past ++ pick (resolve e) :: future.map pick) := by
+  constructor
+  · intro same past e future
+    apply same
+    simp [sectionLaw]
+  · intro check
+    have normalize (past rest : List Event) :
+        observe (past ++ rest) = observe (past ++ (rest.map resolve).map pick) := by
+      induction rest generalizing past with
+      | nil => simp
+      | cons e rest ih =>
+        have tail := ih (past ++ [e])
+        simp only [List.append_assoc, List.singleton_append] at tail
+        exact tail.trans (check past e (rest.map resolve))
+    intro xs ys same
+    have left := normalize [] xs
+    rw [same] at left
+    simpa using left.trans (normalize [] ys).symm
+
+/-- Every nontrivial comparison is necessary for unrestricted observations.
+    Mark the histories with the specified past, alternative spelling and
+    resolved future. Only the specified comparison crosses this boundary. -/
+theorem alias_check_needed {Event Action : Type} (resolve : Event → Action)
+    (pick : Action → Event) (sectionLaw : ∀ a, resolve (pick a) = a)
+    (past : List Event) (e : Event) (future : List Action) (alt : e ≠ pick (resolve e)) :
+    ∃ observe : List Event → Prop, (∀ z : List Action, ¬ observe (z.map pick)) ∧
+      ∀ p x z, (observe (p ++ x :: z.map pick) ≠ observe (p ++ pick (resolve x) :: z.map pick)) ↔
+        p = past ∧ x = e ∧ z = future := by
+  have other (a : Action) : pick a ≠ e := by
+    intro eq
+    apply alt
+    rw [← eq, sectionLaw]
+  induction past with
+  | nil =>
+    refine ⟨fun xs => ∃ ys, xs = e :: ys ∧ ys.map resolve = future, ?_, ?_⟩
+    · intro z
+      cases z <;> simp [other]
+    · intro p x z
+      cases p <;> simp [and_assoc, other, List.map_map, Function.comp_def, sectionLaw]
+  | cons a past ih =>
+    obtain ⟨observe, clean, test⟩ := ih
+    refine ⟨fun xs => ∃ ys, xs = a :: ys ∧ observe ys, ?_, ?_⟩
+    · intro z
+      cases z <;> simp [clean]
+    · intro p x z
+      cases p with
+      | nil => simp [and_assoc, clean]
+      | cons b p =>
+        by_cases h : b = a <;> simp [h, test]
+
+/-- Rotate the wrapped difference by moving the residue above the quotient.
+    One comparison then checks both the residue and the window boundary. -/
+theorem code_index_iff {n : Nat} (delta : BitVec n) (s width i : Nat)
+    (shift : s ≤ n) (bound : width ≤ 2^(n-s)) :
+    (let k := (delta.rotateRight s).toNat
+     k < width ∧ k = i) ↔ i < width ∧ delta.toNat = 2^s * i := by
+  dsimp
+  have pos := Nat.two_pow_pos s
+  have rotate : (delta.rotateRight s).toNat =
+      delta.toNat / 2^s + delta.toNat % 2^s * 2^(n-s) := by
+    rcases Nat.eq_or_lt_of_le shift with rfl | lt
+    · simp [BitVec.toNat_rotateRight, Nat.shiftLeft_eq,
+        Nat.div_eq_of_lt delta.isLt, Nat.mod_eq_of_lt delta.isLt]
+    have split : 2^n = 2^s * 2^(n-s) := by rw [← Nat.pow_add, Nat.add_sub_of_le shift]
+    have low : delta.toNat / 2^s < 2^(n-s) := by
+      rw [Nat.div_lt_iff_lt_mul pos, Nat.mul_comm, ← split]
+      exact delta.isLt
+    rw [BitVec.toNat_rotateRight, Nat.mod_eq_of_lt lt, Nat.shiftRight_eq_div_pow,
+      Nat.shiftLeft_eq, split, Nat.mul_mod_mul_right, Nat.or_comm, Nat.add_comm,
+      Nat.mul_comm (delta.toNat % 2^s), Nat.two_pow_add_eq_or_of_lt low]
+  rw [rotate]
+  constructor
+  · rintro ⟨lt, eq⟩
+    have zero : delta.toNat % 2^s = 0 := by
+      apply Nat.eq_zero_of_not_pos
+      intro h
+      have lower := Nat.mul_le_mul_right (2^(n-s)) (show 1 ≤ delta.toNat % 2^s from h)
+      rw [Nat.one_mul] at lower
+      exact Nat.not_le_of_lt (Nat.lt_of_lt_of_le lt bound) (Nat.le_trans lower (Nat.le_add_left _ _))
+    rw [eq] at lt
+    rw [zero, Nat.zero_mul, Nat.add_zero] at eq
+    have div := Nat.mod_add_div delta.toNat (2^s)
+    rw [eq, zero, Nat.zero_add] at div
+    exact ⟨lt, div.symm⟩
+  · rintro ⟨hi, eq⟩
+    simp [eq, Nat.mul_div_cancel_left _ pos, hi]
+
+/-- A circular window omits one gap and spans the remaining distance.
+    Cutting at a largest gap and counting trailing zeros in the union of
+    the truncated steps meets the rotation bound and minimizes the width. -/
+theorem shortest_page (n gap s budget : Nat) (gaps : List Nat)
+    (cut : gap ∈ gaps) (positive : 0 < gap) (longest : ∀ g ∈ gaps, g ≤ gap)
+    (shift : s ≤ n)
+    (trailing : let steps := gaps.foldr (fun g acc => g % 2^n ||| acc) 0
+                2^s ∣ steps ∧ (s < n → ¬ 2^(s+1) ∣ steps)) :
+    (2^n - gap) / 2^s < 2^(n-s) ∧
+    ((∃ g ∈ gaps, ∃ t ≤ n, (∀ x ∈ gaps, 2^t ∣ x) ∧
+      0 < budget ∧ 2^n - g ≤ (budget - 1) * 2^t) ↔ (2^n - gap) / 2^s < budget) := by
+  have common (t : Nat) (ht : t ≤ n) (xs : List Nat) :
+      2^t ∣ xs.foldr (fun g acc => g % 2^n ||| acc) 0 ↔ ∀ x ∈ xs, 2^t ∣ x := by
+    induction xs with
+    | nil => simp
+    | cons x xs ih =>
+      rw [List.foldr_cons, List.forall_mem_cons, ← ih, Nat.dvd_iff_mod_eq_zero,
+        Nat.or_mod_two_pow, Nat.or_eq_zero_iff, Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 ht)]
+      simp only [Nat.dvd_iff_mod_eq_zero]
+  constructor
+  · rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos s), ← Nat.pow_add, Nat.sub_add_cancel shift]
+    exact Nat.sub_lt (Nat.two_pow_pos n) positive
+  have aligned := (common s shift gaps).mp trailing.1
+  have integral := Nat.div_mul_cancel (Nat.dvd_sub (Nat.pow_dvd_pow 2 shift) (aligned gap cut))
+  constructor
+  · rintro ⟨g, mem, t, ht, divides, nonempty, fits⟩
+    have largest : t ≤ s := by
+      apply Nat.le_of_not_gt
+      intro h
+      exact trailing.2 (Nat.lt_of_lt_of_le h ht)
+        (Nat.dvd_trans (Nat.pow_dvd_pow 2 h) ((common t ht gaps).mpr divides))
+    have more := Nat.mul_le_mul_left (budget - 1) (Nat.pow_le_pow_right (by decide : 0 < 2) largest)
+    have le : (2^n - gap) / 2^s ≤ budget - 1 := by
+      apply Nat.le_of_mul_le_mul_right _ (Nat.two_pow_pos s)
+      rw [integral]
+      exact Nat.le_trans (Nat.sub_le_sub_left (longest g mem) _) (Nat.le_trans fits more)
+    exact Nat.lt_of_le_of_lt le (Nat.sub_lt nonempty Nat.zero_lt_one)
+  · intro room
+    refine ⟨gap, cut, s, shift, aligned, Nat.zero_lt_of_lt room, ?_⟩
+    simpa only [integral] using Nat.mul_le_mul_right (2^s) (Nat.le_sub_one_of_lt room)
+
+/-- Each target in a bitmap word's interval has exactly one set bit.
+    The population below that bit gives the target's relative index. -/
+theorem ranked_slot_iff {w : Nat} (word : BitVec w) (base slot : Nat) :
+    (base ≤ slot ∧ slot < base + word.cpop.toNat) ↔
+    ∃ i, i < w ∧ word.getLsbD i = true ∧ base + (word.setWidth i).cpop.toNat = slot ∧
+      ∀ j, j < w → word.getLsbD j = true → base + (word.setWidth j).cpop.toNat = slot → j = i := by
+  simp only [BitVec.toNat_cpop, BitVec.cpopNatRec_setWidth_of_le word (Nat.le_refl _)]
+  have step (i : Nat) :
+      word.cpopNatRec (i+1) 0 = word.cpopNatRec i 0 + (word.getLsbD i).toNat := by
+    rw [BitVec.cpopNatRec_succ, Nat.zero_add, BitVec.cpopNatRec_eq (word.getLsbD i).toNat]
+  have strict {i j : Nat} (bit : word.getLsbD i = true) (lt : i < j) :
+      word.cpopNatRec i 0 < word.cpopNatRec j 0 := by
+    have h := BitVec.cpopNatRec_le_of_pos_le (x := word) (acc := 0) (Nat.succ_le_of_lt lt)
+    rw [step, bit, Bool.toNat_true] at h
+    exact Nat.lt_of_succ_le h
+  constructor
+  · rintro ⟨lo, hi⟩
+    have find (n : Nat) (room : slot < base + word.cpopNatRec n 0) :
+        ∃ i, i < n ∧ word.getLsbD i = true ∧ base + word.cpopNatRec i 0 = slot := by
+      induction n with
+      | zero => simp [Nat.not_lt_of_le lo] at room
+      | succ n ih =>
+        by_cases prev : slot < base + word.cpopNatRec n 0
+        · obtain ⟨i, lt, hit⟩ := ih prev
+          exact ⟨i, by omega, hit⟩
+        rw [step] at room
+        cases bit : word.getLsbD n <;> simp [bit] at room
+        · omega
+        · exact ⟨n, by omega, bit, by omega⟩
+    obtain ⟨i, lt, bit, addr⟩ := find w hi
+    refine ⟨i, lt, bit, addr, ?_⟩
+    intro j _ set eq
+    rcases Nat.lt_trichotomy j i with h | h | h
+    · have := strict set h
+      omega
+    · exact h
+    · have := strict bit h
+      omega
+  · rintro ⟨i, lt, bit, addr, _⟩
+    have := strict bit lt
+    omega
+
+/-- Occupied offsets fit within their window. In the other direction,
+    the final assignments cover every reserved slot. In each case equal
+    counts certify an exact placement, even in arbitrary declaration order. -/
+theorem placement_iff {required available : List Nat}
+    (distinct : required.Nodup) (covered : required ⊆ available) :
+    required.length = available.length ↔ required.Perm available := by
+  refine ⟨?_, fun p => p.length_eq⟩
+  intro size
+  induction required generalizing available with
+  | nil =>
+    rw [List.eq_nil_of_length_eq_zero size.symm]
+  | cons x xs ih =>
+    obtain ⟨fresh, rest⟩ := List.nodup_cons.mp distinct
+    have found : x ∈ available := covered List.mem_cons_self
+    refine List.cons_perm_iff_perm_erase.mpr ⟨found, ih rest ?_ ?_⟩
+    · intro y hy
+      have ne : y ≠ x := fun eq => fresh (eq ▸ hy)
+      exact (List.mem_erase_of_ne ne).mpr (covered (List.mem_cons_of_mem _ hy))
+    · rw [List.length_erase_of_mem found, ← size, List.length_cons, Nat.add_sub_cancel]
+
+/-- List the action of each distinct code once, by whether it addresses a
+    slot directly or stores a target. With one slot per action the lower
+    bound is attained exactly when every target has a direct name. Then
+    any need for a target leaves room for a miss in the same bit width. -/
+theorem alias_targets {width : Nat} {direct other owners : List Nat}
+    (slots : direct.Nodup) (unique : owners.Nodup)
+    (image : ∀ a, a ∈ owners ↔ a ∈ direct ++ other)
+    (domain : direct.length + other.length ≤ 2^width) :
+    direct.length + other.length - owners.length ≤ other.length ∧
+    (direct.length + other.length - owners.length = other.length ↔ other ⊆ direct) ∧
+    (other ⊆ direct → other ≠ [] → owners.length < 2^width) := by
+  have into : direct ⊆ owners := fun {_} h => (image _).mpr (List.mem_append_left _ h)
+  have small := slots.length_le_of_subset into
+  have covered : owners ⊆ direct ++ other := fun {_} h => (image _).mp h
+  have large := unique.length_le_of_subset covered
+  rw [List.length_append] at large
+  have exactSize : direct.length = owners.length ↔ other ⊆ direct := by
+    rw [placement_iff slots into]
+    constructor
+    · exact fun p {_} h => p.symm.subset ((image _).mpr (List.mem_append_right _ h))
+    · intro all
+      exact (List.perm_ext_iff_of_nodup slots unique).mpr fun a =>
+        ⟨fun h => into h, fun h => (List.mem_append.mp (covered h)).elim id (fun x => all x)⟩
+  refine ⟨by omega, ?_, ?_⟩
+  · rw [← exactSize]
+    omega
+  · intro all someOther
+    have := List.length_pos_iff.mpr someOther
+    rw [← exactSize.mpr all]
+    omega
+
+/-- Start with the numeric slots. Each literal path either refers back
+    to an occupied slot or opens the next slot. This local rule is
+    equivalent to exact coverage at every prefix of the sorted paths.
+    The number of earlier aliases also determines the direct rank. -/
+theorem path_ranks_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
+    (count : Nat → Nat) (empty : count 0 = 0)
+    (pop : ∀ i, i < paths.length → count (i + 1) = count i + (redirect i).toNat) :
+    (∀ i (h : i < paths.length), if redirect i then paths[i] < base + (i - count i)
+      else paths[i] = base + (i - count i)) ↔
+    ∀ i, i ≤ paths.length → ∀ a, a < base + (i - count i) ↔ a < base ∨ a ∈ paths.take i := by
+  have step (i) (h : i < paths.length) :
+      (if redirect i then paths[i] < base + (i - count i) else paths[i] = base + (i - count i)) ↔
+      ∀ a, a < base + (i + 1 - count (i + 1)) ↔ a < base + (i - count i) ∨ a = paths[i] := by
+    have bound (j) (hj : j ≤ paths.length) : count j ≤ j := by
+      induction j with
+      | zero => exact Nat.le_of_eq empty
+      | succ j ih =>
+        have := ih (by omega)
+        rw [pop j hj]
+        cases redirect j <;> simp <;> omega
+    have := bound i (Nat.le_of_lt h)
+    rw [pop i h]
+    constructor
+    · intro rule a
+      cases e : redirect i <;> simp [e] at rule ⊢ <;> omega
+    · intro all
+      have old := all paths[i]
+      have fresh := all (base + (i - count i))
+      cases e : redirect i <;> simp [e] at old fresh ⊢ <;> omega
+  constructor
+  · intro rule i hi a
+    induction i with
+    | zero => simp
+    | succ i ih =>
+      rw [(step i hi).mp (rule i hi), ih (Nat.le_of_lt hi), List.take_succ_eq_append_getElem hi]
+      simp only [List.mem_append, List.mem_singleton, or_assoc]
+  · intro covered i h
+    apply (step i h).mpr
+    intro a
+    rw [covered (i+1) h, covered i (Nat.le_of_lt h), List.take_succ_eq_append_getElem h]
+    simp only [List.mem_append, List.mem_singleton, or_assoc]
+
 /-- A word is a code's bits or a path's segments. With a possible owner
     outside the action's branch, a fixed list of prefix checks suffices for
     every reservation map exactly when it covers every possible width. -/

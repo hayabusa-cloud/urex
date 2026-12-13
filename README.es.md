@@ -36,7 +36,7 @@ fmt.Printf("lines=%d\n", lines)
 return err
 ```
 
-`ServeMux` implementa `Handler`, así que `Apply` puede envolverlo con un `Middleware` que separa líneas. Si `he` y `llo\n` llegan en dos lecturas, el mux recibe `hello\n` en una sola llamada. Después invoca los callbacks de datos en el orden de registro. Primero se incrementa el contador y luego el manejador de eco recibe la misma línea, con el salto final.
+`ServeMux` implementa `Handler`, así que `Apply` puede envolverlo con un `Middleware` que separa líneas. Si `he` y `llo\n` llegan en dos lecturas, `ServeMux` recibe `hello\n` en una sola llamada. Después invoca los callbacks de datos en el orden de registro. Primero se incrementa el contador y luego el manejador de eco recibe la misma línea, con el salto final.
 
 Envía `hello`, una línea en blanco y `bye`, pulsando Intro después de cada línea. Cuando hayas recibido los tres ecos, detén el servidor. Verás `lines=3` en su terminal. [Servidor con contador](docs/middleware/README.md#count-and-echo-lines) · [Respuestas en mayúsculas](examples/request-reply/README.md) · [Formatos de trama](docs/middleware/README.md#matching-the-wire-format)
 
@@ -48,15 +48,18 @@ UDP conserva los límites y la dirección de origen de cada datagrama, incluso c
 
 El búfer de entrada de `HandleData` solo es válido mientras se ejecuta el callback. Para escrituras TCP no vacías, `Runtime.Send` copia los bytes que acepta, así que puedes reutilizar tu propio búfer de envío en cuanto termine la llamada.
 
-| Resultado | Siguiente paso |
-|---|---|
-| `nil` | El runtime ha puesto la escritura en cola o ya la ha enviado al núcleo. |
-| `iox.ErrWouldBlock` | El runtime ha puesto los bytes en cola. `Poll` reintenta el envío al núcleo mientras la conexión siga abierta. Volver a enviar los mismos bytes puede duplicar la escritura. |
-| `ErrSendQueueFull` | El runtime ha rechazado los datos antes de copiarlos. Si caben en `MaxPendingSendBytes`, reintenta tras `HandleWritten` en esa conexión y comprueba el resultado. Divide las cargas mayores. |
+| Llamada | Resultado | Siguiente paso |
+|---|---|---|
+| `Runtime.Send` | `nil` | El runtime ha puesto la escritura en cola o la ha enviado al núcleo. `HandleWritten` te avisa cuando termine. |
+| `Runtime.Send` | `iox.ErrWouldBlock` | El runtime ya ha aceptado los bytes. Deja que `Poll` reintente el envío al núcleo mientras la conexión siga abierta. Si vuelves a enviar los datos, podrías duplicar la escritura. |
+| `Runtime.Send` | `ErrSendQueueFull` | El runtime ha rechazado los datos antes de copiarlos. Si caben en `MaxPendingSendBytes`, reintenta tras `HandleWritten` en esa conexión y comprueba el resultado. Divide los envíos de mayor tamaño. |
+| `ByteStream.Borrow` | `iox.ErrWouldBlock` | Aún no has obtenido un búfer de escritura. Conserva los datos y vuelve a solicitarlo cuando haya espacio. |
 
 El manejador de eco comunica `ErrSendQueueFull` a `HandleError` y descarta ese bloque. Para reintentar en tu propio manejador, guarda una copia en un búfer de capacidad limitada antes de salir de `HandleData`. `HandleWritten` indica que ha terminado una escritura local. Si necesitas saber que el otro extremo procesó el mensaje, pídele una confirmación.
 
-`Framed.TrySend` solo adquiere el `Record` sellado si acepta el envío. Al consultar el `Receipt` con `Observe`, `Done` indica que el resultado local (`Err`) es definitivo. `Written` cuenta los bytes de carga útil y puede seguir aumentando hasta que `Released` indica que el runtime ha liberado los bloques. Llama a `Receipt.Return` cuando se cumplan ambas condiciones. Incluso si el envío falla con `Written == 0`, el otro extremo puede haber recibido un mensaje vacío. [Recibos de envío](docs/native.md#output) · [Qué puede recibir el otro extremo](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
+El `Record` sellado sigue a tu cargo hasta que `Framed.TrySend` tenga éxito. Llama a `Observe` en el `Receipt` que recibes. `Done` indica que el resultado local (`Err`) es definitivo. El contador de bytes de carga útil (`Written`) puede seguir aumentando hasta que el runtime libere los bloques (`Released`). Llama a `Receipt.Return` cuando ambos indicadores estén activos.
+
+Una trama vacía tiene cabecera y cero bytes de carga útil. Aunque el envío falle con `Written == 0`, el otro extremo puede haber recibido el mensaje vacío completo. [Recibos de envío](docs/native.md#output) · [Qué puede recibir el otro extremo](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
 <a name="design-principles"></a>
 
@@ -71,13 +74,24 @@ En el modelo Proactor, envías una operación y atiendes su finalización más a
 | [`LoopBackend`](agents/surfaces/loop-backend.md) | Deja que un `takt.Loop` reanude un cálculo suspendido al completarse una operación de un solo resultado. Para llamar a `Loop.Drain` antes de que terminen las operaciones, registra los tokens nativos que devuelve `LoopBackend.Submit` y conserva cada búfer hasta recibir la finalización correspondiente. |
 | [`StreamBackend`](agents/surfaces/stream.md) | Recibe conexiones o lecturas sucesivas con una sola suscripción. Comprueba `HasValue` incluso en el último evento (`More == false`). Si `Value.HasBuffer` es verdadero, la recepción indica el grupo y el identificador del búfer, incluso en caso de error. Transfiere o cierra cada socket aceptado. |
 
-Si trabajas con un agente de programación, el índice de tareas te permite localizar las reglas de propiedad y las comprobaciones de la API que elijas. [Índice de tareas](agents/INDEX.md) · [Políticas de conexión](docs/policy.md) · [Ejemplos por tarea](examples/README.md)
+Consulta el [índice de tareas](agents/INDEX.md) para saber qué recursos quedan a cargo de tu código y cuándo puedes liberarlos. [Políticas de conexión](docs/policy.md) · [Ejemplos por tarea](examples/README.md)
 
 ## De un callback a un protocolo
 
-Para recibir, enviar y cerrar en ese orden, pasa a `NewEffHandler` una función que devuelva un `kont.Eff` por cada conexión que acepte el servidor. Dentro de ella, `RecvBind` te da los bytes recibidos y `SendThen` permite cerrar cuando termine la escritura. [Devolver un bloque y cerrar](examples/effect-protocol/README.md)
+Para devolver un solo bloque y cerrar la conexión, importa `code.hybscloud.com/kont` y sustituye el cuerpo de `serve` en el servidor de eco TCP original.
 
-Imagina un servicio TCP que consulta lecturas de sensores guardadas en memoria. El cliente envía una clave de dos bytes y cierra su lado de escritura. Un tercer byte invalidaría la petición, de modo que el servidor espera al EOF de entrada para hacer la consulta. Con `ByteStream` aún puede responder. Si tiene que esperar a que se libere un búfer, vuelve a comprobar el permiso de envío al reintentar.
+```go
+echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.SendThen(conn, data, urex.PerformClose(conn))
+	})
+})
+return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
+```
+
+`NewEffHandler` inicia un `kont.Eff` por cada conexión aceptada. `RecvBind` proporciona el primer bloque. Con `SendThen`, el cierre solicitado por `PerformClose` tiene lugar cuando termina la escritura local. [Devolver un bloque y cerrar](examples/effect-protocol/README.md)
+
+Imagina ahora que un cliente envía por TCP una clave de dos bytes para consultar un sensor y cierra su lado de escritura. Un tercer byte invalidaría la petición, así que el servidor espera al EOF de entrada para consultar la lectura en memoria. Con `ByteStream` aún puede responder. Si tiene que esperar a que se libere un búfer, conserva el resultado y vuelve a comprobar el permiso de envío en el siguiente intento.
 
 | Qué necesitas hacer | Cómo hacerlo |
 |---|---|
@@ -117,7 +131,13 @@ El comando envía la clave `07 35` y muestra `00 2a`. El byte de estado `00` ind
 
 Si la clave tiene una longitud incorrecta o se revoca el permiso antes de reintentar el envío, el cliente recibe EOF sin respuesta. [Reintentos y revocación](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Ejecutar un cálculo con takt](examples/runner/README.md)
 
-Si se pierde una respuesta, el jugador puede repetir la solicitud con otro nombre. [Dispatch](dispatch) asocia un código y una ruta a la misma acción. El [lobby](lobby) devuelve la decisión original. En este ejemplo, [lo que ven los compañeros de equipo](examples/testdata/roomview/README.md) solo cambia cuando alguien entra en la sala o sale de ella.
+## Reintentar una solicitud si se pierde la respuesta
+
+Aunque el servidor termine de escribir la respuesta, puede que el cliente nunca la reciba. En el [protocolo de salas](examples/match/README.md), un jugador pide una plaza en el grupo 0. El [lobby](lobby) devuelve `PoolFull`. La respuesta se pierde y luego se libera una plaza.
+
+El jugador usa el código `0x2101` en la primera solicitud y la ruta `/match/fill` al reintentar. Con [dispatch](dispatch/example_test.go) puedes registrar los dos nombres para una misma acción o elegir solo uno.
+
+El servidor vuelve a comprobar el permiso. Si el jugador sigue autorizado y repite la solicitud en la misma sesión con el número de secuencia 1, obtiene el resultado original, `PoolFull`. Con una nueva solicitud que lleve el número 2 puede conseguir la plaza. En el [ejemplo de visibilidad](examples/testdata/roomview/README.md), dos jugadores pueden verse en cuanto comparten sala, aunque ninguno se mueva.
 
 ## Instalación
 

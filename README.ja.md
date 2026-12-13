@@ -48,15 +48,18 @@ UDP では、ペイロードが空でもデータグラムの境界と送信元�
 
 `HandleData` に渡される入力スライスが有効なのは、コールバックから戻るまでです。空でないバイト列を TCP で送るとき、`Runtime.Send` は受け付けたデータをコピーするので、呼び出しから戻れば自分の送信バッファを再利用できます。
 
-| 戻り値 | 次の動作 |
-|---|---|
-| `nil` | ランタイムが書き込みをキューに入れたか、すでにカーネルに投入しました。 |
-| `iox.ErrWouldBlock` | データはランタイムのキューに入っています。接続が開いている間は `Poll` がカーネルへの投入を再試行します。呼び出し側で再送すると、同じデータが二度届くことがあります。 |
-| `ErrSendQueueFull` | コピーする前に送信が拒否されました。`MaxPendingSendBytes` に収まるデータなら、同じ接続で `HandleWritten` が呼ばれた後に再試行し、戻り値を確認します。上限を超える場合は分割します。 |
+| 呼び出し | 戻り値 | 次の操作 |
+|---|---|---|
+| `Runtime.Send` | `nil` | ランタイムは書き込みをキューに入れるか、カーネルに投入しました。完了は `HandleWritten` で確認できます。 |
+| `Runtime.Send` | `iox.ErrWouldBlock` | データは受け付け済みです。接続が開いている限り、`Poll` がカーネルへの投入を再試行します。自分で再送すると二重に書き込むおそれがあります。 |
+| `Runtime.Send` | `ErrSendQueueFull` | コピーする前に送信が拒否されました。`MaxPendingSendBytes` に収まるデータなら、同じ接続で `HandleWritten` が呼ばれた後に再試行し、戻り値を確認します。上限を超える場合は分割します。 |
+| `ByteStream.Borrow` | `iox.ErrWouldBlock` | 書き込み用のバッファはまだ確保できていません。データを保持し、空きができてからもう一度借りてください。 |
 
 組み込みのエコーハンドラーは `ErrSendQueueFull` を `HandleError` に通知し、そのデータを破棄します。自分のハンドラーで再試行する場合は、`HandleData` から戻る前に、容量を制限したバッファにデータをコピーします。`HandleWritten` が知らせるのはローカルでの書き込み完了です。相手がメッセージを処理したかまで知るには、確認応答を返すようにプロトコルを設計します。
 
-`Framed.TrySend` は、送信を受理したときだけ確定済みの `Record` の所有権を引き取ります。返された `Receipt` を `Observe` で確認すると、`Done` はローカルの送信結果（`Err`）が確定したことを示します。`Written` が数えるのはペイロードのバイト数で、`Released` がブロックの解放を示すまでは増えることがあります。両方のフラグが立ったら `Receipt.Return` でスロットを返します。送信が失敗して `Written == 0` でも、空のメッセージが相手に届いている場合があります。[送信結果の読み方](docs/native.md#output) · [受信側で観測できること](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
+確定済みの `Record` は、`Framed.TrySend` が成功するまで呼び出し側が所有します。成功したら、返された `Receipt` の `Observe` を呼びます。`Done` はローカルの送信結果（`Err`）が確定したことを示します。ペイロードのバイト数（`Written`）は、ブロックが解放される（`Released`）まで増えることがあります。両方のフラグが立ったら `Receipt.Return` を呼びます。
+
+空のフレームにはヘッダーだけがあり、ペイロードの長さはゼロです。送信が失敗して `Written == 0` でも、空のメッセージが相手に届いている場合があります。[送信結果の読み方](docs/native.md#output) · [受信側で観測できること](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
 <a name="design-principles"></a>
 
@@ -71,13 +74,24 @@ Proactor モデルでは、先に操作を投入し、後からその完了を�
 | [`LoopBackend`](agents/surfaces/loop-backend.md) | 単発の操作が完了すると、`takt.Loop` が中断中の計算を再開します。完了を待たずに `Loop.Drain` を呼ぶ場合は、`LoopBackend.Submit` が返すネイティブトークンを記録し、対応する操作の完了を受け取るまで各バッファを保持します。 |
 | [`StreamBackend`](agents/surfaces/stream.md) | 一度の購読で、受け入れた接続や読み取りの結果を繰り返し受け取ります。最後のイベント（`More == false`）でも `HasValue` を確認します。受信結果の `Value.HasBuffer` が真なら、エラー時もバッファのグループと ID が分かります。受け入れたソケットは一つずつ引き渡すか閉じます。 |
 
-コーディングエージェントと作業する場合は、タスク別索引から、選んだ API の所有権の規則と確認項目をたどれます。[タスク別索引](agents/INDEX.md) · [接続ポリシー](docs/policy.md) · [用途別のサンプル](examples/README.md)
+どのリソースを自分のコードで管理し、いつ解放できるかは、[タスク別索引](agents/INDEX.md)から確認できます。[接続ポリシー](docs/policy.md) · [用途別のサンプル](examples/README.md)
 
 ## コールバックからプロトコルへ
 
-受信、送信、クローズを順に行うには、サーバーが受け入れた接続ごとに `kont.Eff` を返す関数を `NewEffHandler` に渡します。その関数で `RecvBind` を使ってデータを受け取り、`SendThen` で書き込みが完了した後のクローズを指定できます。[一回分を送り返して接続を閉じる](examples/effect-protocol/README.md)
+受信したデータを一度だけ送り返して接続を閉じるには、`code.hybscloud.com/kont` をインポートし、最初の TCP エコーサーバーの `serve` の本体を次のコードに置き換えます。
 
-メモリに保存したセンサーの測定値を TCP 経由で検索するサービスを考えます。クライアントは 2 バイトのキーを送って書き込み側を閉じます。3 バイト目があれば要求は無効なので、サーバーは入力の EOF を待ってから検索します。`ByteStream` ではその後も応答を送れます。送信バッファに空きがなくて待った場合は、再試行の時点で送信権限を確かめ直します。
+```go
+echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.SendThen(conn, data, urex.PerformClose(conn))
+	})
+})
+return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
+```
+
+`NewEffHandler` は接続を受け入れるたびに `kont.Eff` を開始します。`RecvBind` で最初のデータを受け取り、`SendThen` でローカルの書き込みが完了してから `PerformClose` による切断に進みます。[一回分を送り返して接続を閉じる](examples/effect-protocol/README.md)
+
+次に、センサーの測定値を問い合わせるクライアントが、TCP で 2 バイトのキーを送って書き込み側を閉じる場合を考えます。3 バイト目があれば要求は無効なので、サーバーは入力の EOF を待ってからメモリ上の測定値を検索します。`ByteStream` ではその後も応答を送れます。バッファの空きを待つ場合は、検索結果を保持し、次の送信時に権限を確認し直します。
 
 | 実現したいこと | API の使い方 |
 |---|---|
@@ -117,7 +131,13 @@ printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 
 キーの長さが誤っている場合や、送信を再試行する前に許可が取り消された場合は、クライアントに応答が届かず EOF になります。[再試行と許可の取り消し](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [takt で計算を進める](examples/runner/README.md)
 
-応答が届かないとき、プレイヤーは別の名前で同じ要求を再送できます。[dispatch](dispatch) はコードとパスを同じアクションに対応付け、[lobby](lobby) は最初の判定結果を返します。この例で[仲間に見えるプレイヤー](examples/testdata/roomview/README.md)が変わるのは、誰かが入室または退室したときだけです。
+## 応答が届かず再試行するとき
+
+サーバーが書き込みを終えても、クライアントに応答が届かないことがあります。[ルームのプロトコル](examples/match/README.md)で、プレイヤーがプール 0 の席を一つ要求し、[lobby](lobby) が `PoolFull` と判定したとします。応答が届かない間に席が一つ空きました。
+
+プレイヤーは最初の要求ではコード `0x2101` を使い、再試行ではパス `/match/fill` を使います。[dispatch](dispatch/example_test.go) ではこの二つを同じアクションの名前として登録できます。どちらか一つでも十分です。
+
+サーバーは再び権限を確認します。権限が有効でも、同じセッションで同じ要求をシーケンス番号 1 のまま再送すれば、元の判定結果 `PoolFull` が返ります。番号 2 で新たに要求すれば、空いた席を取得できます。[視界の例](examples/testdata/roomview/README.md)では、静止したままの二人が同じルームに入ると、互いの姿が見えるようになります。
 
 ## インストール
 

@@ -36,7 +36,7 @@ fmt.Printf("lines=%d\n", lines)
 return err
 ```
 
-`ServeMux` implements `Handler`, so `Apply` can wrap it with `Middleware` that recognizes complete lines. When `he` and `llo\n` arrive in separate reads, the mux receives `hello\n` in one call. It invokes its data callbacks in registration order. The counter advances first, then the echo handler gets the same line, newline included.
+`ServeMux` implements `Handler`, so `Apply` can wrap it with `Middleware` that recognizes complete lines. When `he` and `llo\n` arrive in separate reads, `ServeMux` receives `hello\n` in one call. It invokes its data callbacks in registration order. The counter advances first, then the echo handler gets the same line, newline included.
 
 Send `hello`, a blank line, and `bye`, pressing Enter after each. Once all three echoes arrive, stop the server. It prints `lines=3`. [Counting server](docs/middleware/README.md#count-and-echo-lines) · [Uppercase replies](examples/request-reply/README.md) · [Wire formats](docs/middleware/README.md#matching-the-wire-format)
 
@@ -48,15 +48,18 @@ UDP preserves each datagram’s boundary and sender address, including for an em
 
 The input slice passed to `HandleData` is valid for the duration of the callback. For nonempty TCP writes, `Runtime.Send` copies the bytes it accepts, so you can reuse your own send buffer as soon as the call returns.
 
-| Result | What happens next |
-|---|---|
-| `nil` | The runtime has queued the write or submitted it to the kernel. |
-| `iox.ErrWouldBlock` | The runtime has queued the bytes. `Poll` retries submission while the connection stays open. Sending the same bytes again can duplicate the write. |
-| `ErrSendQueueFull` | The runtime refused the bytes before copying. If they fit within `MaxPendingSendBytes`, retry after `HandleWritten` on this connection and check the result. Split larger payloads. |
+| Call | Result | What to do next |
+|---|---|---|
+| `Runtime.Send` | `nil` | The runtime queued the write or submitted it to the kernel. Track completion in `HandleWritten`. |
+| `Runtime.Send` | `iox.ErrWouldBlock` | The runtime accepted the bytes. Let `Poll` retry submission while the connection stays open. Resending can duplicate the write. |
+| `Runtime.Send` | `ErrSendQueueFull` | The runtime refused the write before copying. If the data fits within `MaxPendingSendBytes`, retry after `HandleWritten` on this connection and check the result. Split larger payloads. |
+| `ByteStream.Borrow` | `iox.ErrWouldBlock` | You have no draft yet. Keep the data and retry the borrow when capacity is available. |
 
 The built-in echo handler reports `ErrSendQueueFull` to `HandleError` and drops that chunk. To retry in your own handler, save a bounded copy before returning from `HandleData`. `HandleWritten` reports a completed local write. If you need to know that the peer processed the message, have it send an acknowledgment.
 
-`Framed.TrySend` takes ownership of a sealed `Record` only on success. On the returned `Receipt`, `Observe` reports `Done` when the local outcome (`Err`) is final. `Written` counts payload bytes and can still increase until `Released`, when the runtime releases the payload blocks. Call `Receipt.Return` once both flags are set. A failed send with `Written == 0` can still have delivered an empty message. [Send receipts](docs/native.md#output) · [What the peer can receive](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
+A sealed `Record` stays yours until `Framed.TrySend` succeeds. On success, call `Observe` on the returned `Receipt`. `Done` means the local result (`Err`) is final. The payload byte count (`Written`) can still grow until the runtime releases the blocks (`Released`). Call `Receipt.Return` once both flags are set.
+
+An empty frame has a header but no payload. Even if a send fails with `Written == 0`, the peer may have received the entire empty message. [Send receipts](docs/native.md#output) · [What the peer can receive](examples/native-framed/README.md#what-the-receiver-can-see-after-a-failed-send)
 
 <a name="design-principles"></a>
 
@@ -71,13 +74,24 @@ In the Proactor model, you submit an operation and handle its completion later. 
 | [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a `takt.Loop` resume a suspended computation when a one-shot operation completes. To use `Loop.Drain` early, record native tokens at `LoopBackend.Submit` and keep each buffer live through its target completion. |
 | [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once for repeated accepts or reads. Check `HasValue` even on the final event (`More == false`). A receive with `Value.HasBuffer` reports the buffer group and ID, even on error. Transfer or close every accepted socket. |
 
-When working with a coding agent, use the task index to find the ownership rules and checks for the API you choose. [Task index](agents/INDEX.md) · [Connection policies](docs/policy.md) · [Examples by task](examples/README.md)
+Use the [task index](agents/INDEX.md) to check which resources your code owns and when it can release them. [Connection policies](docs/policy.md) · [Examples by task](examples/README.md)
 
 ## From a callback to a protocol
 
-To receive, send, and close in order, give `NewEffHandler` a function that returns a `kont.Eff` for each connection the server accepts. Inside it, `RecvBind` gives you the bytes and `SendThen` lets you close after the write completes. [Echo one chunk, then close](examples/effect-protocol/README.md)
+To echo just one chunk and close the connection, import `code.hybscloud.com/kont` and replace the body of `serve` in the original TCP echo server.
 
-In a sensor lookup service, the client sends a two-byte key over TCP and closes its write side. A third byte would invalidate the request, so the server waits for input EOF before looking up the reading in memory. `ByteStream` lets it reply after EOF. If the reply has to wait for a buffer, the server rechecks its send permission when it retries.
+```go
+echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.SendThen(conn, data, urex.PerformClose(conn))
+	})
+})
+return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
+```
+
+`NewEffHandler` starts a `kont.Eff` for each accepted connection. `RecvBind` supplies the first chunk. `SendThen` defers the close described by `PerformClose` until the local write completes. [Echo one chunk, then close](examples/effect-protocol/README.md)
+
+Now suppose a client sends a two-byte sensor key over TCP and closes its write side. A third byte would invalidate the request, so the server waits for input EOF before looking up the reading in memory. `ByteStream` can still send the reply. If the server has to wait for a buffer, it keeps the result and rechecks its send permission on the next attempt.
 
 | What you need to do | How to do it |
 |---|---|
@@ -90,7 +104,7 @@ Pass your dispatcher and the checked suspension to `takt.AdvanceSuspension` on t
 
 ### Run the lookup service
 
-Create a `lookup` directory in your application module and copy the guarded TCP example’s `main.go` and `reply.go` into it. Add the table and function below at package scope in `reply.go`. In `prepareReply`, replace the worker definition with `worker := sess.ExprRecvBind(lookup)`. [Server](examples/guarded-runtime/main.go) · [Protocol](examples/guarded-runtime/reply.go)
+Create a `lookup` directory in your application module and copy the guarded TCP example’s `main.go` and `reply.go` into it. Add the table and function below at package scope in `reply.go`. In `prepareReply`, replace the definition of `worker` with `worker := sess.ExprRecvBind(lookup)`. [Server](examples/guarded-runtime/main.go) · [Protocol](examples/guarded-runtime/reply.go)
 
 ```go
 var readings = map[[2]byte]byte{
@@ -117,7 +131,13 @@ The command sends key `07 35` and prints `00 2a`. The status byte `00` means the
 
 If the key has the wrong length or the send permission is revoked before a retry, the client reads EOF without a reply. [Retry and revocation](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait) · [Running a computation with takt](examples/runner/README.md)
 
-A player who loses a reply can retry the same request under another name. [Dispatch](dispatch) maps a code and a path to one action. The [lobby](lobby) returns the original decision. Only a change of membership updates [what teammates can see](examples/testdata/roomview/README.md) in this example.
+## Retrying a request after a lost reply
+
+In the [room protocol](examples/match/README.md), a player requests a seat in pool 0. The [lobby](lobby) returns `PoolFull`, but the reply never arrives. A seat opens up before the retry.
+
+The first request uses code `0x2101`. The retry uses the path `/match/fill`. With [dispatch](dispatch/example_test.go), you can register both names for one action or use either alone.
+
+The server checks permission again. If the player is still authorized, repeating request 1 in the same session returns the original `PoolFull`. A new request with sequence 2 can take the seat. See [how joining a room changes who can see whom](examples/testdata/roomview/README.md) even when nobody moves.
 
 ## Installation
 
