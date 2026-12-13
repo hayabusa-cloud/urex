@@ -175,26 +175,38 @@ jobs:
             done
           done
           if [[ "$EXPECT_COVERAGE" == true ]]; then
-            run_suite ./coverage.test coverage "-test.coverprofile=$logs/coverage.out"
-            grep -q '^code\.hybscloud\.com/urex/' "$logs/coverage.out"
-            run_suite ./interest-coverage.test interest-coverage "-test.coverprofile=$logs/interest-coverage.out"
-            grep -q '^code\.hybscloud\.com/urex/interest/' "$logs/interest-coverage.out"
-            run_suite ./framed-interest-coverage.test framed-interest-coverage "-test.coverprofile=$logs/framed-interest-coverage.out"
-            grep -q '^code\.hybscloud\.com/urex/interest/framed/' "$logs/framed-interest-coverage.out"
             check_coverage() {
-              local suite=$1 profile="$logs/$1-coverage.out" pkg
+              local suite=$1 profile="$logs/$1.out" pkg
               shift
-              run_suite "./$suite-coverage.test" "$suite-coverage" "-test.coverprofile=$profile"
+              run_suite "./$suite.test" "$suite" "-test.coverprofile=$profile"
               for pkg in "$@"; do
-                awk -v pkg="code.hybscloud.com/urex/$pkg" '
-                  $3 > 0 { sub(/\/[^/]+$/, "", $1); if ($1 == pkg) hit=1 }
-                  END { if (!hit) { print "No executed blocks in " pkg > "/dev/stderr"; exit 1 } }
+                awk -v pkg="$pkg" '
+                  $2 > 0 && $3 > 0 {
+                    sub(/\/[^/]+$/, "", $1)
+                    if ($1 == pkg) { hit=1; exit }
+                  }
+                  END {
+                    if (!hit) {
+                      print "No executed statements for " pkg " in " FILENAME > "/dev/stderr"
+                      exit 1
+                    }
+                  }
                 ' "$profile"
               done
             }
-            packages=(dispatch lobby lobby/bridge examples/match examples/lobbytcp interest/examples/scene)
-            for pkg in "${packages[@]}"; do check_coverage "${pkg##*/}" "$pkg"; done
-            check_coverage roomview "${packages[@]}" lobby/internal/vacancy
+            root=code.hybscloud.com/urex
+            vacancy="$root/lobby/internal/vacancy"
+            check_coverage coverage "$root"
+            check_coverage interest-coverage "$root/interest"
+            check_coverage framed-interest-coverage "$root/interest/framed"
+            check_coverage dispatch-coverage "$root/dispatch"
+            check_coverage lobby-coverage "$root/lobby" "$vacancy"
+            check_coverage bridge-coverage "$root/lobby/bridge" "$vacancy"
+            check_coverage match-coverage "$root/examples/match"
+            check_coverage lobbytcp-coverage "$root/examples/lobbytcp"
+            check_coverage scene-coverage "$root/interest/examples/scene"
+            check_coverage roomview-coverage "$root"/{dispatch,lobby,lobby/bridge} "$vacancy" \
+              "$root"/{examples/match,examples/lobbytcp,interest/examples/scene}
             # A publisher can rerun without rerunning the coverage producer.
             echo "coverage-artifact=$RESULTS_ARTIFACT" >> "$GITHUB_OUTPUT"
           fi
