@@ -26,7 +26,7 @@ jobs:
     uses: ./.github/workflows/build-tests.yml
     with:
       runner: ${{ matrix.target.runner }}
-      artifact: urex-bench-binary-${{ matrix.target.arch }}
+      arch: ${{ matrix.target.arch }}
       benchmarks: true
 
   measure:
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: urex-bench-binary-${{ matrix.target.arch }}
+          name: ${{ needs.build.outputs[matrix.target.arch] }}
           path: ${{ runner.temp }}/urex-bench
       - name: Measure I/O, workflows, TCP read pools and spatial interest
         shell: bash
@@ -218,7 +218,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: urex-benchmarks-${{ matrix.target.arch }}
+          name: urex-benchmarks-${{ matrix.target.arch }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/urex-benchmark-results/
           if-no-files-found: warn
           retention-days: 30
