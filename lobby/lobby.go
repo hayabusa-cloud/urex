@@ -12,6 +12,8 @@ import (
 	"errors"
 	"math"
 	"unsafe"
+
+	"code.hybscloud.com/urex/lobby/internal/vacancy"
 )
 
 // Player is a nonzero authenticated identity, independent of the return path.
@@ -93,19 +95,38 @@ type claim struct {
 	generation uint64
 	children   [2]uint32
 	player     Player
-	seat       Membership
-	last       Request
-	result     Result
+	seat       assignment
+	last       record
 }
 
-// Only this session's next decision or retirement can change its seat.
-// Both also replace the ledger. A refusal never discloses the current seat.
-func (c *claim) decision(s Session) Decision {
-	d := Decision{Session: s, Sequence: c.last.Sequence, Result: c.result, Decided: true}
-	if c.result == OK {
-		d.Membership = c.seat
+// The live seat always belongs to the session addressing this claim.
+type assignment struct {
+	room       Room
+	generation uint64
+	number     uint32
+}
+
+func (a assignment) membership(s Session) Membership {
+	if a.generation == 0 {
+		return Membership{}
 	}
-	return d
+	return Membership{Session: s, Room: a.room, Seat: a.number, Generation: a.generation}
+}
+
+type record struct {
+	sequence uint64
+	op       Operation
+	result   Result
+	arg      argument
+}
+
+// A refused Leave can name any session. Preserve its entire seat identity
+// even when the caller is unseated. Join and Fill use only the room or pool.
+type argument struct {
+	room              Room
+	sessionGeneration uint64
+	seatGeneration    uint64
+	sessionSlot, seat uint32
 }
 
 // Pool reserves Rooms slots, each with Seats places. Pool IDs are zero-based.
@@ -113,16 +134,19 @@ type Pool struct{ Rooms, Seats int }
 
 // Eligible checks an unseated player's candidate room on the owner. The
 // grant covers every available seat in that room. For creation the room
-// is prospective. The predicate must be bounded, pure and non-reentrant.
+// is prospective. Fill checks live rooms in descending occupancy order,
+// then prospective rooms, breaking ties by slot. It stops at the first
+// grant. The predicate must be bounded, pure and non-reentrant.
 type Eligible func(player Player, room Room, creating bool) bool
 
-// Lobby retains the last request and result code per live session.
+// Lobby remembers the last sequence, operation, argument and result code
+// for each live session.
 // Use the pointer returned by New. A copy would share the claims but
 // have its own root for the player index.
 type Lobby struct {
 	claims   []claim
 	players  uint32 // Root of the live player index, slot plus one.
-	pools    [][]room
+	pools    []pool
 	eligible Eligible
 }
 
@@ -137,27 +161,31 @@ func New(sessions int, pools []Pool, eligible Eligible) (*Lobby, error) {
 	}
 	// Count backing bytes before allocating. Each dimension fits in 32 bits,
 	// but the product can overflow even a 64-bit address space.
-	left := math.MaxInt - sessions*int(unsafe.Sizeof(claim{})) - len(pools)*int(unsafe.Sizeof([]room{}))
-	var nrooms, nseats int
+	left := math.MaxInt - sessions*int(unsafe.Sizeof(claim{})) - len(pools)*int(unsafe.Sizeof(pool{}))
+	var nrooms, nwords int
 	for _, p := range pools {
 		if p.Rooms < 1 || p.Seats < 1 || p.Rooms > math.MaxUint32 || p.Seats > math.MaxUint32 {
 			return nil, ErrConfig
 		}
-		perRoom := int(unsafe.Sizeof(room{})) + p.Seats*int(unsafe.Sizeof(place{}))
+		words := vacancy.Words(p.Seats) + p.Seats
+		perRoom := int(unsafe.Sizeof(room{})) + words*int(unsafe.Sizeof(uint64(0)))
 		if p.Rooms > left/perRoom {
 			return nil, ErrConfig
 		}
 		left -= p.Rooms * perRoom
 		nrooms += p.Rooms
-		nseats += p.Rooms * p.Seats
+		nwords += p.Rooms * words
 	}
-	l := &Lobby{claims: make([]claim, sessions), pools: make([][]room, len(pools)), eligible: eligible}
-	rooms, seats := make([]room, nrooms), make([]place, nseats)
-	for i, p := range pools {
-		l.pools[i], rooms = rooms[:p.Rooms:p.Rooms], rooms[p.Rooms:]
-		for j := range l.pools[i] {
-			l.pools[i][j].seats, seats = seats[:p.Seats:p.Seats], seats[p.Seats:]
-		}
+	l := &Lobby{claims: make([]claim, sessions), pools: make([]pool, len(pools)), eligible: eligible}
+	rooms, seats := make([]room, nrooms), make([]uint64, nwords)
+	for i, config := range pools {
+		p := &l.pools[i]
+		words := vacancy.Words(config.Seats)
+		n, m := config.Rooms, config.Rooms*(words+config.Seats)
+		p.rooms, rooms = rooms[:n:n], rooms[n:]
+		p.seats, seats = seats[:m:m], seats[m:]
+		p.capacity, p.layout = uint32(config.Seats), vacancy.New(words)
+		p.first, p.root = 1, p.initial(0, n)
 	}
 	return l, nil
 }
@@ -203,8 +231,8 @@ func (l *Lobby) Retire(s Session) Change {
 		return Change{}
 	}
 	delta := Change{}
-	if c.seat.Generation != 0 {
-		delta = Change{Player: c.player, Before: c.seat}
+	if c.seat.generation != 0 {
+		delta = Change{Player: c.player, Before: c.seat.membership(s)}
 		l.release(c)
 	}
 	l.removePlayer(c)
@@ -214,54 +242,70 @@ func (l *Lobby) Retire(s Session) Change {
 
 // Valid reports whether the operation has exactly its required arguments.
 func (r Request) Valid() bool {
+	_, ok := r.argument()
+	return ok
+}
+
+// Reject unused fields before two requests can compare equal on replay.
+func (r *Request) argument() (a argument, ok bool) {
 	if r.Sequence == 0 {
-		return false
+		return a, false
 	}
-	blank := Request{Sequence: r.Sequence, Op: r.Op}
 	switch r.Op {
 	case Join:
-		if r.Target.Generation == 0 {
-			return false
-		}
-		blank.Target = r.Target
+		a.room = r.Target
+		ok = a.room.Generation != 0 && r.Pool == 0 && r.Seat == (Membership{})
 	case Fill:
-		blank.Pool = r.Pool
+		a.room.Pool = r.Pool
+		ok = r.Target == (Room{}) && r.Seat == (Membership{})
 	case Leave:
-		if r.Seat.Generation == 0 || r.Seat.Room.Generation == 0 || r.Seat.Session.Generation == 0 {
-			return false
-		}
-		blank.Seat = r.Seat
+		a.room = r.Seat.Room
+		a.sessionSlot, a.sessionGeneration = r.Seat.Session.Slot, r.Seat.Session.Generation
+		a.seat, a.seatGeneration = r.Seat.Seat, r.Seat.Generation
+		ok = a.seatGeneration != 0 && a.room.Generation != 0 && a.sessionGeneration != 0 &&
+			r.Pool == 0 && r.Target == (Room{})
 	case Status:
-	default:
-		return false
+		ok = r.Pool == 0 && r.Target == (Room{}) && r.Seat == (Membership{})
 	}
-	return r == blank
+	return a, ok
 }
 
 // Decide applies one authorized request. Exact repetition returns the last
 // answer without changing the roster, even when the original answer was a refusal.
-func (l *Lobby) Decide(s Session, r Request) (Decision, Change) {
-	d := Decision{Session: s, Sequence: r.Sequence}
+func (l *Lobby) Decide(s Session, r Request) (d Decision, change Change) {
+	d.Session, d.Sequence = s, r.Sequence
 	c := l.current(s)
-	switch {
-	case c == nil:
+	if c == nil {
 		d.Result = StaleSession
-	case !r.Valid():
+		return d, change
+	}
+	arg, ok := r.argument()
+	if !ok {
 		d.Result = Invalid
-	case r.Sequence == c.last.Sequence:
-		if r == c.last {
-			return c.decision(s), Change{}
+		return d, change
+	}
+	old := c.seat
+	switch r.Sequence {
+	case c.last.sequence:
+		if r.Op != c.last.op || arg != c.last.arg {
+			d.Result = Mismatch
+			return d, change
 		}
-		d.Result = Mismatch
-	case r.Sequence != c.last.Sequence+1:
-		d.Result = OutOfOrder
+	case c.last.sequence + 1:
+		c.last = record{sequence: r.Sequence, op: r.Op, result: l.apply(s, &r), arg: arg}
 	default:
-		old := c.seat
-		c.last, c.result = r, l.apply(s, r)
-		d = c.decision(s)
+		d.Result = OutOfOrder
+		return d, change
+	}
+
+	// Only this session's next decision or retirement can change its seat.
+	// Both also replace the ledger. A refusal never discloses the current seat.
+	d.Result, d.Decided = c.last.result, true
+	if d.Result == OK {
+		d.Membership = c.seat.membership(s)
 		if old != c.seat {
-			return d, Change{Player: c.player, Before: old, After: c.seat}
+			change = Change{Player: c.player, Before: old.membership(s), After: d.Membership}
 		}
 	}
-	return d, Change{}
+	return d, change
 }

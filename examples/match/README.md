@@ -126,7 +126,12 @@ The [build benchmarks](../../dispatch/benchmark_test.go) measure compilation aft
 From the repository root on a supported Linux host, run
 
 ```sh
-GOWORK=off go test ./lobby -run '^$' -bench '^(BenchmarkDecision|BenchmarkLastGrant)$' -benchmem -cpu=1 -benchtime=200ms -count=10
+GOWORK=off go test ./lobby -run '^Test(PoolLayout|RoomFirst|CandidateTransitions|JoinChangesPreference|LastRoomGeneration|SeatIndex|SeatTreeBounds|ExhaustedSeatInLiveRoom|DecisionAllocs)$' -bench '^Benchmark(Decision|LastGrant|PreferredRoom|LastSeat)$' -benchmem -cpu=1 -benchtime=200ms -count=10 -timeout=120s
 ```
 
-Each [cycle](../../lobby/benchmark_test.go) fills one seat, replays the request and leaves. `Decision` starts with eight empty rooms of four seats. `LastGrant` leaves seat 15 free in each of 64 rooms and admits the player only to the last room. Compare the same workload across builds. The timed loop excludes setup and network delivery.
+Each [cycle](../../lobby/benchmark_test.go) fills one seat, replays the request and leaves. The timed loop excludes setup and network delivery. Compare the same workload across builds.
+
+- `Decision` starts with eight empty rooms of four seats.
+- `LastGrant` leaves seat 15 free in each of 64 rooms. Occupancy ties, so the first 63 rooms refuse before the last one admits the player.
+- `PreferredRoom` gives each of 1, 64 or 4,096 rooms three seats. The last room has two occupants and all others have one. Only the last room admits this player. It comes first in [preference order](../../proofs/README.md#room-decisions), so one eligibility check suffices. Filling and leaving also remove and reinsert the winner in the index.
+- `LastSeat` keeps only the highest seat free in a single room. At 32 seats the [seat index](../../proofs/README.md#room-decisions) reads one word to find it. At 1,024, 32,768 and 32,769 seats it reads two. In the two largest rooms, lower seats can be a level deeper.

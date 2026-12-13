@@ -6,30 +6,44 @@
 
 package lobby
 
-import "math"
+import (
+	"math"
 
-type place struct {
-	generation uint64
-	claim      uint32 // Session slot plus one. Release precedes slot reuse.
+	"code.hybscloud.com/urex/lobby/internal/vacancy"
+)
+
+type pool struct {
+	rooms       []room
+	seats       []uint64 // Per room, fullness words followed by seat generations.
+	capacity    uint32   // Places per room.
+	layout      vacancy.Layout
+	root, first uint32 // Candidate links, slot plus one.
 }
 
 type room struct {
-	seats      []place
 	generation uint64
-	count      int
+	count      uint32
 	exhausted  uint32 // Empty places whose last generation has retired.
-	closed     bool
+	child      [2]uint32
+	next       uint32
+	height     uint8 // Zero outside the candidate tree.
+	open       bool
 }
 
-func (r *room) hasSpace() bool {
-	return r.count+int(r.exhausted) < len(r.seats)
+func (p *pool) places(slot uint32) (full, generations []uint64) {
+	n := int(p.capacity)
+	words := vacancy.Words(n)
+	start := int(slot) * (words + n)
+	mid := start + words
+	end := mid + n
+	return p.seats[start:mid:mid], p.seats[mid:end:end]
 }
 
 func (l *Lobby) find(id Room) *room {
-	if int(id.Pool) >= len(l.pools) || int(id.Slot) >= len(l.pools[id.Pool]) {
+	if int(id.Pool) >= len(l.pools) || int(id.Slot) >= len(l.pools[id.Pool].rooms) {
 		return nil
 	}
-	r := &l.pools[id.Pool][id.Slot]
+	r := &l.pools[id.Pool].rooms[id.Slot]
 	if r.count == 0 || r.generation != id.Generation {
 		return nil
 	}
@@ -42,114 +56,94 @@ func (l *Lobby) SetOpen(id Room, open bool) bool {
 	if r == nil {
 		return false
 	}
-	r.closed = !open
+	if r.open != open {
+		r.open = open
+		l.pools[id.Pool].update(id.Slot, r.count)
+	}
 	return true
 }
 
 func (l *Lobby) release(c *claim) {
 	m := c.seat
-	r := l.find(m.Room)
-	s := &r.seats[m.Seat]
-	s.claim = 0
-	r.count--
-	if s.generation == math.MaxUint64 {
+	p := &l.pools[m.room.Pool]
+	r := &p.rooms[m.room.Slot]
+	if m.generation == math.MaxUint64 {
 		r.exhausted++
+	} else {
+		full, _ := p.places(m.room.Slot)
+		p.layout.At(len(full), int(m.number)).Flip(full)
 	}
-	c.seat = Membership{}
+	p.update(m.room.Slot, r.count-1)
+	c.seat = assignment{}
 }
 
-// The owner has established hasSpace and the grant covers the entire room.
-// Only the chosen room needs a search for its lowest issuable seat.
-func (r *room) install(session Session, id Room) Membership {
-	i := 0
-	for r.seats[i].claim != 0 || r.seats[i].generation == math.MaxUint64 {
-		i++
-	}
-	s := &r.seats[i]
-	s.generation++
-	s.claim = session.Slot + 1
+// A candidate has a real vacancy before any padding in seat order.
+// Padding bits can therefore stay clear even in a full room.
+func (p *pool) install(id Room) assignment {
+	r := &p.rooms[id.Slot]
+	full, generations := p.places(id.Slot)
+	i := p.layout.Rank(len(full), vacancy.Take(full))
+	generations[i]++
 	r.generation = id.Generation
-	r.closed = false
-	r.count++
-	return Membership{session, id, uint32(i), s.generation}
+	r.open = true
+	p.update(id.Slot, r.count+1)
+	return assignment{room: id, number: i, generation: generations[i]}
 }
 
-func (l *Lobby) apply(s Session, q Request) Result {
+func (l *Lobby) apply(s Session, q *Request) Result {
 	c := &l.claims[s.Slot]
 	switch q.Op {
 	case Status:
 		return OK
 	case Leave:
-		if c.seat != q.Seat {
+		if c.seat.membership(s) != q.Seat {
 			return Unavailable
 		}
 		l.release(c)
 		return OK
 	}
-	if c.seat.Generation != 0 {
-		if q.Op == Join && c.seat.Room == q.Target || q.Op == Fill && c.seat.Room.Pool == q.Pool {
+	if c.seat.generation != 0 {
+		if q.Op == Join && c.seat.room == q.Target || q.Op == Fill && c.seat.room.Pool == q.Pool {
 			return OK
 		}
 		return Conflict
 	}
 	if q.Op == Fill {
-		return l.fill(s, q.Pool)
+		return l.fill(c, q.Pool)
 	}
 	r := l.find(q.Target)
-	if r == nil || r.closed || !r.hasSpace() {
+	if r == nil || r.height == 0 {
 		return Unavailable
 	}
 	if l.eligible != nil && !l.eligible(c.player, q.Target, false) {
 		return Ineligible
 	}
-	c.seat = r.install(s, q.Target)
+	c.seat = l.pools[q.Target.Pool].install(q.Target)
 	return OK
 }
 
-// Prefer the fullest eligible room, then the lowest slot. Creation is legal
-// only after every occupied candidate has been considered.
-func (l *Lobby) fill(s Session, pool uint32) Result {
+// The owner indexes vacancies, never grants. Every live candidate has a
+// positive count and precedes every prospective room in the same order.
+func (l *Lobby) fill(c *claim, pool uint32) Result {
 	if int(pool) >= len(l.pools) {
 		return Unavailable
 	}
-	c := &l.claims[s.Slot]
-	rooms := l.pools[pool]
-	best := -1
-	refused := false
-	for i := range rooms {
-		r := &rooms[i]
-		if r.closed || r.count == 0 || !r.hasSpace() || best >= 0 && r.count <= rooms[best].count {
-			continue
-		}
-		if l.eligible != nil && !l.eligible(c.player, Room{pool, uint32(i), r.generation}, false) {
-			refused = true
-			continue
-		}
-		best = i
-		// Every room in this pool has the same capacity. Later ties lose.
-		if r.count == len(r.seats)-1 {
-			break
-		}
+	p := &l.pools[pool]
+	if p.first == 0 {
+		return PoolFull
 	}
-	if best >= 0 {
-		c.seat = rooms[best].install(s, Room{pool, uint32(best), rooms[best].generation})
-		return OK
-	}
-	for i := range rooms {
-		r := &rooms[i]
-		if r.count != 0 || r.generation == math.MaxUint64 || !r.hasSpace() {
-			continue
+	for link := p.first; link != 0; {
+		r := &p.rooms[link-1]
+		id := Room{pool, link - 1, r.generation}
+		creating := r.count == 0
+		if creating {
+			id.Generation++
 		}
-		id := Room{pool, uint32(i), r.generation + 1}
-		if l.eligible != nil && !l.eligible(c.player, id, true) {
-			refused = true
-			continue
+		if l.eligible == nil || l.eligible(c.player, id, creating) {
+			c.seat = p.install(id)
+			return OK
 		}
-		c.seat = r.install(s, id)
-		return OK
+		link = r.next
 	}
-	if refused {
-		return Ineligible
-	}
-	return PoolFull
+	return Ineligible
 }

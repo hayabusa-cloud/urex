@@ -102,6 +102,64 @@ func BenchmarkBridge(b *testing.B) {
 	}
 }
 
+// Resolve a full interval of commands and retirements. Each command uses
+// the reverse slot order. Both layouts must recover the same slot and
+// exchange before any lobby work. Publication is outside this measurement.
+func BenchmarkTicket(b *testing.B) {
+	type direct struct {
+		slot   uint32
+		retire bool
+	}
+	for _, depth := range []int{128, 4096, 32769} {
+		o := Origin{slots: make([]slot, depth), exchanges: make([]exchange, depth), order: newTicketOrder(2 * depth)}
+		wide := make([]direct, 2*depth)
+		for i := range depth {
+			j := depth - 1 - i
+			o.slots[j].pending = credit(i + 1)
+			o.exchanges[i].slot = uint32(j)
+			wide[i] = direct{slot: uint32(j)}
+			wide[depth+i] = direct{slot: uint32(i), retire: true}
+		}
+		for i := range wide {
+			o.order.put(uint64(i), uint64(i))
+		}
+		check := func(pos int, slot uint32, e *exchange) int {
+			if pos < depth {
+				if int(slot) != depth-1-pos || e != &o.exchanges[pos] {
+					panic("wrong exchange")
+				}
+			} else if int(slot) != pos-depth || e != nil {
+				panic("wrong retirement")
+			}
+			if pos+1 == len(wide) {
+				return 0
+			}
+			return pos + 1
+		}
+		name := strconv.Itoa(depth) + "/"
+		b.Run(name+"charge", func(b *testing.B) {
+			b.ReportAllocs()
+			want := 0
+			for n := uint64(0); b.Loop(); n++ {
+				i, e := o.resolve(o.order.get(n))
+				want = check(want, i, e)
+			}
+		})
+		b.Run(name+"slot", func(b *testing.B) {
+			b.ReportAllocs()
+			want := 0
+			for n := uint64(0); b.Loop(); n++ {
+				item := wide[n%uint64(len(wide))]
+				var e *exchange
+				if !item.retire {
+					e = o.exchange(o.slots[item.slot].pending)
+				}
+				want = check(want, item.slot, e)
+			}
+		})
+	}
+}
+
 // Keep all but the last slot occupied across claim and retirement cycles.
 func claimCycle(t testing.TB, slots int) func() {
 	b := owner(t, 1, slots, 1)
@@ -148,5 +206,69 @@ func BenchmarkClaim(b *testing.B) {
 				run()
 			}
 		})
+	}
+}
+
+// Use the same claims, retirement order and acknowledgments in both cases.
+// Only the stop strategy differs. Reopen the fixture after full settlement
+// to keep construction out of the measurement.
+func stopCycle(t testing.TB, slots, open int, stop func(*Origin)) func() {
+	t.Helper()
+	b := owner(t, 1, slots, 1)
+	o := b.Origin(0)
+	return func() {
+		for i := range open {
+			s, err := o.Claim(lobby.Player(i + 1))
+			if err != nil || !b.Step(nil) || !o.Step(take) || o.lookup(s) == nil {
+				t.Fatal("missing grant", i, err)
+			}
+		}
+		stop(o)
+		for range open {
+			if !b.Step(nil) || !o.Step(take) {
+				t.Fatal("missing retirement")
+			}
+		}
+		if !o.sealed || !o.Settled() {
+			t.Fatal("incomplete stop")
+		}
+		o.sealed = false
+	}
+}
+
+func TestStopAllocations(t *testing.T) {
+	first := stopCycle(t, 4097, 3, (*Origin).Stop)
+	reuse := stopCycle(t, 4097, 3, (*Origin).Stop)
+	run := reuse
+	if n := testing.AllocsPerRun(1, func() { run(); run = first }); n != 0 {
+		t.Fatal("first stop", n)
+	}
+	if n := testing.AllocsPerRun(100, reuse); n != 0 {
+		t.Fatal("reused storage", n)
+	}
+}
+
+func BenchmarkStop(b *testing.B) {
+	const slots = 4097
+	scan := func(o *Origin) {
+		o.Seal()
+		for i := range o.slots {
+			o.Retire(o.session(uint32(i)))
+		}
+	}
+	for _, open := range []int{1, slots} {
+		for _, mode := range []string{"batch", "scan"} {
+			b.Run(mode+"/open="+strconv.Itoa(open), func(b *testing.B) {
+				stop := (*Origin).Stop
+				if mode == "scan" {
+					stop = scan
+				}
+				run := stopCycle(b, slots, open, stop)
+				b.ReportAllocs()
+				for b.Loop() {
+					run()
+				}
+			})
+		}
 	}
 }

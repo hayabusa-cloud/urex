@@ -155,8 +155,28 @@ jobs:
           done
           row BenchmarkDecision 10 0 "$report/lobby.txt"
           row BenchmarkLastGrant 10 0 "$report/lobby.txt"
+          for rooms in 1 64 4096; do
+            row "BenchmarkPreferredRoom/rooms=$rooms" 10 0 "$report/lobby.txt"
+          done
+          for seats in 32 1024 32768 32769; do
+            row "BenchmarkLastSeat/seats=$seats" 10 0 "$report/lobby.txt"
+          done
           row BenchmarkBridge 10 0 "$report/bridge.txt"
+          for workload in sparse busy; do
+            for origins in 2 64 4097; do
+              for index in bits scan; do row "BenchmarkOrigins/$workload/$origins/$index" 10 0 "$report/bridge.txt"; done
+            done
+          done
+          for depth in 128 4096 32769; do
+            for index in charge slot; do row "BenchmarkTicket/$depth/$index" 10 0 "$report/bridge.txt"; done
+          done
+          for mode in session all; do
+            for depth in 1 64 4096; do row "BenchmarkWake/$mode/$depth" 10 0 "$report/bridge.txt"; done
+          done
           for slots in 1 4097; do row "BenchmarkClaim/$slots" 10 0 "$report/bridge.txt"; done
+          for mode in batch scan; do
+            for open in 1 4097; do row "BenchmarkStop/$mode/open=$open" 10 0 "$report/bridge.txt"; done
+          done
           row BenchmarkRoomProjection 10 0 "$report/scene.txt"
           for actors in 64 4097; do row "BenchmarkCheckpoint/$actors" 10 0 "$report/scene.txt"; done
           for mode in direct tcp tcp-delayed; do row "BenchmarkRoomRoundTrip/$mode" 10 0 "$report/roomview.txt"; done

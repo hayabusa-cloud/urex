@@ -82,12 +82,11 @@ func checkPromotion(t *testing.T, players []Player, drop Player) {
 				t.Fatal("duplicate or reused generation", drop, p)
 			}
 			got, x := l.Decide(want.Session, q)
-			m := want.Membership
-			place := l.pools[0][0].seats[m.Seat]
-			if got != want || x != (Change{}) || place.claim != m.Session.Slot+1 || place.generation != m.Generation {
-				t.Fatal("changed survivor", drop, p, got, want, x, place)
+			if got != want || x != (Change{}) {
+				t.Fatal("changed survivor", drop, p, got, want, x)
 			}
 		}
+		checkCandidates(t, l, 0)
 	}
 	check()
 	old := live[drop]
