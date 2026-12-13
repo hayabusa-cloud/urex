@@ -8,7 +8,7 @@ package lobby
 
 import "math"
 
-// A pool keeps its candidates in an AVL tree threaded in preference order.
+// A pool keeps its candidates in an AVL tree threaded in default order.
 // Only a change to one room needs the tree. Fill follows first and next.
 // Links are one-based so rotations never move a room or any of its seats.
 

@@ -1,6 +1,6 @@
 # One lobby across two loops
 
-Construct the bridge over a fresh lobby. Give each loop a `Server` with exclusive use of one `bridge.Origin`. The lobby owner calls `Step` until idle, waits on `Ready` and repeats. Drive each server's `Start` and `Poll` on its own goroutine. During idle periods retry within 200 µs. A local driver rechecks blocked output and remote returns even when no packet arrives.
+Construct the bridge over a fresh lobby with your [room selection policy](../match/README.md#choosing-a-room). Give each loop a `Server` with exclusive use of one `bridge.Origin`. The lobby owner calls `Step` until idle, waits on `Ready` and repeats. Drive each server's `Start` and `Poll` on its own goroutine. During idle periods retry within 200 µs. A local driver rechecks blocked output and remote returns even when no packet arrives.
 
 In [bridge.New](../../lobby/bridge/owner.go), choose `slots` for concurrent sessions and `depth` for outstanding claims and commands per loop. A reply waiting for output still uses one credit. Retirement has its own reservation even when all credits are busy.
 

@@ -7,8 +7,10 @@
 package lobby
 
 import (
+	"cmp"
 	"math"
 	"math/bits"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -137,7 +139,12 @@ func TestReplayArguments(t *testing.T) {
 }
 
 func TestSerialPlacement(t *testing.T) {
-	l, err := New(9, []Pool{{3, 3}, {1, 1}}, nil)
+	// An observer alone must leave the default placement order intact.
+	var changes []Change
+	l, err := NewWithPolicy(9, []Pool{{3, 3}, {1, 1}}, func(p Policy) Policy {
+		p.Changed = func(x Change) { changes = append(changes, x) }
+		return p
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +185,14 @@ func TestSerialPlacement(t *testing.T) {
 			if got, delta := l.Decide(id, row.request); got != row.answer || delta != (Change{}) {
 				t.Fatal("replay", id, row, got, delta)
 			}
+		}
+		if expected != (Change{}) {
+			if len(changes) != 1 || changes[0] != expected {
+				t.Fatal("committed change", expected, changes)
+			}
+			changes = changes[:0]
+		} else if len(changes) != 0 {
+			t.Fatal("unexpected change", changes)
 		}
 		for pool := range l.pools {
 			checkCandidates(t, l, pool)
@@ -229,25 +244,48 @@ func TestSerialPlacement(t *testing.T) {
 	do(6, fill, OK, seat(6, 0, 1, 1))
 }
 
-// Populate a three-by-three pool, then retire arbitrary occupants. The oracle
-// ranks individual free places using only the two input masks.
+// Populate a three-by-three pool, then retire arbitrary occupants. Rank
+// individual free places independently of the candidate index and traversal.
 func TestRoomFirst(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkRoomFirst(t, [3]uint64{}) })
+	t.Run("preferLast", func(t *testing.T) { checkRoomFirst(t, [3]uint64{2, 1, 0}) })
+	t.Run("preferFirst", func(t *testing.T) { checkRoomFirst(t, [3]uint64{0, 1, 2}) })
+	t.Run("ties", func(t *testing.T) { checkRoomFirst(t, [3]uint64{math.MaxUint64, 1, 1}) })
+}
+
+func checkRoomFirst(t *testing.T, costs [3]uint64) {
 	q := Request{Sequence: 1, Op: Fill}
 	const full = 1<<9 - 1
 	for occupied := 0; occupied <= full; occupied++ {
+		count := func(slot uint32) int { return bits.OnesCount(uint(occupied >> (3 * slot) & 7)) }
 		for grants := range 1 << 3 {
 			var checks []Room
-			l, err := New(10, []Pool{{3, 3}}, func(p Player, r Room, creating bool) bool {
+			var ranked []Candidate
+			allow := func(p Player, id Room, creating bool) bool {
 				if p != 10 {
 					return true
 				}
-				empty := occupied>>(3*r.Slot)&7 == 0
-				if creating != empty {
-					t.Fatal("wrong creation flag", r, occupied)
+				if creating != (count(id.Slot) == 0) {
+					t.Fatal("wrong creation flag", id, occupied)
 				}
-				checks = append(checks, r)
-				return grants&(1<<r.Slot) != 0
-			})
+				checks = append(checks, id)
+				return grants&(1<<id.Slot) != 0
+			}
+			var l *Lobby
+			var err error
+			if costs == [3]uint64{} {
+				l, err = New(10, []Pool{{3, 3}}, allow)
+			} else {
+				granted := Require(func(c Candidate) bool { return allow(c.Player, c.Room, c.Occupied == 0) })
+				price := Prefer(func(c Candidate) uint64 {
+					if c.Player != 10 {
+						return 0
+					}
+					ranked = append(ranked, c)
+					return costs[c.Room.Slot]
+				})
+				l, err = NewWithPolicy(10, []Pool{{3, 3}}, granted, price)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -269,7 +307,6 @@ func TestRoomFirst(t *testing.T) {
 			if occupied != full {
 				want.Result = Ineligible
 			}
-			best := -1
 			for k := range 9 {
 				if occupied&(1<<k) != 0 {
 					continue
@@ -278,21 +315,28 @@ func TestRoomFirst(t *testing.T) {
 				if x := l.Retire(old); x.Player != Player(k+1) || x.Before.Session != old {
 					t.Fatal(k, x)
 				}
-				room := k / 3
-				score := bits.OnesCount(uint(occupied >> (3 * room) & 7))
-				if grants&(1<<room) == 0 || score <= best {
+				slot := uint32(k / 3)
+				if grants&(1<<slot) == 0 {
 					continue
 				}
-				best = score
-				id := Room{0, uint32(room), 1}
-				if score == 0 {
+				id := Room{0, slot, 1}
+				if count(slot) == 0 {
 					id.Generation++
+				}
+				// Here only prospective rooms have generation two. The
+				// scan already breaks ties by ascending room and seat.
+				if best := want.Membership.Room; want.Result == OK && cmp.Or(
+					cmp.Compare(id.Generation, best.Generation),
+					cmp.Compare(costs[slot], costs[best.Slot]),
+					cmp.Compare(count(best.Slot), count(slot)),
+				) >= 0 {
+					continue
 				}
 				want.Result = OK
 				want.Membership = Membership{s, id, uint32(k % 3), 2}
 			}
 			var delta Change
-			if best >= 0 {
+			if want.Result == OK {
 				delta = Change{Player: 10, After: want.Membership}
 			}
 			if got, x := l.Decide(s, q); got != want || x != delta {
@@ -301,29 +345,39 @@ func TestRoomFirst(t *testing.T) {
 			if again, x := l.Decide(s, q); again != want || x != (Change{}) {
 				t.Fatal("replay", again, x)
 			}
-			// A replay contributes no checks. Every refusal before the
-			// winner is necessary and nothing past that point is needed.
-		prefix:
-			for count := 2; count >= 0; count-- {
-				for slot := range 3 {
-					if bits.OnesCount(uint(occupied>>(3*slot)&7)) != count {
+			// Build the independent order of rooms that can compete.
+			var order []Room
+			for n := 2; n >= 0; n-- {
+				if n == 0 && want.Membership.Room.Generation == 1 {
+					break
+				}
+				for slot := range uint32(3) {
+					if count(slot) != n {
 						continue
 					}
-					id := Room{0, uint32(slot), 1}
-					if count == 0 {
+					id := Room{0, slot, 1}
+					if n == 0 {
 						id.Generation++
 					}
-					if len(checks) == 0 || checks[0] != id {
-						t.Fatal("expected grant check", id, "remaining", checks)
-					}
-					checks = checks[1:]
-					if grants&(1<<slot) != 0 {
-						break prefix
-					}
+					order = append(order, id)
 				}
 			}
-			if len(checks) != 0 {
-				t.Fatal("extra checks", checks)
+			var prices []Candidate
+			for i, id := range order {
+				if grants&(1<<id.Slot) == 0 {
+					continue
+				}
+				if costs != [3]uint64{} && (len(prices) != 0 || i+1 < len(order)) {
+					n := uint32(count(id.Slot))
+					prices = append(prices, Candidate{10, id, n, 3 - n})
+				}
+				if costs[id.Slot] == 0 {
+					order = order[:i+1]
+					break
+				}
+			}
+			if !slices.Equal(checks, order) || !slices.Equal(ranked, prices) {
+				t.Fatalf("checks %v, prices %v, want %v, %v", checks, ranked, order, prices)
 			}
 		}
 	}
@@ -431,7 +485,11 @@ func TestSeatTreeBounds(t *testing.T) {
 }
 
 func TestExhaustedSeatInLiveRoom(t *testing.T) {
-	l, _ := New(2, []Pool{{1, 3}}, nil)
+	var candidate Candidate
+	l, _ := NewWithPolicy(2, []Pool{{1, 3}}, Require(func(c Candidate) bool {
+		candidate = c
+		return true
+	}))
 	a, b := Session{0, 1}, Session{1, 1}
 	l.Claim(a, 1)
 	l.Claim(b, 2)
@@ -464,6 +522,14 @@ func TestExhaustedSeatInLiveRoom(t *testing.T) {
 	}
 	if x := l.Retire(next); x.Before != want || p.first == 0 || r.exhausted != 1 {
 		t.Fatal(x, r)
+	}
+	next.Generation++
+	if l.Claim(next, 4) != OK {
+		t.Fatal("reclaim")
+	}
+	d, _ = l.Decide(next, fill)
+	if candidate != (Candidate{4, room, 1, 1}) || d.Membership.Seat != 2 {
+		t.Fatal(candidate, d)
 	}
 }
 

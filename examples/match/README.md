@@ -28,6 +28,33 @@ routes.Action(fill, dispatch.Code(0x2101), dispatch.Path("/match/fill"))
 
 One `Action` call gives all its names the same guard and middleware instances. Separate calls build separate chains, even with the same handler. [Move once by either name](../../dispatch/example_test.go)
 
+## Choosing a room
+
+`lobby.New` fills the fullest eligible open room first. To prefer the least occupied room instead, install [placement middleware](../../lobby/policy.go) when you create the lobby.
+
+```go
+quiet := lobby.Prefer(func(c lobby.Candidate) uint64 { return uint64(c.Occupied) })
+l, err := lobby.NewWithPolicy(5, []lobby.Pool{{Rooms: 3, Seats: 3}}, quiet)
+```
+
+Use `Require` to filter candidates for an unseated player. `Join` checks just the requested room. `Fill` ranks eligible live rooms and considers creation only if none grants admission. The lowest total cost wins. Ties favor higher occupancy, then the lower slot. The lobby assigns the lowest available seat.
+
+Install cheap preferences first. Suppose the best room costs 10 and another room already costs 10 before a latency lookup. Later costs can only increase that total, so `Fill` skips the lookup. If the first grant has no possible competitor, `Fill` skips all its costs. Put mandatory checks in `Require`.
+
+If the policy asks one fixed question, use `RequireOp` or `PreferOp`. In the [latency example](../../lobby/example_test.go), `PreferOp` selects the first handler for `latency` at setup. Each time a room needs a price, that handler reads the room's round-trip time in microseconds from an application snapshot. Keep the snapshot stable during a decision.
+
+Use `RequireEffects` or `PreferEffects` when the operation varies or one reply determines the next question. In the [invitation example](../../lobby/example_test.go), a `kont.Expr[bool]` asks how many players are seated, then asks for an invitation only if someone is already seated. `History` answers from a `tempo` residual local to this lobby. `Handle` receives a `cove.View` pairing the candidate with the invitation query. If your application already builds a `kont.Eff[bool]`, call `kont.Reify` inside the check to capture a fresh continuation for each candidate.
+
+An unanswered requirement denies the candidate. An unanswered preference contributes `math.MaxUint64`, so a room can still win when all prices are unknown.
+
+Handlers are shallow. Each expression starts with its own clause list. Each operation searches forward from where the previous one was answered. Asking twice needs two matching clauses. Every committed roster change advances history, even if the expression was skipped. Retirement releases a seat and replay skips placement entirely.
+
+Run the [examples](../../lobby/example_test.go) and [handler tests](../../lobby/policy_test.go) from the repository root on a supported Linux host.
+
+```sh
+GOWORK=off go test -timeout 120s ./lobby -run '^(Example(Policy|RequireEffects|PreferOp)|Test(PolicyOrder|PolicyHistory|BoundOperation|BoundHistory|ShallowPolicy|PreferenceCeiling|PreferEffects|PolicyUnits))$'
+```
+
 ## Retry under another name
 
 Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a `cove` requirement. The [TCP example](../lobbytcp/server.go) passes the session and looks up permission only after the message and its exact name are valid.
@@ -126,12 +153,13 @@ The [build benchmarks](../../dispatch/benchmark_test.go) measure compilation aft
 From the repository root on a supported Linux host, run
 
 ```sh
-GOWORK=off go test ./lobby -run '^Test(PoolLayout|RoomFirst|CandidateTransitions|JoinChangesPreference|LastRoomGeneration|SeatIndex|SeatTreeBounds|ExhaustedSeatInLiveRoom|DecisionAllocs)$' -bench '^Benchmark(Decision|LastGrant|PreferredRoom|LastSeat)$' -benchmem -cpu=1 -benchtime=200ms -count=10 -timeout=120s
+GOWORK=off go test ./lobby -run '^Test(PoolLayout|RoomFirst|CandidateTransitions|JoinChangesPreference|LastRoomGeneration|SeatIndex|SeatTreeBounds|ExhaustedSeatInLiveRoom|PolicyJoin|DecisionAllocs)$' -bench '^Benchmark(Decision|LastGrant|Policy|PreferredRoom|LastSeat)$' -benchmem -cpu=1 -benchtime=200ms -count=10 -timeout=120s
 ```
 
 Each [cycle](../../lobby/benchmark_test.go) fills one seat, replays the request and leaves. The timed loop excludes setup and network delivery. Compare the same workload across builds.
 
 - `Decision` starts with eight empty rooms of four seats.
 - `LastGrant` leaves seat 15 free in each of 64 rooms. Occupancy ties, so the first 63 rooms refuse before the last one admits the player.
+- `Policy` checks 64 prospective rooms. Only the first and last need the second price. The last wins. Compare plain functions (`direct`), prepared `kont` expressions (`effect`) and the same operations bound at setup (`bound`). The `ms` prices of 2 and 1 represent the same delays as `us` prices of 2,000 and 1,000. Passing large integers through `kont.Resumed` can allocate. Binding keeps the reply typed. Compare `B/op` and `allocs/op` as well as time.
 - `PreferredRoom` gives each of 1, 64 or 4,096 rooms three seats. The last room has two occupants and all others have one. Only the last room admits this player. It comes first in [preference order](../../proofs/README.md#room-decisions), so one eligibility check suffices. Filling and leaving also remove and reinsert the winner in the index.
 - `LastSeat` keeps only the highest seat free in a single room. At 32 seats the [seat index](../../proofs/README.md#room-decisions) reads one word to find it. At 1,024, 32,768 and 32,769 seats it reads two. In the two largest rooms, lower seats can be a level deeper.

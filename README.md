@@ -139,6 +139,8 @@ The first request uses code `0x2101`. The retry uses the path `/match/fill`. Wit
 
 The server checks permission again. If the player is still authorized, repeating request 1 in the same session returns the original `PoolFull`. A new request with sequence 2 can take the seat. See [how joining a room changes who can see whom](examples/testdata/roomview/README.md) even when nobody moves.
 
+With [lobby.NewWithPolicy](lobby/example_test.go), you can favor the least occupied open room or require an invitation while any player is seated.
+
 ## Installation
 
 ```sh
