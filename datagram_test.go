@@ -11,6 +11,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -378,6 +379,49 @@ func TestDatagramsAddressedEmptyTruncatedAndRetained(t *testing.T) {
 			p.Close()
 			pollLifetimeUntil(t, rt, p.Retired)
 		})
+	}
+}
+
+func TestDatagramsCloseBeforeFirstPoll(t *testing.T) {
+	var notified []urex.PacketReceipt
+	rt, p, peer, _ := packetFixture(t, "udp4", urex.DatagramOptions{
+		Records:   2,
+		OnReceipt: func(r urex.PacketReceipt) { notified = append(notified, r) },
+	})
+	var queued [2]urex.PacketReceipt
+	for i := range queued {
+		r, err := p.TrySend(sealPacket(t, p, peer, []byte{byte(i)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		queued[i] = r
+	}
+	p.Close()
+	for range queued {
+		if len(notified) == len(queued) {
+			break
+		}
+		if err := rt.Poll(); err != nil {
+			t.Fatalf("draining queued packets: %v", err)
+		}
+	}
+	if !slices.Equal(notified, queued[:]) {
+		t.Fatalf("receipt order = %v, want %v", notified, queued)
+	}
+	for i, r := range queued {
+		s, ok := r.Observe()
+		if !ok || !s.Done || !s.Released || s.Err != urex.ErrClosed || s.Written != 0 || !s.ObservedAt.IsZero() {
+			t.Fatalf("unsubmitted packet %d: %+v, valid = %v", i, s, ok)
+		}
+		if p.Retired() {
+			t.Fatalf("retired before return of receipt %d", i)
+		}
+		if err := r.Return(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !p.Retired() {
+		t.Fatal("host still live after both receipts returned")
 	}
 }
 

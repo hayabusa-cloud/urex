@@ -64,6 +64,13 @@ func TestPacketAttemptPublicationRecoveryAndIdentity(t *testing.T) {
 				if !s.Done || s.Err != nil || s.TargetErr != nil || s.Written != len(data) || s.ObservedAt.Before(s.PublishedAt) {
 					t.Fatalf("target: %+v", s)
 				}
+				before := notified
+				if err := a.Cancel(); err != nil {
+					t.Fatalf("cancel after release: %v", err)
+				}
+				if got, ok := a.Observe(); !ok || got != s || notified != before {
+					t.Fatalf("late cancel changed result or notified again: %+v, notifications = %d", got, notified)
+				}
 				recovered, err := a.Recover()
 				if err != nil {
 					t.Fatal(err)
@@ -78,6 +85,9 @@ func TestPacketAttemptPublicationRecoveryAndIdentity(t *testing.T) {
 				pollLifetimeUntil(t, rt, func() bool { s, _ = b.Observe(); return s.Released })
 				if s.TargetErr != nil || s.Written != len(data) {
 					t.Fatalf("retry: %+v", s)
+				}
+				if _, err := a.Recover(); err != urex.ErrClosed {
+					t.Fatalf("stale recovery after slot reuse = %v, want ErrClosed", err)
 				}
 				if err := b.Return(); err != nil || b.Return() != urex.ErrClosed {
 					t.Fatalf("return: %v", err)

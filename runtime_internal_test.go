@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -418,6 +419,82 @@ func TestRuntimePollReportsRetryProgress(t *testing.T) {
 			t.Fatalf("route-arm retry = calls:%d pending:%d, want 1 and 0", calls, len(rt.pendingRecv))
 		}
 	})
+}
+
+func TestRuntimePollRetiresFailedRetries(t *testing.T) {
+	// No CQEs. The only possible progress is retirement of the deferred work.
+	// Negative descriptors keep the close paths independent of live sockets.
+	const conn = Conn(-1)
+	const listener = Listener(-1)
+	for _, op := range []string{"send", "connect", "recv", "accept", "timer"} {
+		t.Run(op, func(t *testing.T) {
+			h := &runtimeCloseHandler{}
+			rt := &Runtime{ctx: t.Context(), backend: &Backend{}, handler: h}
+			var wantDisconnects []Conn
+			var wantCloses []int32
+			if op == "send" || op == "connect" || op == "recv" {
+				rt.opts = RuntimeOptions{MaxPendingSends: 1, MaxPendingSendBytes: 8}
+				rt.connBufs = make(map[Conn][]byte)
+				rt.closing = make(map[Conn]struct{})
+				rt.openConn(conn)
+				wantDisconnects = []Conn{conn}
+				wantCloses = []int32{int32(conn)}
+			}
+
+			calls := 0
+			var result error = ErrWouldBlock
+			start := func() error {
+				calls++
+				return result
+			}
+			switch op {
+			case "send":
+				rt.sendStarter = func(Conn) error { return start() }
+				if err := rt.Send(conn, []byte("payload")); err != ErrWouldBlock {
+					t.Fatalf("Send = %v, want ErrWouldBlock", err)
+				}
+			case "connect":
+				rt.pendingConnectAddrs = map[Conn]*net.TCPAddr{conn: {IP: net.IPv4(127, 0, 0, 1), Port: 80}}
+				rt.connectStarter = func(Conn) error { return start() }
+				rt.handleConnectWouldBlock(rt.ctx, conn)
+			case "recv":
+				rt.recvStarter = func(Conn) error { return start() }
+				rt.handleRecvArmError(rt.ctx, conn, rt.startRecv(conn))
+			case "accept":
+				rt.listeners = map[Listener]struct{}{listener: {}}
+				rt.acceptStarter = func(Listener) error { return start() }
+				rt.rearmAccept(rt.ctx, listener)
+			case "timer":
+				entry := &timerEntry{id: 1}
+				rt.timers = &timerState{timers: map[int]*timerEntry{entry.id: entry}}
+				rt.timerReadStarter = func(*timerEntry) error { return start() }
+				rt.handleTimerReadArmError(rt.ctx, entry, rt.submitTimerRead(entry))
+			}
+
+			if calls != 1 {
+				t.Fatalf("initial submissions = %d, want 1", calls)
+			}
+			if err := rt.Poll(); err != ErrWouldBlock || calls != 2 || len(h.errors) != 0 {
+				t.Fatalf("blocked retry: Poll = %v, submissions = %d, errors = %v", err, calls, h.errors)
+			}
+			if len(h.disconnected) != 0 || len(h.closed) != 0 {
+				t.Fatalf("blocked retry: disconnects = %v, closes = %v", h.disconnected, h.closed)
+			}
+			result = errors.New("retry failed")
+			if err := rt.Poll(); err != nil || calls != 3 || !rt.shutdownReady() {
+				t.Fatalf("failed retry: Poll = %v, submissions = %d, world = %+v", err, calls, rt.snapshotWorld())
+			}
+			if !slices.Equal(h.errors, []error{result}) {
+				t.Fatalf("errors = %v, want one retry failure", h.errors)
+			}
+			if !slices.Equal(h.disconnected, wantDisconnects) || !slices.Equal(h.closed, wantCloses) {
+				t.Fatalf("disconnects = %v, closes = %v", h.disconnected, h.closed)
+			}
+			if err := rt.Poll(); err != ErrWouldBlock || calls != 3 || len(h.errors) != 1 {
+				t.Fatalf("after retirement: Poll = %v, submissions = %d, errors = %v", err, calls, h.errors)
+			}
+		})
+	}
 }
 
 func TestRuntimeStartBindsContextOnce(t *testing.T) {
