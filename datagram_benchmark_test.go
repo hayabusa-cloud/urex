@@ -22,8 +22,73 @@ type packetWireHarness struct {
 	host     *Datagrams
 	peer     *sock.UDPConn
 	out, in  packetBuffer
+	pending  Packet
 	finished int
 	err      error
+}
+
+// Arm one wait per offer. The owner checks capacity after this callback,
+// whether the packet stayed with the producer or moved to a live target.
+func (h *packetWireHarness) submit(r Packet) {
+	w, err := h.host.WaitWritable(PacketWaitSubmit)
+	if err == nil {
+		_, err = h.host.TrySubmit(r)
+		switch err {
+		case nil:
+			return
+		case ErrWouldBlock:
+			h.pending = r
+			return
+		}
+		_ = w.Cancel()
+	}
+	_ = r.Return()
+	h.err = err
+}
+
+func (h *packetWireHarness) writable(_ PacketWait, err error) {
+	if err != nil {
+		h.err = err
+	}
+	if h.pending == (Packet{}) {
+		return
+	}
+	r := h.pending
+	h.pending = Packet{}
+	if h.err != nil {
+		_ = r.Return()
+		return
+	}
+	h.submit(r)
+}
+
+func (h *packetWireHarness) attempt(a PacketAttempt) {
+	result, ok := a.Observe()
+	if !ok {
+		h.err = ErrClosed
+		return
+	}
+	if !result.Released {
+		return
+	}
+	r, err := a.Recover()
+	if err != nil {
+		_ = a.Return()
+		h.err = err
+		return
+	}
+	// Only retry a whole unsent datagram on the offer's existing wait.
+	if result.Written == 0 && (result.Err == ErrWouldBlock || result.Err == zcall.Errno(zcall.EINTR)) {
+		h.pending = r
+		return
+	}
+	if err := r.Return(); err != nil {
+		h.err = err
+	} else if result.Err != nil {
+		h.err = result.Err
+	} else {
+		h.finished++
+	}
 }
 
 func newPacketWireHarness(t testing.TB, attempts bool) *packetWireHarness {
@@ -40,14 +105,12 @@ func newPacketWireHarness(t testing.TB, attempts bool) *packetWireHarness {
 			copy(d.Bytes(), v.Bytes())
 			r, err := d.Commit(len(v.Bytes()), v.Info().DatagramPath)
 			if err != nil {
+				_ = d.Abort()
 				h.err = err
 				return
 			}
 			if attempts {
-				_, h.err = p.TrySubmit(r)
-				if h.err == nil {
-					_, h.err = p.WaitWritable(PacketWaitSubmit)
-				}
+				h.submit(r)
 			} else {
 				_, h.err = p.TrySend(r)
 			}
@@ -55,25 +118,8 @@ func newPacketWireHarness(t testing.TB, attempts bool) *packetWireHarness {
 		OnError: func(err error) { h.err = err },
 	}
 	if attempts {
-		o.OnWritable = func(_ PacketWait, err error) {
-			if err != nil {
-				h.err = err
-			}
-		}
-		o.OnAttempt = func(a PacketAttempt) {
-			result, _ := a.Observe()
-			if result.TargetErr != nil {
-				h.err = result.TargetErr
-				return
-			}
-			r, err := a.Recover()
-			if err != nil {
-				h.err = err
-				return
-			}
-			h.err = r.Return()
-			h.finished++
-		}
+		o.OnWritable = h.writable
+		o.OnAttempt = h.attempt
 	} else {
 		o.OnReceipt = func(r PacketReceipt) {
 			result, _ := r.Observe()
@@ -129,7 +175,7 @@ func (h *packetWireHarness) cycle() {
 		panic("packet peer send")
 	}
 	received := false
-	for !received || h.finished != goal {
+	for !received || h.finished != goal || h.host.waitKind != 0 {
 		if err := h.rt.Poll(); err != nil && err != ErrWouldBlock {
 			panic(err)
 		}
