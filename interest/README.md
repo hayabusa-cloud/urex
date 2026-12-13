@@ -34,7 +34,11 @@ An entity visible at two consecutive checkpoints keeps its key and observation, 
 
 The [sender](projection.go) links each observation to its spatial row. If the first entity loses eligibility, capture can still read every remaining observation directly even though the visible positions shift. An entity that leaves the region can recover its observation on reentry before the next cut. Spatial changes compare full IDs in hash buckets, so their cost depends on collisions. A key search visits at most 65 rows.
 
-When the same entities remain visible in the same order, the sender visits only the changed values after capture. A different order or membership requires a pass over the old rows for departures and another over the new rows to rebuild the key index and links. Neither case needs a table copy at the checkpoint.
+The sender keeps the longest common prefix of visible entity IDs in order. After capture it checks the old suffix for departures, offers updates in the prefix, then visits the new suffix in order. A checkpoint needs no table copy.
+
+Parents precede children in the key index. The first old row in each branch outside the prefix walks the retained tree to detach that branch. Its descendants can skip the walk because each parent marks its children before their visits. With no common prefix the sender drops the root directly.
+
+For a ready successor with spatial changes already applied and every offer accepted in full, count one `Step` for acquisition, one per spatial member, one per row in each suffix, one per prefix update and one for the checkpoint. If the last of 4,096 members loses eligibility and all others stay visible and unchanged, that takes 4,099 calls.
 
 Even an unchanged view requires a value check for every spatial member. Check permission for the whole target view on each checkpoint attempt, including the entities that needed no update. [Ordered updates](projection_test.go) · [Carried permissions](examples/scene/source_test.go)
 
@@ -48,7 +52,11 @@ Applying the reset clears the receiver's view. The next baseline may repeat the 
 
 ## Measuring checkpoints
 
-The sender benchmarks measure complete cuts. An unchanged view of 1, 64 or 4,096 entities produces only a checkpoint. With 8, 64 or 4,096 entities in the region, `shift` removes and restores the first visible entity and `replace` alternates between two disjoint halves. The receiver benchmarks cover two workloads. One keeps a single entity visible and compares a checkpoint alone with a one-byte update followed by a checkpoint. The other fills every slot, reads and removes the oldest key, replaces it in two parts and checks the old loan before publication. All exclude construction and baseline publication.
+The sender benchmarks measure complete cuts. An unchanged view of 1, 64 or 4,096 entities produces only a checkpoint. The churn cases keep 8, 64 or 4,096 entities in the region. For a region of size `n`, `shift`, `middle` and `tail` toggle eligibility at positions 0, `n/2` and `n−1`. Each makes one edit per cut. `replace` alternates between two disjoint halves.
+
+The `cluster` case gives all keys 16 shared low bits and toggles the entity at position `min(16, n/2)`. All old suffix keys then pass through the same edge of the retained tree. Compare revisions within each workload. The `middle` and `cluster` cases differ in key layout and, for larger views, in the toggle position.
+
+The receiver benchmarks cover two workloads. One keeps a single entity visible and compares a checkpoint alone with a one-byte update followed by a checkpoint. The other fills every slot, reads and removes the oldest key, replaces it in two parts and checks the old loan before publication. All exclude construction and baseline publication.
 
 ```sh
 GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|SenderChurn|ReceiverCheckpoint|ReceiverTurnover)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s

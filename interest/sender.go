@@ -33,12 +33,12 @@ const (
 type Sender struct {
 	source              Source
 	recovering, stopped bool
+	pinned, diverged    bool
+	phase               phase
 	failure             error
 
 	watch              locus.Subscription
 	cut, last          Cut
-	pinned, rebuild    bool
-	phase              phase
 	through            locus.Version
 	group              locus.Version // Spatial version of the last applied change.
 	rows               []locus.Change
@@ -47,9 +47,9 @@ type Sender struct {
 	buckets            []bucket
 	inside             []resident
 	prev               []member
-	next               []projected
+	next               []projected // Prefix updates followed by the full new suffix.
 	names              int
-	visits             int // Scheduled value visits, indexed by cursor.
+	prefix             int // Common visible IDs in order, frozen at the first mismatch.
 	generation, serial uint64
 	cursor             int
 }
@@ -105,7 +105,7 @@ func (s *Sender) discard() error {
 	for i := range s.prev {
 		s.bucket(s.prev[i].id).away = 0
 	}
-	s.names, s.visits, s.rebuild = 0, 0, false
+	s.names, s.prefix, s.diverged = 0, 0, false
 	clear(s.inside)
 	clear(s.prev)
 	s.inside, s.prev = s.inside[:0], s.prev[:0]
@@ -191,21 +191,27 @@ func (s *Sender) capture(slot int) error {
 		return ErrSequence
 	}
 	m := projected{slot: slot, name: name{key: v.Key}, version: v.Version}
-	i := 0
 	if r.link < 0 {
-		i = -r.link
+		i := -r.link
 		old := &s.prev[i-1]
 		if old.key != v.Key || old.observation == 0 {
 			return ErrSequence
 		}
-		m.observation = old.observation
-		if i != len(s.next)+1 {
-			// Release this position before another binding can occupy it.
-			r.link = old.link
-			old.observation = 0
-		}
 		if old.version != v.Version {
 			m.kind = Update
+		}
+		m.observation = old.observation
+		if !s.diverged && i == s.prefix+1 {
+			s.prefix = i
+			if m.kind == 0 {
+				return nil
+			}
+		} else {
+			// Detach every suffix survivor, even one back at its old
+			// position. Its observation travels with the projected row.
+			s.diverged = true
+			r.link = old.link
+			old.observation = 0
 		}
 	} else {
 		// A fresh entity cannot take any previous key or a key
@@ -218,6 +224,7 @@ func (s *Sender) capture(slot int) error {
 			return ErrLimit
 		}
 		*p = -(len(s.next) + 1)
+		s.diverged = true
 		s.serial++
 		m.kind, m.observation = Enter, s.serial
 	}
@@ -227,14 +234,6 @@ func (s *Sender) capture(slot int) error {
 	// At most one eligible value per member of a completed spatial cut.
 	s.next = s.next[:len(s.next)+1]
 	s.next[len(s.next)-1] = m
-	if i != len(s.next) {
-		s.rebuild = true
-	} else if !s.rebuild && m.kind == Update {
-		// Every row so far is a survivor. Its name is indexed in prev,
-		// leaving the new rows' tree links free for the update positions.
-		s.next[s.visits].child[0] = i - 1
-		s.visits++
-	}
 	return nil
 }
 
@@ -360,16 +359,15 @@ func (s *Sender) advance(admit func(Offer) error) error {
 			s.cursor++
 			return s.capture(slot)
 		}
-		if s.rebuild || len(s.next) != len(s.prev) {
-			s.names, s.visits, s.rebuild = 0, len(s.next), true
+		if s.prefix == 0 {
+			s.names = 0
 		}
-		s.cursor, s.phase = 0, removals
+		s.cursor, s.phase = s.prefix, removals
 		fallthrough
 	case removals:
-		if s.rebuild && s.cursor < len(s.prev) {
+		if s.cursor < len(s.prev) {
 			m := &s.prev[s.cursor]
-			same := s.cursor < len(s.next) && s.next[s.cursor].observation == m.observation
-			if m.observation != 0 && !same {
+			if m.observation != 0 {
 				if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
 					return s.incompleteOffer(Leave, err)
 				}
@@ -377,24 +375,25 @@ func (s *Sender) advance(admit func(Offer) error) error {
 				// this chain until the next spatial pass.
 				s.bucket(m.id).away = 0
 			}
-			if !same {
-				*m = member{}
+			if s.prefix != 0 {
+				// Only the branch root walks the prefix. Every row
+				// passes the mark to its children, even a marked row.
+				if m.link >= 0 {
+					*s.suffixLink(m.key, s.prefix) = 0
+				}
+				s.markDetached(m.child[0])
+				s.markDetached(m.child[1])
 			}
+			*m = member{}
 			s.cursor++
 			return nil
 		}
-		if s.rebuild {
-			s.prev = s.prev[:len(s.next)]
-		}
+		s.prev = s.prev[:s.prefix]
 		s.cursor, s.phase = 0, values
 		fallthrough
 	case values:
-		if s.cursor < s.visits {
-			i := s.cursor
-			if !s.rebuild {
-				i = s.next[i].child[0]
-			}
-			m := &s.next[i]
+		if s.cursor < len(s.next) {
+			m := &s.next[s.cursor]
 			if m.kind != 0 {
 				event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
 				if err := admit(Offer{Event: event, Entity: s.inside[m.slot].id, Spatial: s.cut.Spatial}); err != nil {
@@ -402,7 +401,7 @@ func (s *Sender) advance(admit func(Offer) error) error {
 				}
 				m.data = nil
 			}
-			s.retain(i, m)
+			s.retain(m)
 			s.cursor++
 			return nil
 		}
@@ -411,7 +410,7 @@ func (s *Sender) advance(admit func(Offer) error) error {
 			return s.incompleteOffer(Checkpoint, err)
 		}
 		// Every value visit already returned its payload reference.
-		s.next, s.visits, s.rebuild = s.next[:0], 0, false
+		s.next, s.prefix, s.diverged = s.next[:0], 0, false
 		s.last, s.cursor, s.phase = s.cut, 0, nextCut
 		s.recovering = false
 		s.release()

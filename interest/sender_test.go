@@ -124,17 +124,18 @@ func receiverFor(t *testing.T, entities, size int) *Receiver {
 	return r
 }
 
-func until(t *testing.T, sender *Sender, admit func(Offer) error, done func() bool) {
+func until(t *testing.T, sender *Sender, admit func(Offer) error, done func() bool) int {
 	t.Helper()
-	for range 128 {
+	for steps := range 128 {
 		if done() {
-			return
+			return steps
 		}
 		if err := sender.Step(admit); err != nil && err != iox.ErrWouldBlock {
 			t.Fatal(err)
 		}
 	}
 	t.Fatal("sender made no progress toward the expected event")
+	return 0
 }
 
 type annotatedSource struct {
