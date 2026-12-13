@@ -38,6 +38,7 @@ import Urex.DraftView
 import Urex.DirectionalAdmission
 import Urex.Packing
 import Urex.Interest
+import Urex.InterestIndex
 import Urex.InterestObservers
 import Urex.InterestWire
 import Urex.InterestRecovery
@@ -83,6 +84,8 @@ run_cmd do
     `Urex.Room.bypass_iff, `Urex.Room.offer_bound, `Urex.Room.pass_iff,
     `Urex.Room.wake_labels_iff, `Urex.Room.wake_cycle, `Urex.Room.refusal_run_iff,
     `Urex.Interest.spatial_envelope_iff, `Urex.Interest.checkpoint_iff, `Urex.Interest.projection_exact,
+    `Urex.Interest.Index.prune_exact, `Urex.Interest.Index.suffix_repair_iff,
+    `Urex.Interest.Index.suffix_repair,
     `Urex.Interest.resolve_iff, `Urex.Interest.captures_on_iff, `Urex.Interest.captures_iff,
     `Urex.Interest.unpublished, `Urex.Interest.published_cut, `Urex.Interest.stale_after_gap,
     `Urex.Interest.image_writes, `Urex.Interest.read_prefixes_iff,
@@ -114,7 +117,7 @@ run_cmd do
     `Urex.Interest.Wire.CutService.sweep_order, `Urex.Interest.Wire.CutService.checkpoint_due,
     `Urex.Interest.Wire.CutService.attainable, `Urex.Interest.Wire.CutService.unrestricted_budget,
     `Urex.Interest.Wire.CutService.successor_budget,
-    `Urex.Interest.Wire.CutService.ordered_budget,
+    `Urex.Interest.Wire.CutService.ordered_budget, `Urex.Interest.Wire.CutService.prefix_budget,
     `Urex.Interest.Wire.Reports.possible_iff, `Urex.Interest.Wire.Reports.certain_iff,
     `Urex.Interest.Wire.Reports.binding_certain_iff,
     `Urex.Interest.Wire.Reports.position_report_exact, `Urex.Interest.Wire.Reports.repeated_reachable,

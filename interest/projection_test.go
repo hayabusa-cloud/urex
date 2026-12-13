@@ -193,14 +193,14 @@ func TestSenderProjectionOrder(t *testing.T) {
 	var prev []Offer
 	far, _ := locus.Point(4, 0)
 	near, _ := locus.Point(0, 0)
-	// Finish by removing, replacing and restoring just the tail.
-	// Earlier rows can have updates queued when the first mismatch appears.
-	tail := [...]int{0x7f, 0xbf, 0xff, 0x7f}
+	// Drop, replace and restore the tail. Then replace a middle row,
+	// leaving the last survivor at its original position.
+	tail := [...]int{0x7f, 0xbf, 0xff, 0x7f, 0xef, 0xdf}
 	for step := range 256 + len(tail) {
 		mask, version := step, uint64(step/3)
 		spatial := s.last.Spatial
 		if step >= 256 {
-			mask, version = tail[step-256], uint64(step)
+			mask = tail[step-256]
 		} else if step%5 == 4 {
 			id := order[0]
 			if _, err := w.space.Replace(id, far); err != nil {
@@ -218,7 +218,11 @@ func TestSenderProjectionOrder(t *testing.T) {
 		var want, next []Offer
 		for j, id := range order {
 			if mask&(1<<j) != 0 {
-				values[id] = Value{Key: byID[id], Version: version, Data: []byte{byte(version)}}
+				v := version
+				if step >= 256 && j%2 == 0 {
+					v = uint64(step)
+				}
+				values[id] = Value{Key: byID[id], Version: v, Data: []byte{byte(v)}}
 			}
 		}
 		for _, old := range prev {
@@ -248,9 +252,20 @@ func TestSenderProjectionOrder(t *testing.T) {
 			}
 		}
 		want = append(want, Offer{Event: Event{Kind: Checkpoint, Position: pos}, Spatial: spatial})
+		// The common prefix depends on identities alone. Each offer
+		// (including the marker) will also cost exactly one refusal.
+		prefix, updates := 0, 0
+		for prefix < min(len(prev), len(next)) && prev[prefix].Entity == next[prefix].Entity {
+			if next[prefix].Kind == Update {
+				updates++
+			}
+			prefix++
+		}
+		covered := spatial == s.last.Spatial
+		visits := 2 + len(order) + (len(prev) - prefix) + updates + (len(next) - prefix) + len(want)
 		w.publish(spatial, values)
 		offers := 0
-		until(t, s, func(o Offer) error {
+		steps := until(t, s, func(o Offer) error {
 			if len(want) == 0 || o.Kind != want[0].Kind || o.Position != pos || o.Spatial != spatial ||
 				o.Entity != want[0].Entity || o.Key != want[0].Key || o.Observation != want[0].Observation ||
 				!slices.Equal(o.Data, want[0].Data) {
@@ -263,10 +278,18 @@ func TestSenderProjectionOrder(t *testing.T) {
 			want = want[1:]
 			return apply(o)
 		}, func() bool { return r.Position() == pos })
+		if covered && steps != visits {
+			t.Fatal("unexpected visits", step, steps, visits, prefix, updates)
+		}
 		if len(want) != 0 || s.serial != serial || w.pin != (Cut{}) {
 			t.Fatal("unfinished projection", step, want)
 		}
 		checkBindings(t, s)
+		for id, key := range byID {
+			if _, visible := values[id]; !visible && *s.keyLink(key) != 0 {
+				t.Fatal("stale reservation", step, key)
+			}
+		}
 		for i, o := range next {
 			if *s.keyLink(o.Key) != i+1 || s.prev[i].id != o.Entity || lookup(t, r, o.Key, string(o.Data)) != o.Observation {
 				t.Fatal("incorrect published index", step, i)
@@ -279,20 +302,28 @@ func TestSenderProjectionOrder(t *testing.T) {
 // A reset can interrupt any destructive pass, including the interval
 // after the last value was accepted but before the marker was admitted.
 func TestSenderAbandonRebuild(t *testing.T) {
-	for _, stop := range []Kind{Leave, Enter, Checkpoint} {
-		w := newWorld(t, 1)
-		first, second := make(map[locus.ID]Value), make(map[locus.ID]Value)
-		for i := range 2 {
-			first[insert(t, w, 0)] = Value{Key: uint64(i + 1), Data: []byte("a")}
-			second[insert(t, w, 0)] = Value{Key: uint64(i + 3), Data: []byte("b")}
-		}
-		w.publish(0, first)
-		s := senderFor(t, w, 4)
-		r := receiverFor(t, 2, 1)
+	for _, stop := range []Kind{Leave, Update, Enter, Checkpoint} {
+		w, ids := projectionSpace(t, 5)
+		w.publish(0, nil)
+		s := senderFor(t, &w, len(ids))
+		r := receiverFor(t, 3, 2)
 		apply := func(o Offer) error { return r.Apply(o.Event) }
 		until(t, s, apply, func() bool { return r.Position().Revision == 1 })
+		// Keep the root. Key 9 shares a branch with both departures,
+		// while 4 reserves a new branch directly under the root.
+		w.publish(s.last.Spatial, map[locus.ID]Value{
+			s.inside[0].id: {Key: 8, Data: []byte("a")},
+			s.inside[1].id: {Key: 1},
+			s.inside[2].id: {Key: 5},
+		})
+		until(t, s, apply, func() bool { return r.Position().Revision == 2 })
+		second := map[locus.ID]Value{
+			s.inside[0].id: {Key: 8, Version: 1, Data: []byte("bc")},
+			s.inside[3].id: {Key: 9},
+			s.inside[4].id: {Key: 4},
+		}
 		far, _ := locus.Point(4, 0)
-		spatial, err := w.space.Replace(s.prev[1].id, far)
+		spatial, err := w.space.Replace(s.prev[2].id, far)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,8 +332,15 @@ func TestSenderAbandonRebuild(t *testing.T) {
 		until(t, s, func(o Offer) error {
 			if o.Kind == stop {
 				visits++
+				if stop == Update && visits == 1 {
+					o.Data = o.Data[:1]
+					if err := r.ApplyPart(o.Event, 0, 2); err != nil {
+						t.Fatal(err)
+					}
+					return iox.ErrMore
+				}
 				if stop == Checkpoint || visits == 2 {
-					if !s.rebuild || w.pin == (Cut{}) {
+					if s.prefix != 1 || !s.diverged || w.pin == (Cut{}) {
 						t.Fatal("lost pending rebuild", stop)
 					}
 					return ErrDenied
@@ -310,20 +348,21 @@ func TestSenderAbandonRebuild(t *testing.T) {
 			}
 			return apply(o)
 		}, func() bool { return s.phase == reset })
-		if w.pin != (Cut{}) || r.Position() != (Position{1, 1}) {
+		if w.pin != (Cut{}) || r.Position() != (Position{1, 2}) {
 			t.Fatal("reset did not release only the pending cut", stop)
 		}
+		lookup(t, r, 8, "a")
 		for _, row := range s.next[:cap(s.next)] {
 			if row.data != nil {
 				t.Fatal("held a released payload", stop)
 			}
 		}
-		until(t, s, apply, func() bool { return r.Position() == (Position{2, 2}) })
+		until(t, s, apply, func() bool { return r.Position() == (Position{2, 3}) })
 		checkBindings(t, s)
 		for _, value := range second {
-			lookup(t, r, value.Key, "b")
+			lookup(t, r, value.Key, string(value.Data))
 		}
-		if len(s.prev) != 2 || s.serial != 2 || s.rebuild || w.releases != 3 {
+		if len(s.prev) != 3 || s.serial != 3 || s.prefix != 0 || s.diverged || w.releases != 4 {
 			t.Fatal("incorrect replacement baseline", stop)
 		}
 	}
@@ -475,6 +514,9 @@ func TestSenderOrderedUpdates(t *testing.T) {
 		}
 		if !slices.EqualFunc(source.ids, s.inside, func(id locus.ID, m resident) bool { return id == m.id }) {
 			t.Fatal("incomplete capture", mask, source.ids)
+		}
+		if len(s.next) != len(want)-1 {
+			t.Fatal("scheduled an unchanged prefix row", mask, len(s.next))
 		}
 		for _, expected := range want {
 			// Refuse once and consume every update in two parts.

@@ -136,7 +136,7 @@ jobs:
             row "BenchmarkReceiverTurnover/slots=$slots" 10 0 "$report/interest.txt"
           done
           for members in 8 64 4096; do
-            for mode in shift replace; do
+            for mode in shift tail replace; do
               row "BenchmarkSenderChurn/$mode/members=$members" 10 0 "$report/interest.txt"
             done
           done

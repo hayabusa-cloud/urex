@@ -324,6 +324,12 @@ theorem successor_budget (inside : Nat) (rows peers ahead : List Nat) :
   rw [projection_budget, Nat.mul_add, Nat.mul_one]
   omega
 
+private theorem filter_frames (rows : List Nat) :
+    (rows.filter (· != 0)).sum = rows.sum ∧ (rows.filter (· != 0)).count 0 = 0 := by
+  induction rows with
+  | nil => simp
+  | cons k ks ih => cases k <;> simp [ih.1, ih.2]
+
 /-- When visible identities keep their order, visit only updates. Each
     omitted row saves exactly one opportunity, independent of fragmentation
     and competition. The checkpoint is required even for an empty list. -/
@@ -331,11 +337,20 @@ theorem ordered_budget (inside : Nat) (rows peers ahead : List Nat) :
     let cost := fun xs => budget peers ahead ((projection (1+inside) xs).map unrestricted)
     cost (rows.filter (· != 0)) = 2 + inside + ahead.length + rows.sum * (peers.length + 1) ∧
     cost rows = cost (rows.filter (· != 0)) + rows.count 0 := by
-  have frames : (rows.filter (· != 0)).sum = rows.sum := by
-    induction rows with
-    | nil => rfl
-    | cons k ks ih => cases k <;> simp [ih]
-  have silent : (rows.filter (· != 0)).count 0 = 0 := List.count_eq_zero.mpr (by simp)
+  obtain ⟨frames, silent⟩ := filter_frames rows
   simp only [projection_budget, frames, silent, Nat.add_zero, and_self]
+
+/-- The common prefix contributes no departures, and only positive
+    updates. The old suffix still precedes every update. This preserves
+    frame groups and saves one opportunity for each skipped visit. -/
+theorem prefix_budget (inside : Nat) (updates old next peers ahead : List Nat) :
+    let full := List.replicate updates.length 0 ++ old ++ updates ++ next
+    let kept := old ++ updates.filter (· != 0) ++ next
+    let cost := fun xs => budget peers ahead ((projection (1+inside) xs).map unrestricted)
+    full.filter (· != 0) = kept.filter (· != 0) ∧
+    cost full = cost kept + updates.length + updates.count 0 := by
+  obtain ⟨frames, silent⟩ := filter_frames updates
+  simp [projection_budget, frames, silent]
+  omega
 
 end Urex.Interest.Wire.CutService

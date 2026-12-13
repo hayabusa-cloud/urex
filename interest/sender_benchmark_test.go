@@ -28,8 +28,8 @@ func projectionSpace(t testing.TB, n int) (world, []locus.ID) {
 	return w, ids
 }
 
-// Keep the geometry fixed and alternate two eligibility maps. Shift drops
-// the first visible entity. Replace exchanges two disjoint halves.
+// Shift and tail toggle the first and last visible entity respectively.
+// Replace exchanges two disjoint halves. All three keep geometry fixed.
 func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 	t.Helper()
 	var views [2]map[locus.ID]Value
@@ -78,9 +78,13 @@ func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 	switch mode {
 	case "stable":
 		views[1] = views[0]
-	case "shift":
+	case "shift", "tail":
 		views[1] = maps.Clone(views[0])
-		delete(views[1], s.inside[0].id)
+		i := 0
+		if mode == "tail" {
+			i = len(s.inside) - 1
+		}
+		delete(views[1], s.inside[i].id)
 		arrivals[0], departures[1] = 1, 1
 	case "replace":
 		arrivals = [2]int{len(views[0]), len(views[1])}
@@ -96,7 +100,7 @@ func senderCut(t testing.TB, w world, ids []locus.ID, mode string) func() {
 }
 
 func TestSenderChurnAllocations(t *testing.T) {
-	for _, mode := range []string{"stable", "shift", "replace"} {
+	for _, mode := range []string{"stable", "shift", "tail", "replace"} {
 		w, ids := projectionSpace(t, 64)
 		step := senderCut(t, w, ids, mode)
 		if got := testing.AllocsPerRun(100, step); got != 0 {
@@ -121,7 +125,7 @@ func BenchmarkSenderUnchangedCut(b *testing.B) {
 func BenchmarkSenderChurn(b *testing.B) {
 	for _, n := range []int{8, 64, 4096} {
 		w, ids := projectionSpace(b, n)
-		for _, mode := range []string{"shift", "replace"} {
+		for _, mode := range []string{"shift", "tail", "replace"} {
 			b.Run(fmt.Sprintf("%s/members=%d", mode, n), func(b *testing.B) {
 				step := senderCut(b, w, ids, mode)
 				b.ReportAllocs()

@@ -136,20 +136,32 @@ func (s *Sender) keyLink(key uint64) *int {
 	return p
 }
 
-// A stable order keeps both indexes and every observation in place.
-func (s *Sender) retain(i int, m *projected) {
-	if !s.rebuild {
-		s.prev[i].version = m.version
+// Parents precede children in visible order. Follow an outside key to
+// the first link leaving the prefix. Clearing it cuts only suffix nodes.
+// Insertion also replaces any temporary reservation there.
+func (s *Sender) suffixLink(key uint64, n int) *int {
+	prefix := s.prev[:n]
+	p := &s.names
+	for bits := key; *p > 0 && *p <= len(prefix); bits >>= 1 {
+		p = &prefix[*p-1].child[bits&1]
+	}
+	return p
+}
+
+// Only prefix updates still have a binding. Each other visit extends
+// the retained order by one, including a survivor with no edit.
+func (s *Sender) retain(m *projected) {
+	r := &s.inside[m.slot]
+	if r.link < 0 {
+		s.prev[-r.link-1].version = m.version
 		return
 	}
-	// Capture detached every displaced binding. A link that survived
-	// still names this very position, so read its successor first.
-	r := &s.inside[m.slot]
-	next := *s.successor(r)
-	s.prev[i] = member{
-		id: r.id, link: next, name: name{key: m.key},
-		version: m.version, observation: m.observation,
-	}
+	i := len(s.prev)
+	link := s.suffixLink(m.key, i)
+	s.prev = s.prev[:i+1]
+	row := &s.prev[i]
+	row.id, row.link, row.name = r.id, r.link, name{key: m.key}
+	row.version, row.observation = m.version, m.observation
 	r.link = -(i + 1)
-	*s.keyLink(m.key) = i + 1
+	*link = i + 1
 }
