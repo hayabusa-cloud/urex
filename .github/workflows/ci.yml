@@ -119,7 +119,7 @@ jobs:
     with:
       runner: ${{ matrix.target.runner }}
       go-version: ${{ matrix.go-version }}
-      artifact: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+      arch: ${{ matrix.target.arch }}
       coverage: ${{ matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x' }}
 
   native:
@@ -135,7 +135,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          name: ${{ needs.build-native.outputs[format('{0}{1}', matrix.target.arch, matrix.go-version == 'stable' && '-stable' || '')] }}
           path: ${{ runner.temp }}/urex-tests
       - name: Run normal, race and selected coverage binaries
         id: tests
