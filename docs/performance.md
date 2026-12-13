@@ -12,7 +12,11 @@ Run from the repository root on native Linux 6.18+ with `io_uring` enabled and t
 | Where does time go in policy or dispatch? | `BenchmarkPolicyLifecycle`, `BenchmarkPolicyCycle`, `BenchmarkHandlerTreeSearch` | Lifecycle compares direct and residual transitions. Cycle includes admission through retirement. Tree search times lookup with the tree and inherited guard already built. |
 | How does a decoder handle batches and splits? | `BenchmarkMessageBoundaryPreparedInput`, `BenchmarkFramerMiddlewareBatch`, `BenchmarkFramerMiddlewareFragments` | Prepared buffers isolate steady-state parsing. Select a batch or fragment size with a subbenchmark. |
 
-The workflow collects two batches of five samples per workload, targeting 200 ms per sample. Each TCP read-pool mode runs once for 10,000 waves. The Go test alarm stops before benchmarks begin, so the workflow uses an external 120-second timeout for each invocation. That limit includes setup and calibration.
+The workflow builds once per architecture and measures two suites in separate jobs. The `calibrated` job collects two batches of five samples per workload, targeting 200 ms per sample. The `tcp-read-pool` job runs both modes on the same runner, each for 10,000 waves.
+
+Each job publishes its samples, summary and runner details as `urex-benchmarks-<arch>-<suite>-<attempt>`. The attempt number records when the suite ran, even if it reused binaries from an earlier attempt.
+
+The Go test alarm stops before benchmarks begin, so the workflow uses an external 120-second timeout for each invocation, including setup and calibration.
 
 To reproduce the two batches for a pair of workloads, compile once and run the binary twice.
 
