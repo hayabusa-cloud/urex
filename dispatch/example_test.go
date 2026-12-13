@@ -45,12 +45,17 @@ func Example() {
 	// true
 }
 
-// A path can stand alone. To give an action an alias, put both names
-// in the same call. Here each action has one move available per table.
+// A player can move once in each direction. Check the requested distance
+// before spending a move. The right path and code share one allowance.
 func ExampleRoutes_Action() {
-	type View = cove.View[struct{}, int]
-	type Handler = dispatch.Handler[struct{}, int, int]
-	routes := dispatch.New[struct{}, int, int](dispatch.Limits{PathBytes: 24, Depth: 2})
+	type Player struct{ MaxStep int }
+	type View = cove.View[Player, int]
+	type Handler = dispatch.Handler[Player, int, int]
+
+	routes := dispatch.New[Player, int, int](dispatch.Limits{PathBytes: 24, Depth: 2})
+	routes.RequireView(cove.ExprAtom(func(v View) bool {
+		return 0 < v.Value && v.Value <= v.Ctx.MaxStep
+	}))
 	routes.Use(func(next Handler) Handler {
 		remaining := 1
 		return func(v View) int {
@@ -61,6 +66,7 @@ func ExampleRoutes_Action() {
 			return next(v)
 		}
 	})
+
 	left := dispatch.Path("/move/left")
 	right := dispatch.Path("/move/right")
 	code := dispatch.Code(0x1002)
@@ -71,13 +77,19 @@ func ExampleRoutes_Action() {
 		panic(err)
 	}
 
+	player := Player{MaxStep: 2}
+	_, status := table.Apply(code, cove.Observe(player, 3))
+	fmt.Println("denied", status == dispatch.Denied)
+
+	player.MaxStep = 3
 	for _, name := range []dispatch.Name{left, right, code} {
-		dx, status := table.Apply(name, cove.Observe(struct{}{}, 3))
+		dx, status := table.Apply(name, cove.Observe(player, 3))
 		if status == dispatch.Hit {
 			fmt.Println("step", dx)
 		}
 	}
 	// Output:
+	// denied true
 	// step -3
 	// step 3
 	// step 0

@@ -164,6 +164,13 @@ jobs:
             done
             for layout in unreserved group exact; do row "BenchmarkBuild/$layout" 10 0 "$report/dispatch.txt"; done
             for groups in 1 32 1024; do row "BenchmarkBuildGroups/groups=$groups" 10 0 "$report/dispatch.txt"; done
+            for depth in 0 32 1024; do row "BenchmarkBuildDepth/empty=$depth" 10 0 "$report/dispatch.txt"; done
+            for site in root split paired branches children; do
+              row "BenchmarkBuildInheritance/$site" 10 0 "$report/dispatch.txt"
+              for result in hit denyGrant denyBody; do
+                row "BenchmarkGuards/$site/$result" 10 0 "$report/dispatch.txt"
+              done
+            done
             for key in code path; do
               for size in 16 512 32768; do
                 for result in hit miss; do

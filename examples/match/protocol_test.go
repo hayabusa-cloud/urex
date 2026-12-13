@@ -296,9 +296,11 @@ func TestMalformedRequestPreservesAllowance(t *testing.T) {
 			return next(v)
 		}
 	})
+	fill := routes.Group()
+	fill.RequireView(cove.ExprAtom(func(v view) bool { return v.Value.Pool == 0 }))
 	// Another protocol shares this action and its allowance. Its aliases
 	// are valid in the table but have no meaning on the match wire.
-	routes.Action(func(v view) lobby.Request {
+	fill.Action(func(v view) lobby.Request {
 		return lobby.Request{Op: lobby.Fill, Sequence: v.Value.Sequence, Pool: v.Value.Pool}
 	}, dispatch.Code(0x2101), dispatch.Path("/match/fill"), dispatch.Code(0x2105), dispatch.Path("/match/x"))
 	routes.Action(func(v view) lobby.Request {
@@ -349,6 +351,16 @@ func TestMalformedRequestPreservesAllowance(t *testing.T) {
 			}
 		}
 	}
+	// Pool 1 is well formed. Both names must refuse it before spending the allowance.
+	other := q
+	other.Pool = 1
+	for i, path := range []bool{false, true} {
+		n := match.Encode(&dst, other, path)
+		if r, st := match.Decode(table, a, dst[:n]); st != dispatch.Denied || r != (lobby.Request{}) || checks != i+1 || calls != 0 {
+			t.Fatal("denied pool", path, r, st, checks, calls)
+		}
+	}
+	checks = 0
 	n := match.Encode(&dst, q, true)
 	if r, st := match.Decode(table, a, dst[:n]); st != dispatch.Hit || r != q || checks != 1 || calls != 1 {
 		t.Fatal("pool zero", r, st, checks, calls)

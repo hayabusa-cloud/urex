@@ -4,6 +4,411 @@ import Std
 
 namespace Urex.Room
 
+/-- A pure decision can be split into independent context and body tests
+    exactly when crossing two admitted inputs admits every reachable cross. -/
+theorem split_guard_iff {C B : Type} (reaches allows : C → B → Prop) :
+    (∃ (context : C → Prop) (body : B → Prop),
+      ∀ c b, reaches c b → (allows c b ↔ context c ∧ body b)) ↔
+    (∀ c b c' b', reaches c b → allows c b → reaches c' b' → allows c' b' →
+      reaches c b' → allows c b') := by
+  constructor
+  · rintro ⟨_, _, split⟩ c b c' b' first yes second also cross
+    exact (split c b' cross).mpr
+      ⟨((split c b first).mp yes).1, ((split c' b' second).mp also).2⟩
+  · intro cross
+    refine ⟨fun c => ∃ b, reaches c b ∧ allows c b,
+      fun b => ∃ c, reaches c b ∧ allows c b, ?_⟩
+    intro c b reached
+    constructor
+    · exact fun yes => ⟨⟨b, reached, yes⟩, ⟨c, reached, yes⟩⟩
+    · rintro ⟨⟨b', first, yes⟩, ⟨c', second, also⟩⟩
+      exact cross c b' c' b first yes second also reached
+
+private theorem check_append {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (check : G → m Bool) (xs ys : List G) :
+    (xs ++ ys).allM check = (do if ← xs.allM check then ys.allM check else pure false) := by
+  induction xs with
+  | nil => simp
+  | cons x xs tail =>
+    simp only [List.cons_append, List.allM_cons, bind_assoc]
+    apply bind_congr
+    intro ok
+    cases ok <;> simp [tail]
+
+/-- At a fixed incoming view, checking the compiled list preserves even
+    the effects of the checks reached before the first refusal. -/
+theorem flatten_guards {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (check : G → m Bool) (groups : List (List G)) :
+    groups.flatten.allM check = groups.allM (fun gs => gs.allM check) := by
+  induction groups with
+  | nil => simp
+  | cons gs rest ih =>
+    rw [List.flatten_cons, List.allM_cons, ← ih, check_append]
+
+/-- The span at the action is the last block. Each link points to the
+    end of the parent path. Continuing a block extends only its endpoint. -/
+inductive GuardPath {G : Type} : List (List G) → List G → Nat → Prop
+  | root (gs : List G) : GuardPath [gs] gs 0
+  | direct {last above word k} (gs : List G) : GuardPath (last :: above) word k →
+      GuardPath ((last ++ gs) :: above) (word ++ gs) k
+  | link {path word k} (gs : List G) : GuardPath path word k →
+      GuardPath (gs :: path) (word ++ gs) (k + 1)
+
+def checkLinks {G : Type} {m : Type → Type} [Monad m] (check : G → m Bool) :
+    List (List G) → m Bool
+  | [] => pure true
+  | block :: above => do
+    if ← checkLinks check above then block.allM check else pure false
+
+/-- The recursive check walks k links. Reading the enclosing path first
+    preserves the exact effects up to and including the first refusal. -/
+theorem guard_link_order {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (check : G → m Bool) {path : List (List G)} {word k} (p : GuardPath path word k) :
+    path.length = k + 1 ∧ checkLinks check path = word.allM check := by
+  have shape : path.length = k + 1 ∧ path.reverse.flatten = word := by
+    induction p with
+    | root => simp
+    | direct _ _ ih =>
+      simp only [List.reverse_cons, List.flatten_append, List.flatten_singleton] at ih ⊢
+      exact ⟨ih.1, by rw [← ih.2, List.append_assoc]⟩
+    | link _ _ ih => simp [ih.1, ih.2]
+  refine ⟨shape.1, ?_⟩
+  rw [← shape.2]
+  clear p shape
+  induction path with
+  | nil => simp [checkLinks]
+  | cons gs above ih =>
+    rw [checkLinks, ih, List.reverse_cons, List.flatten_append, List.flatten_singleton,
+      check_append]
+
+/-- At most one guarded child can immediately follow its parent. A
+    layout chooses such a child with rank d under a link budget of h.
+    All remaining children must pay for one link before entering. -/
+inductive GuardLayout : List Nat → Nat → Nat → Prop
+  | direct {r h rs} : r ≤ h → (∀ x ∈ rs, x < h) → GuardLayout (r :: rs) r h
+  | link {r d h rs} : r < h → GuardLayout rs d h → GuardLayout (r :: rs) d h
+
+private theorem GuardLayout.bounds {rs d h} (p : GuardLayout rs d h) :
+    d ∈ rs ∧ d ≤ h ∧ ∀ x ∈ rs, x ≤ h := by
+  induction p with
+  | direct le lt =>
+    exact ⟨List.mem_cons_self .., le,
+      List.forall_mem_cons.mpr ⟨le, fun x hx => Nat.le_of_lt (lt x hx)⟩⟩
+  | link lt _ ih =>
+    exact ⟨List.mem_cons_of_mem _ ih.1, ih.2.1,
+      List.forall_mem_cons.mpr ⟨Nat.le_of_lt lt, ih.2.2⟩⟩
+
+private theorem GuardLayout.raise {rs d h k} (p : GuardLayout rs d h) (le : h ≤ k) :
+    GuardLayout rs d k := by
+  induction p with
+  | direct hd lt => exact .direct (Nat.le_trans hd le) fun x hx => Nat.lt_of_lt_of_le (lt x hx) le
+  | link lt _ ih => exact .link (Nat.lt_of_lt_of_le lt le) (ih le)
+
+structure GuardRank where
+  direct : Nat
+  cost : Nat
+
+/-- Fold children in reverse registration order. The first child starts
+    at its own rank. A strictly greater child takes the direct position. -/
+def GuardRank.add (s : GuardRank) (r : Nat) : GuardRank :=
+  if s.direct < r then ⟨r, r⟩ else ⟨s.direct, max s.cost (r + 1)⟩
+
+def guardRank (first : Nat) : List Nat → GuardRank
+  | [] => ⟨first, first⟩
+  | r :: rs => (guardRank first rs).add r
+
+/-- For arbitrary child ranks, the chosen child attains the least
+    possible worst-case link count. Charging each child 2^rank leaves
+    pays for its parent, so h links need at least 2^h leaves. -/
+theorem guard_rank_optimal (first : Nat) (rest : List Nat) :
+    let s := guardRank first rest
+    let ranks := rest ++ [first]
+    GuardLayout ranks s.direct s.cost ∧
+    (∀ d h, GuardLayout ranks d h → s.cost ≤ h) ∧
+    2 ^ s.cost ≤ (ranks.map (fun r => 2 ^ r)).sum ∧
+    (∀ r ∈ ranks, r ≤ s.direct) ∧ s.cost ≤ s.direct + 1 := by
+  induction rest with
+  | nil =>
+    refine ⟨.direct (by simp [guardRank]) (by simp), ?_, by simp [guardRank],
+      by simp [guardRank], by simp [guardRank]⟩
+    exact fun _ _ alt => alt.bounds.2.2 first (by simp)
+  | cons r rs ih =>
+    obtain ⟨fits, least, weight, greatest, step⟩ := ih
+    simp only [guardRank, List.cons_append, List.map_cons, List.sum_cons, GuardRank.add]
+    split <;> simp only
+    · rename_i higher
+      refine ⟨.direct (by simp) (fun x hx => Nat.lt_of_le_of_lt (greatest x hx) higher),
+        fun _ _ alt => alt.bounds.2.2 r (List.mem_cons_self ..), Nat.le_add_right ..,
+        List.forall_mem_cons.mpr ⟨Nat.le_refl _, fun x hx =>
+          Nat.le_trans (greatest x hx) (Nat.le_of_lt higher)⟩,
+        Nat.le_succ _⟩
+    · rename_i lower
+      have hd := fits.bounds
+      refine ⟨.link (Nat.lt_of_succ_le (Nat.le_max_right ..)) (fits.raise (Nat.le_max_left ..)),
+        ?_, ?_, List.forall_mem_cons.mpr ⟨by omega, greatest⟩, by omega⟩
+      · intro d h alt
+        cases alt with
+        | direct _ lt =>
+          have := lt (guardRank first rs).direct hd.1
+          omega
+        | link _ tail =>
+          have := least _ _ tail
+          omega
+      · have pay : 2 ^ r ≤ ((rs ++ [first]).map (fun x => 2 ^ x)).sum :=
+          Nat.le_trans (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega)) weight
+        by_cases h : r + 1 ≤ (guardRank first rs).cost
+        · rw [Nat.max_eq_left h]
+          exact Nat.le_trans weight (Nat.le_add_left ..)
+        · rw [Nat.max_eq_right (by omega), Nat.pow_succ]
+          omega
+
+-- An always-granting observer can still distinguish declaration sequences.
+private def recordGuard {G : Type} (g : G) : StateM (List G) Bool :=
+  fun seen => (true, g :: seen)
+
+private theorem record_all {G : Type} (gs seen : List G) :
+    (gs.allM recordGuard seen).2 = gs.reverse ++ seen := by
+  induction gs generalizing seen with
+  | nil => rfl
+  | cons g gs ih =>
+    rw [List.allM_cons]
+    change (gs.allM recordGuard (g :: seen)).2 = _
+    simp [ih]
+
+/-- A key alone selects a local guard word. A representative action reaches
+    every used endpoint. Exactly enough keys to distinguish those endpoints
+    are necessary and sufficient even when observations stop at refusal. -/
+theorem guard_key_capacity {A G : Type} {k : Nat} (bits : Nat)
+    (endpoint : A → Fin k) (pick : Fin k → A) (used : ∀ i, endpoint (pick i) = i)
+    (word : Fin k → List G) (distinct : Function.Injective word) :
+    (∃ key : A → Fin (2^bits), ∃ decode : Fin (2^bits) → List G,
+      ∀ (a : A) (m : Type → Type) [Monad m] (check : G → m Bool),
+        (decode (key a)).allM check = (word (endpoint a)).allM check) ↔ k ≤ 2^bits := by
+  constructor
+  · rintro ⟨key, decode, correct⟩
+    have recover (i : Fin k) : decode (key (pick i)) = word i := by
+      have obs := correct (pick i) (StateM (List G)) recordGuard
+      have h := congrArg (fun f : StateM (List G) Bool => (f []).2) obs
+      simpa [record_all, used] using h
+    have unique : ((List.finRange k).map (fun i => key (pick i))).Nodup := by
+      apply List.pairwise_map.mpr
+      apply (List.nodup_finRange k).imp
+      intro i j ne eq
+      exact ne (distinct ((recover i).symm.trans ((congrArg decode eq).trans (recover j))))
+    have sub : (List.finRange k).map (fun i => key (pick i)) ⊆ List.finRange (2^bits) :=
+      fun i _ => List.mem_finRange i
+    simpa using unique.length_le_of_subset sub
+  · intro fits
+    refine ⟨fun a => Fin.castLE fits (endpoint a),
+      fun i => if h : i.val < k then word ⟨i.val, h⟩ else [], ?_⟩
+    intro a m inst check
+    simp [(endpoint a).isLt]
+
+/-- Read a lane with the same shift and mask as the slot lookup. -/
+def guardKey (w lane word : Nat) := (word >>> (lane * w)) &&& (2^w - 1)
+
+/-- Writing into a word by OR affects just the named lane, even with
+    truncation to 64 bits. From zero, distinct writes can arrive in any order. -/
+theorem guard_key_write {w key : Nat} (word dest lane : Nat)
+    (fits : key < 2^w) (inside : (lane + 1) * w ≤ 64) :
+    guardKey w lane ((word ||| (key <<< (dest * w))) % 2^64) =
+      guardKey w lane word ||| (if dest = lane then key else 0) := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp only [guardKey, Nat.testBit_and, Nat.testBit_or, Nat.testBit_shiftRight,
+    Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_two_pow_sub_one]
+  have high (j : Nat) (h : w ≤ j) : key.testBit j = false :=
+    Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le fits (Nat.pow_le_pow_right (by decide) h))
+  by_cases bit : i < w
+  · rw [Nat.add_mul, Nat.one_mul] at inside
+    have low : lane * w + i < 64 := by omega
+    simp only [bit, low, decide_true, Bool.and_true, Bool.true_and]
+    rcases Nat.lt_trichotomy dest lane with lt | eq | gt
+    · have le := Nat.mul_le_mul_right w lt
+      rw [Nat.succ_mul] at le
+      simp [Nat.ne_of_lt lt, high (lane*w+i-dest*w) (by omega)]
+    · subst dest
+      simp
+    · have le := Nat.mul_le_mul_right w gt
+      rw [Nat.succ_mul] at le
+      have h : ¬ lane * w + i ≥ dest * w := by omega
+      simp [h, Nat.ne_of_gt gt]
+  · simp [bit, apply_ite (fun n : Nat => n.testBit i), high i (by omega)]
+
+/-- Each declaration occurrence has its own identity, even for identical
+    callbacks. Two distinct maximal lists cannot be prefixes of each other. -/
+def Incomparable (a b : List G) : Prop := ¬ (a <+: b ∨ b <+: a)
+
+/-- Among representations by contiguous slices of declaration occurrences,
+    concatenating incomparable tips uses the fewest cells. The depth of a
+    shared occurrence forces both slices to have the same starting offset. -/
+theorem minimum_cells {G : Type} (tips : List (List G)) (depth : G → Nat)
+    (sep : tips.Pairwise Incomparable)
+    (fixed : ∀ w ∈ tips, ∀ i (h : i < w.length), depth w[i] = i) :
+    (∀ w : List G, (∃ t ∈ tips, w <+: t) → w <:+: tips.flatten) ∧
+    ∀ (cells : List G) (start : List G → Nat),
+      (∀ w ∈ tips, w <+: cells.drop (start w)) → tips.flatten.length ≤ cells.length := by
+  constructor
+  · rintro w ⟨t, mem, pre⟩
+    obtain ⟨l, r, rfl⟩ := List.mem_iff_append.mp mem
+    rw [List.flatten_append, List.flatten_cons]
+    exact pre.isInfix.trans (List.infix_append' ..)
+  intro cells start read
+  let slots (w : List G) := List.range' (start w) w.length
+  have unique : (tips.flatMap slots).Nodup := by
+    apply List.pairwise_flatMap.mpr
+    refine ⟨fun _ _ => List.nodup_range', sep.imp_of_mem ?_⟩
+    intro a b ha hb diff pos pa other pb same
+    obtain ⟨i, hi, ei⟩ := List.mem_range'.mp pa
+    obtain ⟨j, hj, ej⟩ := List.mem_range'.mp pb
+    have eq : start a + i = start b + j := by omega
+    have entry : a[i] = b[j] := by
+      rw [(read a ha).getElem hi, (read b hb).getElem hj,
+        List.getElem_drop, List.getElem_drop]
+      simp only [eq]
+    have index : i = j := (fixed _ ha i hi).symm.trans
+      ((congrArg depth entry).trans (fixed _ hb j hj))
+    have aligned : start a = start b := by omega
+    exact diff (List.prefix_or_prefix_of_prefix (read a ha) (aligned ▸ read b hb))
+  have fits : tips.flatMap slots ⊆ List.range cells.length := by
+    intro pos mem
+    obtain ⟨w, hw, h⟩ := List.mem_flatMap.mp mem
+    obtain ⟨i, hi, eq⟩ := List.mem_range'.mp h
+    have le := (read w hw).length_le
+    rw [List.length_drop] at le
+    exact List.mem_range.mpr (by omega)
+  simpa [slots, List.length_flatMap, List.length_flatten] using unique.length_le_of_subset fits
+
+/-- The common path is the greatest lower bound in the prefix order. -/
+def CommonPath (paths : List (List G)) (p : List G) : Prop :=
+  (∀ w ∈ paths, p <+: w) ∧ ∀ q, (∀ w ∈ paths, q <+: w) → q <+: p
+
+/-- Registration walks the new path back to its deepest active group.
+    Only this join and the previous common group need to be compared.
+    IDs need only increase along a branch. Siblings can interleave. -/
+theorem common_extend {G : Type} {paths : List (List G)} {p b x : List G}
+    (old : CommonPath paths p)
+    (active : ∃ w ∈ paths, b <+: w) (hit : b <+: x)
+    (deepest : ∀ q, q <+: x → (∃ w ∈ paths, q <+: w) → q <+: b)
+    (id : List G → Nat)
+    (earlier : ∀ a b, a <+: b → (∃ w ∈ paths, b <+: w) → a ≠ b → id a < id b) :
+    CommonPath (x :: paths) (if id p ≤ id b then p else b) := by
+  obtain ⟨w, hw, bw⟩ := active
+  have pw := old.1 w hw
+  have bound (q : List G) : (∀ y ∈ x :: paths, q <+: y) ↔ q <+: p ∧ q <+: b := by
+    rw [List.forall_mem_cons]
+    exact ⟨fun h => ⟨old.2 q h.2, deepest q h.1 ⟨w, hw, h.2 w hw⟩⟩,
+      fun h => ⟨h.2.trans hit, fun y hy => h.1.trans (old.1 y hy)⟩⟩
+  unfold CommonPath
+  simp only [bound]
+  split
+  · refine ⟨⟨List.prefix_refl _, ?_⟩, fun _ h => h.1⟩
+    rcases List.prefix_or_prefix_of_prefix pw bw with le | ge
+    · exact le
+    · by_cases eq : b = p
+      · exact eq ▸ List.prefix_refl _
+      · have := earlier b p ge ⟨w, hw, pw⟩ eq
+        omega
+  · refine ⟨⟨?_, List.prefix_refl _⟩, fun _ h => h.2⟩
+    rcases List.prefix_or_prefix_of_prefix pw bw with le | ge
+    · have := earlier p b le ⟨w, hw, bw⟩ (by intro eq; subst b; omega)
+      omega
+    · exact ge
+
+/-- One shared word and one contiguous suffix per action. For k maximal
+    suffixes, moving b occurrences back into the suffixes costs at least
+    (k - 1) * b extra cells. Concatenating the respective tips attains
+    both bounds. A uniform nonempty family has the single tip []. -/
+theorem minimum_shared {G : Type} (shared : List G) (tips : List (List G))
+    (depth : G → Nat) (nonempty : tips ≠ []) (sep : tips.Pairwise Incomparable)
+    (fixed : ∀ t ∈ tips, ∀ i (h : i < (shared ++ t).length), depth (shared ++ t)[i] = i) :
+    (∀ w : List G, (∃ t ∈ tips, w <+: t) → w <:+: tips.flatten) ∧
+    ∀ (a b cells : List G) (start : List G → Nat), shared = a ++ b →
+      (∀ t ∈ tips, b ++ t <+: cells.drop (start t)) →
+      shared.length + tips.flatten.length + (tips.length - 1) * b.length =
+        a.length + (tips.map (b ++ ·)).flatten.length ∧
+      (tips.map (b ++ ·)).flatten.length ≤ cells.length := by
+  have align (a b : List G) (cut : shared = a ++ b) :
+      ∀ w ∈ tips.map (b ++ ·), ∀ i (h : i < w.length), depth w[i] - a.length = i := by
+    intro w hw i hi
+    obtain ⟨t, mem, rfl⟩ := List.mem_map.mp hw
+    have f := fixed t mem
+    rw [cut, List.append_assoc] at f
+    have eq := f (a.length + i) (by rw [List.length_append]; omega)
+    rw [List.getElem_append_right (by omega)] at eq
+    simp only [Nat.add_sub_cancel_left] at eq
+    omega
+  constructor
+  · exact (minimum_cells tips (fun g => depth g - shared.length) sep
+      (by simpa using align shared [] (by simp))).1
+  intro a b cells start cut read
+  have distinct : (tips.map (b ++ ·)).Pairwise Incomparable := by
+    apply List.pairwise_map.mpr
+    exact sep.imp fun h => by simpa only [Incomparable, List.prefix_append_right_inj] using h
+  refine ⟨?_, (minimum_cells _ (fun g => depth g - a.length) distinct
+    (align a b cut)).2 cells (fun w => start (w.drop b.length)) ?packed⟩
+  case packed =>
+    intro w hw
+    obtain ⟨t, mem, rfl⟩ := List.mem_map.mp hw
+    simpa using read t mem
+  have size (ts : List (List G)) :
+      (ts.map (b ++ ·)).flatten.length = ts.flatten.length + ts.length * b.length := by
+    induction ts with
+    | nil => simp
+    | cons t ts ih =>
+      simp only [List.map_cons, List.flatten_cons, List.length_append, List.length_cons,
+        ih, Nat.succ_mul]
+      omega
+  have pos := List.length_pos_iff.mpr nonempty
+  cases hk : tips.length with
+  | zero => omega
+  | succ k =>
+    rw [size, cut, List.length_append, hk, Nat.succ_sub_one, Nat.succ_mul]
+    omega
+
+/-- A head identifies its root-to-group declarations. Head zero is empty.
+    Other groups may be planned between any two nodes on the branch. -/
+inductive Constructors {W : Type} : List (Nat × List W) → Nat → List W → Prop
+  | root : Constructors [] 0 []
+  | keep {s i ws} (old : Constructors s i ws) (extra : List (Nat × List W)) :
+      Constructors (s ++ extra) i ws
+  | push {s i ws} (old : Constructors s i ws) (chunk : List W) :
+      Constructors (s ++ [(i, chunk)]) (s.length + 1) (ws ++ chunk)
+
+/-- Each group stores a local slice and a one-based outer link. A missing
+    or nondecreasing link would give the arbitrary result `bad`. -/
+def buildChain {W H : Type} {m : Type → Type} [Monad m]
+    (apply : W → H → m H) (bad : m H) (s : List (Nat × List W)) : Nat → H → m H
+  | 0, h => pure h
+  | i+1, h =>
+    match s[i]? with
+    | none => bad
+    | some (outer, chunk) =>
+      if _ : outer ≤ i then
+        chunk.foldrM apply h >>= buildChain apply bad s outer
+      else bad
+
+/-- A valid head remains valid through any further planning. Walking its
+    outer links preserves the order and effects of the flat right fold. -/
+theorem constructor_chain {W H : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (apply : W → H → m H) (bad : m H) {s : List (Nat × List W)} {i ws}
+    (plan : Constructors s i ws) :
+    i ≤ s.length ∧ ∀ extra h, buildChain apply bad (s ++ extra) i h = ws.foldrM apply h := by
+  induction plan with
+  | root => simp [buildChain]
+  | keep _ more ih =>
+    refine ⟨Nat.le_trans ih.1 (by simp), ?_⟩
+    intro extra h
+    rw [List.append_assoc]
+    exact ih.2 _ h
+  | @push s i ws _ chunk ih =>
+    refine ⟨by simp, ?_⟩
+    intro extra h
+    rw [List.append_assoc, buildChain, List.getElem?_append_right (Nat.le_refl _)]
+    simp only [Nat.sub_self, List.singleton_append, List.getElem?_cons_zero, dite_eq_left ih.1,
+      List.foldrM_append]
+    exact bind_congr fun x => ih.2 _ x
+
 /-- A whole trace, including stateful middleware, factors through resolved actions. -/
 theorem aliases {Name Action State : Type} (resolve : Name → Action)
     (run : State → Action → State) (s : State) (xs ys : List Name)
@@ -284,19 +689,86 @@ theorem path_ranks_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
     rw [covered (i+1) h, covered i (Nat.le_of_lt h), List.take_succ_eq_append_getElem h]
     simp only [List.mem_append, List.mem_singleton, or_assoc]
 
+/-- A fork splits off the first child's subtree. The owner stays with
+    its remaining children. A leaf counts the owner alone. -/
+inductive Groups where
+  | leaf
+  | fork (first rest : Groups)
+
+def Groups.size : Groups → Nat
+  | .leaf => 1
+  | .fork first rest => rest.size + first.size
+
+private theorem Groups.positive (t : Groups) : 0 < t.size := by
+  induction t <;> simp only [size] <;> omega
+
+/-- A path of sibling indices locates a group at an offset with a width.
+    The first child takes the high block. Empty paths name the owner. -/
+inductive GroupRange : Groups → List Nat → Nat → Nat → Prop where
+  | owner (t) : GroupRange t [] 0 t.size
+  | first {a b p i w} (child : GroupRange a p i w) :
+      GroupRange (.fork a b) (0 :: p) (b.size + i) w
+  | later {a b k p i w} (child : GroupRange b (k :: p) i w) :
+      GroupRange (.fork a b) ((k + 1) :: p) i w
+
+private theorem GroupRange.bounds {t p i w} (g : GroupRange t p i w) :
+    i + w ≤ t.size ∧ 0 < w ∧ (i = 0 ↔ p = []) := by
+  induction g with
+  | owner t => simp [Groups.positive]
+  | @first a b _ _ _ _ ih =>
+    have := b.positive
+    simp [Groups.size] at ih ⊢
+    omega
+  | later _ ih =>
+    simp [Groups.size] at ih ⊢
+    omega
+
+/-- A reservation checks the rank of the action group against the owner's
+    interval. This is exact even when siblings activate before descendants. -/
+theorem owner_interval_iff {t p q i j w v} (owner : GroupRange t p i w)
+    (action : GroupRange t q j v) :
+    i ≤ j ∧ j < i + w ↔ p <+: q := by
+  induction owner generalizing q j v with
+  | owner t =>
+    have := action.bounds
+    simp
+    omega
+  | @first a b p i w g ih =>
+    cases action with
+    | owner =>
+      have := b.positive
+      simp
+      omega
+    | first h =>
+      simpa [List.cons_prefix_cons, Nat.add_assoc] using ih h
+    | later h =>
+      have := h.bounds
+      simp [List.cons_prefix_cons]
+      omega
+  | later g ih =>
+    cases action with
+    | owner =>
+      have h := g.bounds
+      simp at h ⊢
+      omega
+    | first h =>
+      have := g.bounds
+      simp [List.cons_prefix_cons]
+      omega
+    | later h =>
+      simpa [List.cons_prefix_cons] using ih h
+
 /-- A word is a code's bits or a path's segments. With a possible owner
     outside the action's branch, a fixed list of prefix checks suffices for
     every reservation map exactly when it covers every possible width. -/
 theorem prefix_checks_iff {Token Group : Type} [DecidableEq Token] (word : List Token)
-    (branch : List Group) (level : Group → Nat)
-    (indexed : ∀ i g, branch[i]? = some g → level g = i)
-    (outside : ∃ g, g ∉ branch)
+    (onBranch : Group → Prop) (outside : ∃ g, ¬ onBranch g)
     (active : Nat → Prop) (widths : List Nat)
     (bound : ∀ i ∈ widths, i ≤ word.length) :
     (∀ owner : List Token → Option Group,
       (∀ p g, owner p = some g → active p.length) →
-      ((∀ i ∈ widths, ∀ g, owner (word.take i) = some g → branch[level g]? = some g) ↔
-       (∀ p, p <+: word → ∀ g, owner p = some g → g ∈ branch))) ↔
+      ((∀ i ∈ widths, ∀ g, owner (word.take i) = some g → onBranch g) ↔
+       (∀ p, p <+: word → ∀ g, owner p = some g → onBranch g))) ↔
     ∀ i, i ≤ word.length → active i → i ∈ widths := by
   constructor
   · intro exactChecks i within possible
@@ -315,12 +787,10 @@ theorem prefix_checks_iff {Token Group : Type} [DecidableEq Token] (word : List 
     constructor
     · intro probes p initial g assigned
       have asked := cover p.length initial.length_le (supported p g assigned)
-      apply List.mem_of_getElem? (i := level g)
       apply probes _ asked g
       rwa [← List.prefix_iff_eq_take.mp initial]
     · intro scan i _ g assigned
-      obtain ⟨j, atLevel⟩ := List.mem_iff_getElem?.mp (scan _ (List.take_prefix i word) g assigned)
-      rwa [indexed j g atLevel]
+      exact scan _ (List.take_prefix i word) g assigned
 
 /-- Every search path follows the resident's digits and has no empty ancestor. -/
 def Searchable {Key : Type} (digits : Key → List Bool) (t : List Bool → Option Key) : Prop :=

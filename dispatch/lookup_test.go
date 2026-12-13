@@ -106,6 +106,9 @@ func TestSingleIndexLookup(t *testing.T) {
 	for _, kind := range []string{"code", "path"} {
 		for _, size := range []int{16, 512, 32768} {
 			s := newLookupSet(t, kind, size)
+			if s.table.local != nil || s.table.branches != nil || s.table.common != 1 || len(s.table.guards) != 1 {
+				t.Fatal("expected only the shared grant check", kind, size)
+			}
 			if (s.table.codes != nil) != (kind == "code") || (s.table.paths != nil) != (kind == "path") || s.table.pathAliases != nil {
 				t.Fatal("unexpected indexes", kind, size)
 			}

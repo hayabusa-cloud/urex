@@ -156,11 +156,11 @@ func (s *codeSet) pack(pages *[256]codePage) (bitmaps []codeBitmap, size, used i
 }
 
 // Leave a zero slot for each action still awaiting its first path.
-func (r *Routes[C, B, R]) indexCodes(slots []int) (*codeIndex, int, error) {
+func (v *vocabulary[C, B, R]) indexCodes(slots []int) (*codeIndex, int, error) {
 	var set codeSet
 	var numeric int
 	hasAliases := false
-	for i, d := range r.actions {
+	for i, d := range v.actions {
 		first := -1
 		for _, n := range d.names {
 			if n.kind != codeKind || int(n.code) == first {
@@ -197,7 +197,7 @@ func (r *Routes[C, B, R]) indexCodes(slots []int) (*codeIndex, int, error) {
 	}
 	if hasAliases {
 		clear(set[:])
-		if err := r.indexAliases(c, &set, slots); err != nil {
+		if err := v.indexAliases(c, &set, slots); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -206,8 +206,8 @@ func (r *Routes[C, B, R]) indexCodes(slots []int) (*codeIndex, int, error) {
 
 // An alias must miss every direct code. A direct hit is legal only
 // for the declaration that owns the slot.
-func (r *Routes[C, B, R]) indexAliases(c *codeIndex, set *codeSet, slots []int) error {
-	for i, d := range r.actions {
+func (v *vocabulary[C, B, R]) indexAliases(c *codeIndex, set *codeSet, slots []int) error {
+	for i, d := range v.actions {
 		for _, n := range d.names {
 			if n.kind != codeKind {
 				continue
@@ -230,7 +230,7 @@ func (r *Routes[C, B, R]) indexAliases(c *codeIndex, set *codeSet, slots []int) 
 		bitmaps: bitmaps,
 		targets: make([]uint16, count),
 	}
-	for i, d := range r.actions {
+	for i, d := range v.actions {
 		for _, n := range d.names {
 			if n.kind != codeKind {
 				continue
