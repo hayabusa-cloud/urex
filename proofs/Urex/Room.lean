@@ -742,6 +742,87 @@ theorem departures (head occupants limit : Nat) (funded : head + occupants ≤ l
     (k : Nat) (h : k ≤ occupants) :
     head + k ≤ limit ∧ head + k + (occupants - k) ≤ limit := by omega
 
+/-- After all seats leave, each unreturned handle still holds one view slot.
+    Closing the same original handle again has no effect. -/
+def unreturnedViews (owed closed : List Nat) : Nat :=
+  (owed.filter fun h => h ∉ closed).length
+
+/-- Try shutdown or a burst of fresh attachments after closing old handles.
+    A burst withholds all new handles, even after their actors leave. -/
+def ViewTests (slots closes opens : Nat) (a b : List Nat) : Prop :=
+  ∀ returned : List Nat, returned.length ≤ closes →
+    (unreturnedViews a returned = 0 ↔ unreturnedViews b returned = 0) ∧
+    ∀ n, n ≤ opens → (unreturnedViews a returned + n ≤ slots ↔ unreturnedViews b returned + n ≤ slots)
+
+/-- Shutdown first distinguishes different debts by returning the smaller set.
+    Admission first distinguishes them one beyond the smaller free capacity.
+    Equal counts require returning one disputed handle before that burst. -/
+theorem view_tests_iff {slots closes opens : Nat} {a b : List Nat}
+    (ua : a.Nodup) (ub : b.Nodup) (fa : a.length ≤ slots) (fb : b.length ≤ slots) :
+    ViewTests slots closes opens a b ↔ a.Perm b ∨
+      (closes < min a.length b.length ∧
+        (max a.length b.length + opens ≤ slots ∨ closes = 0 ∧ a.length = b.length)) := by
+  have empty (x r : List Nat) : unreturnedViews x r = 0 ↔ x ⊆ r := by
+    simp [unreturnedViews, List.filter_eq_nil_iff, List.subset_def]
+  have full (x : List Nat) : unreturnedViews x [] = x.length := by
+    apply List.length_filter_eq_length_iff.mpr
+    simp
+  have size (x r : List Nat) : unreturnedViews x r ≤ x.length := List.length_filter_le ..
+  constructor
+  · intro tests
+    by_cases eq : a.Perm b
+    · exact .inl eq
+    have short : closes < min a.length b.length := by
+      have shutdown (r : List Nat) (hr : r.length ≤ closes) : a ⊆ r ↔ b ⊆ r := by
+        simpa only [empty] using (tests r hr).1
+      have miss (ha : a.length ≤ closes) : False := by
+        have ba := (shutdown a ha).mp (List.Subset.refl _)
+        have ab := (shutdown b (Nat.le_trans (ub.length_le_of_subset ba) ha)).mpr (List.Subset.refl _)
+        exact eq ((List.perm_ext_iff_of_nodup ua ub).mpr fun _ => ⟨fun h => ab h, fun h => ba h⟩)
+      have miss' (hb : b.length ≤ closes) : False := by
+        have ab := (shutdown b hb).mpr (List.Subset.refl _)
+        exact miss (Nat.le_trans (ua.length_le_of_subset ab) hb)
+      exact Nat.lt_min.mpr ⟨Nat.lt_of_not_ge miss, Nat.lt_of_not_ge miss'⟩
+    refine .inr ⟨short, ?_⟩
+    by_cases room : max a.length b.length + opens ≤ slots
+    · exact .inl room
+    let n := slots - max a.length b.length + 1
+    have probe (r : List Nat) (hr : r.length ≤ closes) := (tests r hr).2 n (by unfold n; omega)
+    have burst := probe [] (by simp)
+    simp only [full, n] at burst
+    have same : a.length = b.length := by
+      rw [Nat.max_def] at burst
+      split at burst <;> omega
+    refine .inr ⟨?_, same⟩
+    apply Decidable.byContradiction
+    intro h
+    apply eq
+    refine (List.perm_ext_iff_of_nodup ua ub).mpr fun i => ?_
+    have detects (x : List Nat) (hx : x.length = a.length) :
+        unreturnedViews x [i] + n ≤ slots ↔ i ∈ x := by
+      have less : unreturnedViews x [i] < x.length ↔ i ∈ x := by
+        simp [unreturnedViews, List.length_filter_lt_length_iff_exists]
+      rw [← less]
+      unfold n
+      rw [same, Nat.max_self]
+      omega
+    exact (detects a rfl).symm.trans ((probe [i] (by simp; omega)).trans (detects b same.symm))
+  · rintro (eq | ⟨short, room⟩) r hr
+    · have same : unreturnedViews a r = unreturnedViews b r := (eq.filter _).length_eq
+      simp [same]
+    · obtain ⟨small, small'⟩ := Nat.lt_min.mp short
+      have left (e : unreturnedViews a r = 0) := ua.length_le_of_subset ((empty a r).mp e)
+      have right (e : unreturnedViews b r = 0) := ub.length_le_of_subset ((empty b r).mp e)
+      refine ⟨⟨fun e => by have := left e; omega, fun e => by have := right e; omega⟩, ?_⟩
+      intro n hn
+      rcases room with enough | ⟨zero, same⟩
+      · have ha := size a r
+        have hb := size b r
+        rw [Nat.max_def] at enough
+        split at enough <;> omega
+      · have er : r = [] := List.length_eq_zero_iff.mp (by omega)
+        simp only [er, full, same, iff_self]
+
 /-- The full row includes both the value and its historical eligibility. -/
 def patchRow {Row : Type} (base : Nat → Row) (i : Nat) (value : Row) : Nat → Row :=
   fun j => if j = i then value else base j
@@ -757,6 +838,44 @@ theorem patchRow_iff {Row : Type} (before after : Nat → Row) (i : Nat) :
   · intro keep
     constructor <;> funext j <;> by_cases h : j = i
     all_goals first | subst j; simp [patchRow] | simp [patchRow, h, keep j h]
+
+/-- Change the occupancy of a seat, leaving the actor's value alone. -/
+def seatStep {S : Type} (seat : S) : Option S → Option S
+  | none => some seat
+  | some _ => none
+
+/-- The same edit works in both directions exactly on a crossing
+    between vacancy and the specified occupancy. -/
+theorem seat_step_iff {S : Type} (seat : S) (a b : Option S) :
+    (seatStep seat a = b ∧ seatStep seat b = a) ↔
+    (a = none ∧ b = some seat) ∨ (a = some seat ∧ b = none) := by
+  cases a <;> cases b <;> simp [seatStep, eq_comm]
+
+/-- Fix the actor. One decoder can replay and undo any edit from a mark
+    and the current occupancy iff each mark identifies the occupied end.
+    The direction of the crossing need not be recoverable from the mark. -/
+theorem seat_summary_iff {I S Mark : Type} (before after : I → Option S)
+    (seat : I → S) (mark : I → Mark)
+    (legal : ∀ i, (before i = none ∧ after i = some (seat i)) ∨
+      (before i = some (seat i) ∧ after i = none)) :
+    (∃ step : Mark → Option S → Option S, ∀ i,
+      step (mark i) (before i) = after i ∧ step (mark i) (after i) = before i) ↔
+    ∀ i j, mark i = mark j → seat i = seat j := by
+  constructor
+  · rintro ⟨step, spec⟩ i j same
+    have read (k : I) : step (mark k) none = some (seat k) := by
+      rcases legal k with ⟨a, b⟩ | ⟨a, b⟩
+      · rw [← a, (spec k).1, b]
+      · rw [← b, (spec k).2, a]
+    exact Option.some.inj (by rw [← read i, ← read j, same])
+  · intro unique
+    classical
+    refine ⟨fun m => if h : ∃ i, mark i = m then seatStep (seat h.choose) else id, ?_⟩
+    intro i
+    have h : ∃ j, mark j = mark i := ⟨i, rfl⟩
+    dsimp only
+    rw [dite_eq_left h, unique _ i h.choose_spec]
+    exact (seat_step_iff _ _ _).mpr (legal i)
 
 private theorem skipGrant {α : Type} [DecidableEq α] (p : α → Option Bool)
     (x : α) (xs : List α) (away : x ∉ xs) :
@@ -1060,18 +1179,34 @@ theorem ticket_iff (r n cap : Nat) (positive : 0 < cap) :
       rw [Nat.succ_mul] at h
       omega
 
-/-- A row published at q and overwritten at u moves to the undo ring at u-2.
-    While q is readable, no later overwrite can reuse that circular slot.
-    For a one-revision window no overwrite is possible in the premise. -/
+/-- Among retained records, the one after the newest in the ring is the
+    only one whose preceding image expires on this turn. -/
+theorem undo_boundary_iff {start now history : Nat} (begun : start ≤ now)
+    (live : now < start + history) :
+    start % history = (now + 1) % history ↔ now + 1 = start + history := by
+  constructor
+  · intro equal
+    apply Nat.le_antisymm (by omega)
+    apply Nat.le_of_not_gt
+    intro earlier
+    have distinct := (ticket_iff start history history (by omega)).mpr (Nat.le_refl _)
+    exact distinct start (now + 1) (by omega) (by omega) earlier equal
+  · intro bound
+    rw [bound, Nat.add_mod_right]
+
+/-- A value installed at q and displaced at u survives both directions
+    of replay. No later write through now can take the backward link at u
+    while the forward record at q is readable. -/
 theorem row_retained {q u now history : Nat} (positive : 0 < q)
     (later : q < u) (saved : u ≤ now) (live : now < q + history) :
     1 < history ∧ ∀ p, u < p → p ≤ now →
-      (u - 2) % (history - 1) ≠ (p - 2) % (history - 1) := by
+      (u - 2) % history ≠ (p - 1) % history := by
   refine ⟨by omega, ?_⟩
   intro p after done
-  have distinct := (ticket_iff (u - 2) (now - u + 1) (history - 1)
-    (by omega)).mpr (by omega)
-  exact distinct (u - 2) (p - 2) (by omega) (by omega) (by omega)
+  rw [show p - 1 = p - 2 + 1 by omega]
+  intro same
+  have := (undo_boundary_iff (by omega) (by omega)).mp same
+  omega
 
 /-- In a stationary room, every replayed roster must be retained and
     its memberships must still be live. Full identities never return after

@@ -7,6 +7,7 @@ package interest
 
 import (
 	"errors"
+	"hash/maphash"
 	"math"
 	"slices"
 
@@ -27,18 +28,6 @@ const (
 	reset
 )
 
-type member struct {
-	id                        locus.ID
-	key, version, observation uint64
-}
-
-// A projected row owns its edit decision for the lifetime of the cut.
-type projected struct {
-	member
-	kind Kind // Zero when the prior observation supplies the value.
-	data []byte
-}
-
 // Sender projects one observer's pinned cuts. Use a single owner for all calls.
 // Construct with NewSender and call Close when the observation ends.
 type Sender struct {
@@ -48,15 +37,19 @@ type Sender struct {
 
 	watch              locus.Subscription
 	cut, last          Cut
-	pinned             bool
+	pinned, rebuild    bool
+	phase              phase
 	through            locus.Version
 	group              locus.Version // Spatial version of the last applied change.
 	rows               []locus.Change
 	head, count        int
-	inside             []locus.ID
+	seed               maphash.Seed
+	buckets            []bucket
+	inside             []resident
 	prev               []member
 	next               []projected
-	phase              phase
+	names              int
+	visits             int // Scheduled value visits, indexed by cursor.
 	generation, serial uint64
 	cursor             int
 }
@@ -64,12 +57,14 @@ type Sender struct {
 // NewSender bounds the complete spatial membership by entities and reserves
 // changes slots for unread crossings. Both bounds must be positive.
 func NewSender(source Source, entities, changes int) (*Sender, error) {
-	if source == nil || !fitsTable[locus.ID](entities, 2) || !fitsTable[projected](entities, 1) || !fitsTable[locus.Change](changes, 1) {
+	if source == nil || !fitsTable[locus.Change](changes, 1) || !fitsTable[bucket](entities, 1) ||
+		!fitsTable[resident](entities, 2) || !fitsTable[member](entities, 1) || !fitsTable[projected](entities, 1) {
 		return nil, ErrInvalid
 	}
 	// A partial spatial version fits the union of its previous and next sets.
 	return &Sender{source: source, generation: 1, rows: make([]locus.Change, changes),
-		inside: make([]locus.ID, 0, 2*entities), prev: make([]member, 0, entities),
+		seed: maphash.MakeSeed(), buckets: make([]bucket, entities),
+		inside: make([]resident, 0, 2*entities), prev: make([]member, 0, entities),
 		next: make([]projected, 0, entities)}, nil
 }
 
@@ -104,6 +99,13 @@ func (s *Sender) discard() error {
 	if s.through == 0 && s.watch.Version() == 0 {
 		return nil
 	}
+	for i := range s.inside {
+		s.bucket(s.inside[i].id).inside = 0
+	}
+	for i := range s.prev {
+		s.bucket(s.prev[i].id).away = 0
+	}
+	s.names, s.visits, s.rebuild = 0, 0, false
 	clear(s.inside)
 	clear(s.prev)
 	s.inside, s.prev = s.inside[:0], s.prev[:0]
@@ -121,25 +123,6 @@ func (s *Sender) cancelWatch() error {
 		return err
 	}
 	s.watch = locus.Subscription{}
-	return nil
-}
-
-func (s *Sender) move(id locus.ID, kind locus.Kind, limit int) error {
-	i := slices.Index(s.inside, id)
-	switch {
-	case kind == locus.Enter && i < 0:
-		if len(s.inside) == limit {
-			return ErrLimit
-		}
-		s.inside = append(s.inside, id)
-	case kind == locus.Exit && i >= 0:
-		last := len(s.inside) - 1
-		s.inside[i] = s.inside[last]
-		s.inside[last] = locus.ID{}
-		s.inside = s.inside[:last]
-	default:
-		return ErrSequence
-	}
 	return nil
 }
 
@@ -195,56 +178,63 @@ func (s *Sender) prefetch() error {
 	return nil
 }
 
-// A stable projection keeps its order. After a membership change, either
-// the entity or the key can identify a conflict in the previous cut.
-func (s *Sender) previous(id locus.ID, key uint64) *member {
-	if i := len(s.next); i < len(s.prev) && s.prev[i].id == id {
-		return &s.prev[i]
-	}
-	for i := range s.prev {
-		old := &s.prev[i]
-		if old.id == id || old.key == key {
-			return old
-		}
-	}
-	return nil
-}
-
-func (s *Sender) capture(id locus.ID) error {
-	v, eligible := s.source.Value(s.cut, id)
+func (s *Sender) capture(slot int) error {
+	r := &s.inside[slot]
+	v, eligible := s.source.Value(s.cut, r.id)
 	if !eligible {
+		if r.link < 0 {
+			r.link = s.prev[-r.link-1].link
+		}
 		return nil
 	}
 	if v.Key == 0 {
 		return ErrSequence
 	}
-	m := projected{member: member{id: id, key: v.Key, version: v.Version}}
-	if old := s.previous(id, v.Key); old != nil {
-		if old.id != id || old.key != v.Key || old.observation == 0 {
+	m := projected{slot: slot, name: name{key: v.Key}, version: v.Version}
+	i := 0
+	if r.link < 0 {
+		i = -r.link
+		old := &s.prev[i-1]
+		if old.key != v.Key || old.observation == 0 {
 			return ErrSequence
 		}
-		// Transfer the observation. Only unmatched rows still owe a Leave.
-		m.observation, old.observation = old.observation, 0
+		m.observation = old.observation
+		if i != len(s.next)+1 {
+			// Release this position before another binding can occupy it.
+			r.link = old.link
+			old.observation = 0
+		}
 		if old.version != v.Version {
 			m.kind = Update
 		}
 	} else {
-		// A key absent from the previous cut may already have entered this one.
-		for i := range s.next {
-			if s.next[i].key == v.Key {
-				return ErrSequence
-			}
+		// A fresh entity cannot take any previous key or a key
+		// already reserved by another arrival in this cut.
+		p := s.keyLink(v.Key)
+		if *p != 0 {
+			return ErrSequence
 		}
 		if s.serial == math.MaxUint64 {
 			return ErrLimit
 		}
+		*p = -(len(s.next) + 1)
 		s.serial++
 		m.kind, m.observation = Enter, s.serial
 	}
 	if m.kind != 0 {
 		m.data = slices.Clip(v.Data)
 	}
-	s.next = append(s.next, m)
+	// At most one eligible value per member of a completed spatial cut.
+	s.next = s.next[:len(s.next)+1]
+	s.next[len(s.next)-1] = m
+	if i != len(s.next) {
+		s.rebuild = true
+	} else if !s.rebuild && m.kind == Update {
+		// Every row so far is a survivor. Its name is indexed in prev,
+		// leaving the new rows' tree links free for the update positions.
+		s.next[s.visits].child[0] = i - 1
+		s.visits++
+	}
 	return nil
 }
 
@@ -366,34 +356,53 @@ func (s *Sender) advance(admit func(Offer) error) error {
 		fallthrough
 	case project:
 		if s.cursor < len(s.inside) {
-			id := s.inside[s.cursor]
+			slot := s.cursor
 			s.cursor++
-			return s.capture(id)
+			return s.capture(slot)
+		}
+		if s.rebuild || len(s.next) != len(s.prev) {
+			s.names, s.visits, s.rebuild = 0, len(s.next), true
 		}
 		s.cursor, s.phase = 0, removals
 		fallthrough
 	case removals:
-		if s.cursor < len(s.prev) {
-			m := s.prev[s.cursor]
-			if m.observation != 0 {
+		if s.rebuild && s.cursor < len(s.prev) {
+			m := &s.prev[s.cursor]
+			same := s.cursor < len(s.next) && s.next[s.cursor].observation == m.observation
+			if m.observation != 0 && !same {
 				if err := admit(Offer{Event: Event{Kind: Leave, Position: pos, Key: m.key, Observation: m.observation}, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
 					return s.incompleteOffer(Leave, err)
 				}
+				// Every away row leaves. No more arrivals can consult
+				// this chain until the next spatial pass.
+				s.bucket(m.id).away = 0
+			}
+			if !same {
+				*m = member{}
 			}
 			s.cursor++
 			return nil
 		}
+		if s.rebuild {
+			s.prev = s.prev[:len(s.next)]
+		}
 		s.cursor, s.phase = 0, values
 		fallthrough
 	case values:
-		if s.cursor < len(s.next) {
-			m := &s.next[s.cursor]
+		if s.cursor < s.visits {
+			i := s.cursor
+			if !s.rebuild {
+				i = s.next[i].child[0]
+			}
+			m := &s.next[i]
 			if m.kind != 0 {
 				event := Event{Kind: m.kind, Position: pos, Key: m.key, Observation: m.observation, Data: m.data}
-				if err := admit(Offer{Event: event, Entity: m.id, Spatial: s.cut.Spatial}); err != nil {
+				if err := admit(Offer{Event: event, Entity: s.inside[m.slot].id, Spatial: s.cut.Spatial}); err != nil {
 					return s.incompleteOffer(m.kind, err)
 				}
+				m.data = nil
 			}
+			s.retain(i, m)
 			s.cursor++
 			return nil
 		}
@@ -401,13 +410,8 @@ func (s *Sender) advance(admit func(Offer) error) error {
 		if err := admit(Offer{Event: Event{Kind: Checkpoint, Position: pos}, Spatial: s.cut.Spatial}); err != nil {
 			return s.incompleteOffer(Checkpoint, err)
 		}
-		if len(s.next) < len(s.prev) {
-			clear(s.prev[len(s.next):])
-		}
-		s.prev = s.prev[:len(s.next)]
-		for i := range s.next {
-			s.prev[i] = s.next[i].member
-		}
+		// Every value visit already returned its payload reference.
+		s.next, s.visits, s.rebuild = s.next[:0], 0, false
 		s.last, s.cursor, s.phase = s.cut, 0, nextCut
 		s.recovering = false
 		s.release()

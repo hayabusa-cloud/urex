@@ -32,9 +32,23 @@ type Actor struct {
 // views), watch slots and payload bytes per actor.
 type Config struct{ History, Views, Watches, Payload int }
 
-type row[R, M comparable] struct {
-	room    R
-	member  M
+type seat[R, M comparable] struct {
+	room   R
+	member M
+}
+
+// A seat edit connects vacancy and exactly one occupancy. The same
+// operation replays it from the previous image and undoes it from the next.
+func (s *seat[R, M]) toggle(occupied seat[R, M]) {
+	var zero M
+	if s.member == zero {
+		*s = occupied
+	} else {
+		*s = seat[R, M]{}
+	}
+}
+
+type value struct {
 	visible bool
 	version uint64
 	length  int
@@ -45,13 +59,16 @@ type entity struct {
 	id    locus.ID
 	shape locus.Shape
 	cell  int
+	view  int // Active slot, or -1. Older views can still be closing.
 }
 
-// Each revision after the baseline changes exactly one actor. Its cell
-// stays readable even if a later revision moves it into the undo ring.
-type change struct {
-	actor, cell int
-	spatial     locus.Version
+// Each revision edits one actor's value or seat. On a seat edit the
+// displaced value slot passes through unchanged and after is negative.
+type change[R, M comparable] struct {
+	actor         int
+	before, after int
+	spatial       locus.Version
+	occupied      seat[R, M]
 }
 
 // World retains a fixed set of actors across room changes. Use the pointer
@@ -64,11 +81,12 @@ type World[R, M comparable] struct {
 	index     map[uint64]int
 	byID      map[locus.ID]int
 	head      interest.Cut
-	recent    []change
-	undo      []int
-	rows      []row[R, M] // Head and undo cells, then one cursor per view.
+	recent    []change[R, M]
+	seats     []seat[R, M] // Head, then one private image per view.
+	values    []value      // Head and view capacity plus History-1 displaced values.
 	data      []byte
-	views     []*View[R, M]
+	views     []*View[R, M] // Each registration owns a private image through Close.
+	free      []int
 	occupants uint64
 	closed    bool
 }
@@ -80,14 +98,16 @@ func New[R, M comparable](c Config, actors []Actor) (*World[R, M], error) {
 	if n == 0 || c.History < 1 || c.Views < 1 || c.Watches < 1 || c.Payload < 0 {
 		return nil, interest.ErrInvalid
 	}
-	// One complete head, one row per earlier revision and one private
-	// baseline per view. Check both the cell count and the two slabs.
+	// Only a value edit needs a displaced payload. All seats are
+	// indexed by actor, independently of the rotating value cells.
 	past := c.History - 1
-	if c.Views >= (math.MaxInt-past)/n || c.History > math.MaxInt/int(unsafe.Sizeof(change{})) {
+	if c.Views >= (math.MaxInt-past)/n || c.History > math.MaxInt/int(unsafe.Sizeof(change[R, M]{})) {
 		return nil, interest.ErrInvalid
 	}
-	count := (c.Views+1)*n + past
-	if count > math.MaxInt/int(unsafe.Sizeof(row[R, M]{})) || c.Payload > math.MaxInt/count {
+	slots := (c.Views + 1) * n
+	count := slots + past
+	if unsafe.Sizeof(seat[R, M]{}) > uintptr(math.MaxInt/slots) ||
+		count > math.MaxInt/int(unsafe.Sizeof(value{})) || c.Payload > math.MaxInt/count {
 		return nil, interest.ErrInvalid
 	}
 	space, err := locus.New(locus.Config{Dimensions: 2, Entities: n, Subscriptions: c.Watches, Snapshots: 1, Writers: 1})
@@ -97,12 +117,16 @@ func New[R, M comparable](c Config, actors []Actor) (*World[R, M], error) {
 	w := &World[R, M]{
 		config: c, space: space, entities: make([]entity, n),
 		index: make(map[uint64]int, n), byID: make(map[locus.ID]int, n),
-		head: interest.Cut{Revision: 1}, recent: make([]change, c.History), undo: make([]int, past),
-		rows: make([]row[R, M], count), data: make([]byte, count*c.Payload),
-		views: make([]*View[R, M], c.Views),
+		head: interest.Cut{Revision: 1}, recent: make([]change[R, M], c.History),
+		seats: make([]seat[R, M], slots), values: make([]value, count), data: make([]byte, count*c.Payload),
+		views: make([]*View[R, M], c.Views), free: make([]int, c.Views),
 	}
-	for i := range w.undo {
-		w.undo[i] = n + i
+	for i := range w.free {
+		w.free[i] = i
+	}
+	// Slot zero receives the first edit. Every other slot supplies a spare.
+	for j := 1; j < len(w.recent); j++ {
+		w.recent[j].before = slots + j - 1
 	}
 	for i, a := range actors {
 		if _, found := w.index[a.Key]; found || a.Key == 0 || len(a.Data) > c.Payload {
@@ -112,7 +136,7 @@ func New[R, M comparable](c Config, actors []Actor) (*World[R, M], error) {
 		if err != nil {
 			return nil, err
 		}
-		w.entities[i] = entity{a.Key, id, a.Shape, i}
+		w.entities[i] = entity{key: a.Key, id: id, shape: a.Shape, cell: i, view: -1}
 		w.index[a.Key], w.byID[id] = i, i
 		w.head.Spatial = v
 		w.store(i, a)
@@ -123,49 +147,44 @@ func New[R, M comparable](c Config, actors []Actor) (*World[R, M], error) {
 // Revision is the last committed application revision.
 func (w *World[R, M]) Revision() uint64 { return w.head.Revision }
 
-func (w *World[R, M]) current(i int) *row[R, M] { return &w.rows[w.entities[i].cell] }
-
 func (w *World[R, M]) bytes(cell int) []byte {
 	start := cell * w.config.Payload
-	end := start + w.rows[cell].length
+	end := start + w.values[cell].length
 	return w.data[start:end:end]
 }
 
 func (w *World[R, M]) store(cell int, a Actor) {
-	r := &w.rows[cell]
+	r := &w.values[cell]
 	r.visible = a.Visible
 	r.version = w.Revision()
 	start := cell * w.config.Payload
 	r.length = copy(w.data[start:start+w.config.Payload], a.Data)
 }
 
-func (w *World[R, M]) copyRow(dst, src int) {
-	w.rows[dst] = w.rows[src]
+func (w *World[R, M]) copyValue(dst, src int) {
+	w.values[dst] = w.values[src]
 	copy(w.bytes(dst), w.bytes(src))
 }
 
-// At revision q, the displaced cell stays in undo until q+H-1. By then
-// even the most recent step that could name it (q-1) has expired.
-// With H=1 only the head is readable and the actor changes in place.
-func (w *World[R, M]) advance(i int, spatial locus.Version) (old, next int) {
-	e := &w.entities[i]
-	old = e.cell
-	if len(w.undo) != 0 {
-		j := (w.head.Revision - 1) % uint64(len(w.undo))
-		e.cell, w.undo[j] = w.undo[j], old
+// Revision q goes in slot (q-2) mod H. The following slot still serves
+// forward replay, but its preceding image has expired. Take its backward
+// link for this edit. With H=1 no backward link is ever used.
+func (w *World[R, M]) advance(i int, spatial locus.Version) *change[R, M] {
+	j := int((w.head.Revision - 1) % uint64(len(w.recent)))
+	next := j + 1
+	if next == len(w.recent) {
+		next = 0
 	}
-	w.recent[w.head.Revision%uint64(len(w.recent))] = change{i, e.cell, spatial}
+	c := &w.recent[j]
+	c.actor, c.spatial, c.before = i, spatial, w.recent[next].before
 	w.head = interest.Cut{Revision: w.head.Revision + 1, Spatial: spatial}
-	return old, e.cell
+	return c
 }
 
-func (w *World[R, M]) membership(i int, room R, member M) {
-	old, next := w.advance(i, w.head.Spatial)
-	if old != next {
-		w.copyRow(next, old)
-	}
-	r := &w.rows[next]
-	r.room, r.member = room, member
+func (w *World[R, M]) changeSeat(i int, occupied seat[R, M]) {
+	c := w.advance(i, w.head.Spatial)
+	c.after, c.occupied = -1, occupied
+	w.seats[i].toggle(occupied)
 }
 
 // Update changes geometry, visibility and payload in one turn. A refused
@@ -193,9 +212,12 @@ func (w *World[R, M]) Update(a Actor) error {
 		}
 		e.shape = a.Shape
 	}
-	old, next := w.advance(i, v)
-	w.rows[next] = w.rows[old]
-	w.store(next, a)
+	c := w.advance(i, v)
+	if len(w.recent) > 1 {
+		e.cell, c.before = c.before, e.cell
+	}
+	c.after, c.occupied = e.cell, seat[R, M]{}
+	w.store(e.cell, a)
 	return nil
 }
 
@@ -204,7 +226,7 @@ func (w *World[R, M]) Update(a Actor) error {
 func (w *World[R, M]) CanSeat(key uint64) bool {
 	i, ok := w.index[key]
 	var zero M
-	return !w.closed && ok && w.current(i).member == zero && math.MaxUint64-w.Revision() >= w.occupants+2
+	return !w.closed && ok && w.seats[i].member == zero && math.MaxUint64-w.Revision() >= w.occupants+2
 }
 
 // Seat applies an effective admission. The caller supplies unique, fresh
@@ -216,7 +238,7 @@ func (w *World[R, M]) Seat(key uint64, room R, member M) error {
 	if member == empty || room == absent || member != member || room != room || !w.CanSeat(key) {
 		return interest.ErrInvalid
 	}
-	w.membership(w.index[key], room, member)
+	w.changeSeat(w.index[key], seat[R, M]{room, member})
 	w.occupants++
 	return nil
 }
@@ -226,17 +248,15 @@ func (w *World[R, M]) Seat(key uint64, room R, member M) error {
 func (w *World[R, M]) Leave(key uint64, member M) (*View[R, M], error) {
 	i, ok := w.index[key]
 	var empty M
-	var absent R
-	if w.closed || !ok || member == empty || w.current(i).member != member {
+	if w.closed || !ok || member == empty || w.seats[i].member != member {
 		return nil, interest.ErrInvalid
 	}
-	w.membership(i, absent, empty)
+	w.changeSeat(i, w.seats[i])
 	w.occupants--
-	for _, v := range w.views {
-		if v != nil && v.live && v.actor == i {
-			v.end()
-			return v, nil
-		}
+	if slot := w.entities[i].view; slot >= 0 {
+		v := w.views[slot]
+		v.end()
+		return v, nil
 	}
 	return nil, nil
 }
@@ -246,13 +266,8 @@ func (w *World[R, M]) Close() error {
 	if w.closed {
 		return nil
 	}
-	if w.occupants != 0 {
+	if w.occupants != 0 || len(w.free) != len(w.views) {
 		return iox.ErrWouldBlock
-	}
-	for _, v := range w.views {
-		if v != nil {
-			return iox.ErrWouldBlock
-		}
 	}
 	if _, err := w.space.Close(); err != nil {
 		return err

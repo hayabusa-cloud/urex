@@ -18,7 +18,9 @@ Return `nil` from the sink once it accepts the whole event. If it accepts a pref
 
 The source and sink can wrap their error signals with `%w`. Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resume when the source or sink can advance. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
 
-`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. A checkpoint with no edits advances `Position` in constant time. [Executable example](example_test.go)
+`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. [Executable example](example_test.go)
+
+A checkpoint publishes all edits in constant time, even when every key changes. On the first edit to a row, the receiver saves its old value descriptor and links. Lookups follow the last published revision until the checkpoint advances it. A reset drops both roots. The [key index](rows.go) visits at most 65 rows per lookup, one for the root and one per key bit.
 
 Two observers of the same region can publish at different times. After an entity leaves, one peer can still see it while the other has applied its departure. To compare both views at a chosen revision of the same application history, record each answer when its receiver publishes that revision. Copy any value bytes the comparison will need later. [Two-owner regression](framed/observers_test.go)
 
@@ -27,6 +29,14 @@ When a replacement arrives in pieces, use `Receiver.ApplyPart(e, offset, total)`
 ## Supplying the world
 
 `Source.Open` transfers an unread `locus.Subscription` and pins a baseline for that watch's region. Its positive spatial version can be the registration version, its immediate predecessor, or a later version covered by the watch. `Source.Next` pins the next consecutive application revision, including changes to policy or payload alone. Values must stay readable through `Release`. The sender waits for spatial coverage through the cut before it projects the entities. Size `NewSender` for the maximum spatial membership, including ineligible entities.
+
+An entity visible at two consecutive checkpoints keeps its key and observation, even if it left the region and returned between cuts. To give that key to another entity, publish a view without the key first or start a new generation with a reset. A departure still reserves its key while the sender prepares the next view.
+
+The [sender](projection.go) links each observation to its spatial row. If the first entity loses eligibility, capture can still read every remaining observation directly even though the visible positions shift. An entity that leaves the region can recover its observation on reentry before the next cut. Spatial changes compare full IDs in hash buckets, so their cost depends on collisions. A key search visits at most 65 rows.
+
+When the same entities remain visible in the same order, the sender visits only the changed values after capture. A different order or membership requires a pass over the old rows for departures and another over the new rows to rebuild the key index and links. Neither case needs a table copy at the checkpoint.
+
+Even an unchanged view requires a value check for every spatial member. Check permission for the whole target view on each checkpoint attempt, including the entities that needed no update. [Ordered updates](projection_test.go) · [Carried permissions](examples/scene/source_test.go)
 
 The final watch batch can contain crossings through the version immediately before closure. The sender keeps those crossings for the cuts that use them. Later revisions can still change eligibility or payload at that spatial version. If a cut requires a newer spatial version, `Step` returns `locus.ErrClosed`.
 
@@ -38,8 +48,8 @@ Applying the reset clears the receiver's view. The next baseline may repeat the 
 
 ## Measuring checkpoints
 
-The sender benchmark measures a complete successor cut with unchanged values at 1, 64 and 4,096 visible entities. It checks that only the checkpoint is offered after the baseline. The receiver benchmark keeps one entity visible, varies the number of reserved slots, and compares a checkpoint alone with a one-byte update followed by a checkpoint. Both exclude construction and baseline publication.
+The sender benchmarks measure complete cuts. An unchanged view of 1, 64 or 4,096 entities produces only a checkpoint. With 8, 64 or 4,096 entities in the region, `shift` removes and restores the first visible entity and `replace` alternates between two disjoint halves. The receiver benchmarks cover two workloads. One keeps a single entity visible and compares a checkpoint alone with a one-byte update followed by a checkpoint. The other fills every slot, reads and removes the oldest key, replaces it in two parts and checks the old loan before publication. All exclude construction and baseline publication.
 
 ```sh
-GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|ReceiverCheckpoint)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
+GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|SenderChurn|ReceiverCheckpoint|ReceiverTurnover)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
 ```

@@ -8,24 +8,32 @@ package scene
 
 import "math/bits"
 
-// Leaf words hold consecutive actor indices. Earlier words summarize
-// nonempty children. Bit p in the flat prefix names child word p+1.
+// Bit i reports whether word i+1 is nonempty if that word exists.
+// All remaining bits name actors, even in a word that also has links.
 type targets struct {
 	words []uint64
-	first int // first leaf word
+	first int // bit of the first actor in declaration order
 }
 
 func newTargets(n int) targets {
-	leaves := (n + 63) / 64
+	// W words spend W-1 bits on links, leaving 63W+1 for actors.
+	count := max(1, (n+61)/63)
+	// Depth-first traversal visits the deepest bits first, then wraps
+	// once to the actors just after the links on the preceding level.
 	first := 0
-	for width := 1; width < leaves; width *= 64 {
-		first += width
+	for first < count-1 {
+		first = (first + 1) * 64
 	}
-	return targets{words: make([]uint64, first+leaves), first: first}
+	return targets{words: make([]uint64, count), first: first}
 }
 
+func (t targets) slots() int { return 63*len(t.words) + 1 }
+
 func (t targets) set(i int, present bool) {
-	i += t.first * 64
+	i += t.first
+	if i >= 64*len(t.words) {
+		i -= t.slots()
+	}
 	for {
 		j := i / 64
 		mask := uint64(1) << (i % 64)
@@ -42,16 +50,19 @@ func (t targets) set(i int, present bool) {
 	}
 }
 
-// All leaves are at the same depth. Visit occupied branches from low to
-// high so even a retry sees the first refusal in actor declaration order.
+// Check in declaration order up to the first refusal on every attempt.
 func (v *View[R, M]) checkTargets(d Disclosure[M], node int) error {
 	for m := v.target.words[node]; m != 0; m &= m - 1 {
-		bit := bits.TrailingZeros64(m)
+		i := node*64 + bits.TrailingZeros64(m)
 		var err error
-		if node < v.target.first {
-			err = v.checkTargets(d, node*64+bit+1)
+		if i < len(v.target.words)-1 {
+			err = v.checkTargets(d, i+1)
 		} else {
-			err = v.checkRow(d, (node-v.target.first)*64+bit)
+			i -= v.target.first
+			if i < 0 {
+				i += v.target.slots()
+			}
+			err = v.checkRow(d, i)
 		}
 		if err != nil {
 			return err

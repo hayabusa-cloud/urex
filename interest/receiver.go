@@ -7,12 +7,6 @@ package interest
 
 import "math"
 
-type entry struct {
-	key, observation uint64
-	length           int
-	bank             int
-}
-
 // The staged row holds the identity, total length and destination bank.
 type partialValue struct {
 	kind Kind
@@ -21,13 +15,15 @@ type partialValue struct {
 }
 
 // Receiver publishes complete checkpoints from a single ordered sequence of events.
-// Construct a fresh receiver per observer and serialize all calls.
+// Use a fresh receiver per observer. Serialize calls and do not copy a live receiver.
 type Receiver struct {
 	generation        uint64
 	lastRevision      uint64 // Last published checkpoint across all generations.
-	pendingRevision   uint64 // Zero means no edits await publication and both tables agree.
+	pendingRevision   uint64 // Zero between cuts. All edits in one cut carry the same revision.
 	highest           uint64
-	published, staged []entry
+	published, staged int // One root for readers and one for edits.
+	rows              []receiverRow
+	free              int
 	storage           []byte
 	stride            int
 	part              partialValue
@@ -37,14 +33,14 @@ type Receiver struct {
 
 // NewReceiver reserves two payload slots per entity so that incomplete changes
 // preserve every published value. A zero payload bound permits empty values.
+// Checkpoints and resets take constant work. Lookups visit at most 65 rows.
 func NewReceiver(entities, maxPayload int) (*Receiver, error) {
-	if !fitsTable[entry](entities, 2) || maxPayload < 0 ||
+	if !fitsTable[receiverRow](entities, 1) || maxPayload < 0 ||
 		maxPayload != 0 && entities > math.MaxInt/2/maxPayload {
 		return nil, ErrInvalid
 	}
-	return &Receiver{generation: 1, published: make([]entry, entities),
-		staged: make([]entry, entities), storage: make([]byte, entities*2*maxPayload),
-		stride: maxPayload}, nil
+	return &Receiver{generation: 1, rows: make([]receiverRow, 0, entities),
+		storage: make([]byte, entities*2*maxPayload), stride: maxPayload}, nil
 }
 
 // Position reports the current generation and its last published revision.
@@ -56,18 +52,10 @@ func (r *Receiver) Position() Position {
 	return Position{Generation: r.generation, Revision: r.lastRevision}
 }
 
-func entryIndex(set []entry, key uint64) int {
-	for i := range set {
-		if set[i].key == key {
-			return i
-		}
-	}
-	return -1
-}
-
-func (r *Receiver) bytes(i int, e entry) []byte {
-	base := (2*i + e.bank) * r.stride
-	return r.storage[base : base+e.length : base+e.length]
+func (r *Receiver) bytes(i int, e *entry) []byte {
+	base := (2*(i-1) + e.bank()) * r.stride
+	end := base + e.length()
+	return r.storage[base:end:end]
 }
 
 // Lookup returns an observation number and read-only bytes borrowed until
@@ -76,11 +64,11 @@ func (r *Receiver) Lookup(key uint64) (uint64, []byte, bool) {
 	if key == 0 {
 		return 0, nil, false
 	}
-	i := entryIndex(r.published, key)
-	if i < 0 {
+	i, _, _ := r.find(r.published, r.lastRevision, key)
+	if i == 0 {
 		return 0, nil, false
 	}
-	e := r.published[i]
+	e := r.rows[i-1].at(r.lastRevision)
 	return e.observation, r.bytes(i, e), true
 }
 
@@ -120,8 +108,8 @@ func (r *Receiver) apply(e Event, offset, total int) error {
 		if !anonymous || e.Revision != 0 || e.Generation == 0 || e.Generation != r.generation+1 {
 			return ErrSequence
 		}
-		clear(r.published)
-		clear(r.staged)
+		r.published, r.staged, r.free = 0, 0, 0
+		r.rows = r.rows[:0]
 		r.generation, r.hasCheckpoint = e.Generation, false
 		r.pendingRevision, r.highest = 0, 0
 		r.part = partialValue{}
@@ -133,8 +121,8 @@ func (r *Receiver) apply(e Event, offset, total int) error {
 		return ErrSequence
 	}
 	if p := r.part; p.kind != 0 {
-		row := r.staged[p.row]
-		if e.Kind != p.kind || e.Key != row.key || e.Observation != row.observation || total != row.length || offset != p.next {
+		row := &r.rows[p.row-1].current
+		if e.Kind != p.kind || e.Key != row.key || e.Observation != row.observation || total != row.length() || offset != p.next {
 			return ErrSequence
 		}
 		r.writePart(p.row, e, offset)
@@ -147,37 +135,35 @@ func (r *Receiver) apply(e Event, offset, total int) error {
 		if !anonymous {
 			return ErrSequence
 		}
-		if r.pendingRevision != 0 {
-			copy(r.published, r.staged)
-			r.pendingRevision = 0
-		}
-		r.lastRevision, r.hasCheckpoint = e.Revision, true
+		// Advancing the reader to this cut exposes every staged link and bank.
+		r.published, r.lastRevision = r.staged, e.Revision
+		r.pendingRevision, r.hasCheckpoint = 0, true
 		return nil
 	}
 	r.pendingRevision = e.Revision
 	if e.Key == 0 || e.Observation == 0 {
 		return ErrSequence
 	}
-	i := entryIndex(r.staged, e.Key)
+	i, parent, side := r.find(r.staged, e.Revision, e.Key)
 	switch e.Kind {
 	case Enter:
-		if i >= 0 || e.Observation <= r.highest {
+		if i != 0 || e.Observation <= r.highest {
 			return ErrSequence
 		}
-		i = entryIndex(r.staged, 0)
-		if i < 0 {
+		i = r.insert(parent, side)
+		if i == 0 {
 			return ErrLimit
 		}
 		r.highest = e.Observation
 	case Update, Leave:
-		if i < 0 || r.staged[i].observation != e.Observation {
+		if i == 0 || r.rows[i-1].current.observation != e.Observation {
 			return ErrSequence
 		}
 		if e.Kind == Leave {
 			if total != 0 {
 				return ErrSequence
 			}
-			r.staged[i] = entry{}
+			r.remove(i, parent, side)
 			return nil
 		}
 	default:
@@ -187,16 +173,18 @@ func (r *Receiver) apply(e Event, offset, total int) error {
 		return ErrLimit
 	}
 	// Even after its old key leaves, the published bank at this slot is borrowed.
-	r.staged[i] = entry{e.Key, e.Observation, total, 1 - r.published[i].bank}
+	s := r.edit(i)
+	s.current.key, s.current.observation = e.Key, e.Observation
+	s.current.span = 2*total + (1 - s.before.bank())
 	r.writePart(i, e, 0)
 	return nil
 }
 
 func (r *Receiver) writePart(i int, e Event, offset int) {
-	row := r.staged[i]
+	row := &r.rows[i-1].current
 	copy(r.bytes(i, row)[offset:], e.Data)
 	next := offset + len(e.Data)
-	if next == row.length {
+	if next == row.length() {
 		r.part = partialValue{}
 	} else {
 		r.part = partialValue{kind: e.Kind, row: i, next: next}

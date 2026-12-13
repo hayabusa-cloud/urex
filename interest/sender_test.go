@@ -312,7 +312,7 @@ func TestCloseReleasesPinnedCut(t *testing.T) {
 			t.Fatalf("after close: pin %v, releases %d", w.pin, w.releases)
 		}
 	}
-	if s.source != nil || s.rows != nil || s.inside != nil || s.prev != nil || s.next != nil {
+	if s.source != nil || s.rows != nil || s.buckets != nil || s.inside != nil || s.prev != nil || s.next != nil {
 		t.Fatal("closed sender retained its source or projection storage")
 	}
 }

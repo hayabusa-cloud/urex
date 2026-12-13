@@ -8,6 +8,7 @@ package scene
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"code.hybscloud.com/iox"
@@ -45,7 +46,7 @@ func seated(t testing.TB, c Config, actors []Actor) *World[int, int] {
 			}
 		}
 		for i := range w.entities {
-			if m := w.current(i).member; m != 0 {
+			if m := w.seats[i].member; m != 0 {
 				if _, err := w.Leave(w.entities[i].key, m); err != nil {
 					t.Fatal(err)
 				}
@@ -84,11 +85,11 @@ func TestHistoryBounds(t *testing.T) {
 				update(0)
 			}
 			want := len(w.entities)*(slots+1) + h - 1
-			if len(w.rows) != want || len(w.data) != want {
-				t.Fatal(h, slots, len(w.rows), len(w.data))
+			if len(w.values) != want || len(w.data) != want {
+				t.Fatal(h, slots, len(w.values), len(w.data))
 			}
 			var seen [256]bool
-			for i := range w.rows {
+			for i := range w.values {
 				p := w.bytes(i)
 				if len(p) != 1 || p[0] == 0 || seen[p[0]] {
 					t.Fatal(h, slots, i, p)
@@ -99,7 +100,7 @@ func TestHistoryBounds(t *testing.T) {
 	}
 }
 
-func openSource(t *testing.T, w *World[int, int], key int) *source[int, int] {
+func openSource(t testing.TB, w *World[int, int], key int) *source[int, int] {
 	t.Helper()
 	s := &attach(t, w, key, allow).source
 	watch, cut, err := s.Open()
@@ -112,6 +113,63 @@ func openSource(t *testing.T, w *World[int, int], key int) *source[int, int] {
 		}
 	})
 	return s
+}
+
+func TestSeatReplayPreservesValues(t *testing.T) {
+	const size = 1 << 16
+	a := actor(2, 1, true, 2)
+	w := seated(t, Config{4, 1, 1, size}, []Actor{actor(1, 0, true, 1), a})
+	s := openSource(t, w, 1)
+	t.Cleanup(func() { s.Release(s.cut) })
+	next := func() {
+		t.Helper()
+		s.Release(s.cut)
+		if _, err := s.Next(s.cut); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Move the value out of its initial cell before changing membership.
+	a.Data = make([]byte, size)
+	for i := range a.Data {
+		a.Data[i] = byte(i)
+	}
+	if err := w.Update(a); err != nil {
+		t.Fatal(err)
+	}
+	next()
+	cell, version := w.entities[1].cell, w.Revision()
+	if cell == 1 || !slices.Equal(w.bytes(s.base+1), a.Data) {
+		t.Fatal("value was not displaced and replayed")
+	}
+	values, data := slices.Clone(w.values), slices.Clone(w.data)
+	member := 2
+	for range 3 {
+		// Fill the ring with two changes of membership before catching up.
+		start := member
+		for range 2 {
+			if v, err := w.Leave(2, member); err != nil || v != nil {
+				t.Fatal(v, err)
+			}
+			member++
+			if err := w.Seat(2, member, member); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for m := start; m < member; m++ {
+			next()
+			if w.seats[s.base+1] != (seat[int, int]{}) || s.prior != (priorValue[int]{2, m, version}) {
+				t.Fatal("departure", m, s.prior)
+			}
+			next()
+			if got := w.seats[s.base+1]; got != (seat[int, int]{m + 1, m + 1}) || s.prior.member != 0 {
+				t.Fatal("admission", m, got, s.prior)
+			}
+		}
+		if w.entities[1].cell != cell || !slices.Equal(w.values, values) || !slices.Equal(w.data, data) {
+			t.Fatal("seat changes disturbed value storage")
+		}
+	}
 }
 
 func TestHistoryMatchesSnapshots(t *testing.T) {
@@ -127,12 +185,12 @@ func TestHistoryMatchesSnapshots(t *testing.T) {
 		s := openSource(t, w, 1)
 		cut := s.cut
 		model := image{{1, 1, true, 1, "\x01"}, {1, 2, true, 1, "\x02"}, {1, 3, true, 1, "\x03"}}
-		check := func(rev uint64, cells [3]int, want image) {
+		check := func(rev uint64, seats []seat[int, int], cells [3]int, want image) {
 			t.Helper()
 			for i, cell := range cells {
-				r := w.rows[cell]
+				r := w.values[cell]
 				p := w.bytes(cell)
-				got := state{r.room, r.member, r.visible, r.version, string(p)}
+				got := state{seats[i].room, seats[i].member, r.visible, r.version, string(p)}
 				if got != want[i] || len(p) != cap(p) {
 					t.Fatal(h, rev, i, got, want[i])
 				}
@@ -168,17 +226,35 @@ func TestHistoryMatchesSnapshots(t *testing.T) {
 				recent[j] = model
 			}
 			// Reconstruct the entire window backwards without a reader.
+			seats := [3]seat[int, int](w.seats[:3])
 			cells := [3]int{w.entities[0].cell, w.entities[1].cell, w.entities[2].cell}
+			// The head and the H-1 live backward links partition every
+			// value cell outside the private image, even on seat edits.
+			seen := make(map[int]bool)
+			for _, cell := range cells {
+				seen[cell] = true
+			}
 			for j := h - 1; j >= 0; j-- {
 				q := cut.Revision + uint64(j) + 1
-				check(q, cells, recent[j])
+				check(q, seats[:], cells, recent[j])
 				if j > 0 {
-					c := w.recent[(q-1)%uint64(h)]
-					cells[c.actor] = w.undo[(q-2)%uint64(h-1)]
+					c := w.recent[(q-2)%uint64(h)]
+					seen[c.before] = true
+					if c.after < 0 {
+						seats[c.actor].toggle(c.occupied)
+					} else {
+						cells[c.actor] = c.before
+					}
+				}
+			}
+			for cell := range w.values {
+				private := cell >= s.base && cell < s.base+len(view)
+				if seen[cell] == private {
+					t.Fatal("value partition", h, cut, cell, seen)
 				}
 			}
 			// Replay the same window forwards from the untouched cursor.
-			check(cut.Revision, view, before)
+			check(cut.Revision, w.seats[s.base:], view, before)
 			for _, want := range recent {
 				s.Release(cut)
 				next, err := s.Next(cut)
@@ -186,7 +262,7 @@ func TestHistoryMatchesSnapshots(t *testing.T) {
 					t.Fatal(h, cut, next, err)
 				}
 				cut = next
-				check(cut.Revision, view, want)
+				check(cut.Revision, w.seats[s.base:], view, want)
 			}
 		}
 		s.Release(cut)
@@ -284,7 +360,7 @@ func TestFailedMovePreservesImage(t *testing.T) {
 	start := w.Revision()
 	bad := actor(1, 1, false, 42)
 	bad.Shape = locus.Shape{}
-	if err := w.Update(bad); err != locus.ErrShape || w.Revision() != start || !w.current(0).visible || w.bytes(w.entities[0].cell)[0] != 1 {
+	if err := w.Update(bad); err != locus.ErrShape || w.Revision() != start || !w.values[w.entities[0].cell].visible || w.bytes(w.entities[0].cell)[0] != 1 {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != iox.ErrWouldBlock {
