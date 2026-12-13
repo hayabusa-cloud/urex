@@ -26,7 +26,9 @@ To use a path alone, set `dispatch.Limits{PathBytes: 24, Depth: 2}` and replace 
 routes.Action(fill, dispatch.Code(0x2101), dispatch.Path("/match/fill"))
 ```
 
-One `Action` call gives all its names the same guard and middleware instances. Separate calls build separate chains, even with the same handler. [Move once by either name](../../dispatch/example_test.go)
+`Require` checks the current access grant. For a rule that also needs the decoded body, use `RequireView`. Both run after exact name lookup and before middleware. A failed check returns `dispatch.Denied`.
+
+One `Action` call gives all its names the same guards and middleware instances. Separate calls build separate chains, even with the same handler. [Move once by either name](../../dispatch/example_test.go)
 
 ## Choosing a room
 
@@ -93,14 +95,14 @@ In the test, `sess.RunExpr` returns the decision to the client and the roster ch
 | `Leave` | `0x2103` | `/match/leave` | Exact membership | 40 |
 | `Status` | `0x2104` | `/match/status` | None | 0 |
 
-Four zero bytes select pool 0. Omitting those bytes makes a `Fill` request invalid. The [admission tests](protocol_test.go) check that malformed requests and unknown names leave the action’s allowance intact.
+Four zero bytes select pool 0. Omitting those bytes makes a `Fill` request invalid. In the [admission test](protocol_test.go), a custom guard allows only pool 0. Requesting pool 1 by either name returns `dispatch.Denied` and leaves the allowance available for pool 0.
 
 | `Decode` result | Example |
 |---|---|
 | `dispatch.Invalid` | The argument has the wrong size, a required generation or sequence is zero, or the table disallows paths and receives one. |
 | `dispatch.Miss` | A well-formed name is absent from the table or the protocol. A shared table can accept `/match/x` through `Table.Apply` while the room protocol rejects it as unknown. |
-| `dispatch.Denied` | The request is valid and the name resolves, but the current grant fails the guard. |
-| `dispatch.Hit` | The guard passes and the middleware chain returns the original command. |
+| `dispatch.Denied` | The request is valid and the name resolves, but a guard rejects the caller or request. |
+| `dispatch.Hit` | All guards pass and the middleware chain returns the original command. |
 
 `Decode` checks the input before running the guard or middleware. It checks the returned command afterward. A chain that changes the command also produces `dispatch.Invalid`.
 
@@ -136,6 +138,22 @@ From the repository root on a supported Linux host, compile once and collect two
 ```
 
 The [build benchmarks](../../dispatch/benchmark_test.go) measure compilation after declaration. `BenchmarkBuild` gives each of 1,024 actions a code and a path. Compare no reservations, shared prefixes and individual reservations. `BenchmarkBuildGroups` spreads 1,024 codes across 1, 32 or 1,024 groups. Each action inherits two requirements and one identity wrapper.
+
+`BenchmarkBuildDepth` inserts 0, 32 or 1,024 empty groups between a shared code reservation and 1,024 siblings. Each sibling adds one guard to the root guard. The builder counts each group once to assign subtree sizes, then checks each matching reservation by range. Registration and its group numbering happen before the timed loop.
+
+`BenchmarkBuildInheritance` measures table construction. `BenchmarkGuards` measures calls to `Apply` that succeed, fail the grant check or fail the body check. Both use 1,024 codes split evenly between two branches, with one action per child. Every action needs a grant and a positive body. The builder constructs one wrapper per action in each layout.
+
+| Layout | Grant and wrapper | Body check | Stored guard entries | Links |
+|---|---|---|---:|---:|
+| `root` | Root | Root | 2 | 0 |
+| `split` | Root | Each child | 1,025 | 0 |
+| `paired` | Each branch | Each branch | 4 | 0 |
+| `branches` | Each branch | Each child | 1,026 | 1,022 |
+| `children` | Each child | Each child | 2,048 | 0 |
+
+In `paired` the even and odd codes select two distinct guard paths. One bit per action selects the path. On a 64-bit target the index needs 128 bytes for the keys, 32 for the two spans and 64 for the descriptor. Direct spans for all 1,024 actions would take 16,384 bytes. These counts exclude handlers, guard expressions, the table header and allocator rounding.
+
+In `branches` one child per branch follows the grant directly. Each of the other 511 children shares that grant through a link. Every resolved request checks the current grant, including calls through aliases.
 
 [`BenchmarkDispatch`](../../dispatch/lookup_test.go) compares `table` and `map` with the same probes, validation, permission check and handlers. Compare matching sizes and outcomes. The timed loop excludes setup and decoding.
 

@@ -119,6 +119,53 @@ func TestReservationOrder(t *testing.T) {
 	}
 }
 
+func TestReservationGrowth(t *testing.T) {
+	root := program()
+	left, right := root.Group(), root.Group()
+	left.ReserveBits(0x1000, 4)
+	right.ReservePath("/right")
+	empty, err := root.Build()
+	if err != nil || empty == nil {
+		t.Fatal(empty, err)
+	}
+	right.Action(body, dispatch.Path("/right"))
+	code := dispatch.Code(0x1001)
+	made := 0
+	root.Use(func(next handler) handler {
+		made++
+		if made == 1 {
+			// Activate a previously unused owner during construction.
+			left.Group().Action(body, code, dispatch.Path("/left/a"))
+		}
+		return next
+	})
+	first, err := root.Build()
+	if err != nil || made != 1 {
+		t.Fatal(err, made)
+	}
+	if _, st := empty.Apply(dispatch.Path("/right"), cove.Observe(true, 7)); st != dispatch.Miss {
+		t.Fatal(st)
+	}
+	// The right subtree now spans nonconsecutive registration IDs.
+	right.Group().Action(body, dispatch.Code(2), dispatch.Path("/right/b"))
+	second, err := root.Build()
+	if err != nil || made != 4 {
+		t.Fatal(err, made)
+	}
+	for _, name := range []dispatch.Name{code, dispatch.Path("/left/a"), dispatch.Path("/right/b")} {
+		if _, st := first.Apply(name, cove.Observe(true, 7)); st != dispatch.Miss {
+			t.Fatal(name, st)
+		}
+		if got, st := second.Apply(name, cove.Observe(true, 7)); st != dispatch.Hit || got != 7 {
+			t.Fatal(name, got, st)
+		}
+	}
+	left.Action(body, dispatch.Code(0x1002), dispatch.Path("/right/c"))
+	if bad, err := root.Build(); err != dispatch.ErrRoutes || bad != nil || made != 4 {
+		t.Fatal(bad, err, made)
+	}
+}
+
 func TestBadRoutes(t *testing.T) {
 	for i, invalid := range []func(*routes){
 		func(r *routes) { r.Use(nil) },
@@ -259,12 +306,100 @@ func TestGroupSnapshot(t *testing.T) {
 	check(second, two, 0, dispatch.Denied)
 }
 
+func TestConstructorSnapshot(t *testing.T) {
+	root := program()
+	middle := root.Group()
+	inner := middle.Group().Group()
+	var trace string
+	record := func(tag string) dispatch.Middleware[bool, int, int] {
+		return func(next handler) handler {
+			trace += tag
+			return next
+		}
+	}
+	root.Use(record("a"))
+	root.Use(record("b"))
+	middle.Use(record("c"))
+	refuse := false
+	middle.Use(func(next handler) handler {
+		trace += "d"
+		if refuse {
+			return nil
+		}
+		return next
+	})
+	inner.Use(func(next handler) handler {
+		trace += "e"
+		// Extend both an active list and one that has yet to run.
+		inner.Use(record("f"))
+		root.Use(record("g"))
+		return next
+	})
+	inner.Action(body, dispatch.Code(0), dispatch.Path("/alias"))
+	middle.Action(body, dispatch.Code(1))
+
+	// The second build sees exactly the additions from the first.
+	for _, want := range []string{"edcba" + "dcba", "fedcgba" + "dcgba"} {
+		trace = ""
+		if table, err := root.Build(); err != nil || table == nil || trace != want {
+			t.Fatal(err, trace, "want", want)
+		}
+	}
+	// No further local or outer constructor or later action may run.
+	trace, refuse = "", true
+	if table, err := root.Build(); err != dispatch.ErrRoutes || table != nil || trace != "ffed" {
+		t.Fatal(table, err, trace)
+	}
+}
+
+func TestGuardOrder(t *testing.T) {
+	type view = cove.View[int, int]
+	r := dispatch.New[int, int, int](dispatch.Limits{PathBytes: 8, Depth: 1})
+	g := r.Group()
+	var trace string
+	// Declare the child first. Within the root a view check precedes a context check.
+	g.RequireView(cove.ExprAtom(func(v view) bool { trace += " limit"; return v.Value <= v.Ctx }))
+	r.RequireView(cove.ExprAtom(func(v view) bool { trace += "step"; return v.Value > 0 }))
+	r.Require(cove.ExprAtom(func(limit int) bool { trace += " grant"; return limit > 0 }))
+	r.Use(func(next dispatch.Handler[int, int, int]) dispatch.Handler[int, int, int] {
+		return func(v view) int {
+			trace += " wrap"
+			v.Value++ // Delegation does not recheck the new distance.
+			return next(v) + next(v)
+		}
+	})
+	code, path := dispatch.Code(1), dispatch.Path("/move")
+	g.Action(func(v view) int { trace += " run"; return v.Value }, code, path)
+	table, err := r.Build()
+	if err != nil || trace != "" {
+		t.Fatal(err, trace)
+	}
+	g.RequireView(cove.ExprFalse[view]()) // Only future tables see this guard.
+	check := func(name dispatch.Name, limit, step, want int, status dispatch.Status, calls string) {
+		t.Helper()
+		trace = ""
+		got, st := table.Apply(name, cove.Observe(limit, step))
+		if got != want || st != status || trace != calls {
+			t.Fatalf("%v limit %d step %d: got %d %v %q, want %d %v %q", name, limit, step, got, st, trace, want, status, calls)
+		}
+	}
+	check(dispatch.Path("/.."), 3, 3, 0, dispatch.Invalid, "")
+	check(dispatch.Code(2), 3, 3, 0, dispatch.Miss, "")
+	for _, name := range []dispatch.Name{code, path} {
+		check(name, 3, 0, 0, dispatch.Denied, "step")
+		check(name, 0, 3, 0, dispatch.Denied, "step grant")
+		check(name, 2, 3, 0, dispatch.Denied, "step grant limit")
+		check(name, 3, 3, 8, dispatch.Hit, "step grant limit wrap run run")
+	}
+}
+
 func TestAliasHistories(t *testing.T) {
 	code, path := dispatch.Code(1), dispatch.Path("/one")
 	for _, names := range [][]dispatch.Name{{code}, {path}, {code, path}} {
 		r := program()
 		checks := 0
 		r.Require(cove.ExprAtom(func(grant bool) bool { checks++; return grant }))
+		r.RequireView(cove.ExprAtom(func(v cove.View[bool, int]) bool { return v.Value > 0 }))
 		r.Use(func(next handler) handler {
 			allowed := true
 			return func(v cove.View[bool, int]) int {
@@ -286,10 +421,20 @@ func TestAliasHistories(t *testing.T) {
 				checks, calls = 0, 0
 				// Denial leaves the allowance intact. Changing the name cannot renew it.
 				_, denied := table.Apply(first, cove.Observe(false, 7))
+				_, invalidStep := table.Apply(first, cove.Observe(true, -1))
+				if denied != dispatch.Denied || invalidStep != dispatch.Denied || checks != 2 || calls != 0 {
+					t.Fatal(names, first, denied, invalidStep, checks, calls)
+				}
 				a, sa := table.Apply(first, cove.Observe(true, 7))
 				b, sb := table.Apply(second, cove.Observe(true, 7))
-				if denied != dispatch.Denied || sa != dispatch.Hit || sb != dispatch.Hit || a != 14 || b != 0 || checks != 3 || calls != 2 {
-					t.Fatal(names, first, second, denied, a, b, checks, calls)
+				if sa != dispatch.Hit || sb != dispatch.Hit || a != 14 || b != 0 || checks != 4 || calls != 2 {
+					t.Fatal(names, first, second, a, b, checks, calls)
+				}
+				if n := testing.AllocsPerRun(50, func() {
+					table.Apply(first, cove.Observe(true, -1))
+					table.Apply(second, cove.Observe(true, 7))
+				}); n != 0 {
+					t.Fatal(names, first, second, n)
 				}
 			}
 		}
