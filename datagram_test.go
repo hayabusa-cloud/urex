@@ -187,8 +187,13 @@ func BenchmarkDatagramPollRetainedInputs(b *testing.B) {
 
 func bindUDP4Host(t *testing.T, host *urex.Datagrams) {
 	t.Helper()
-	s, err := sock.ListenUDP("udp4", &sock.UDPAddr{IP: net.IPv4zero})
+	// The two hosts are distinguished by port, so bind the second without reuse.
+	s, err := sock.NewNetUDPSocket(false)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Bind(sock.NewSockaddrInet4([4]byte{}, 0)); err != nil {
+		_ = s.Close()
 		t.Fatal(err)
 	}
 	if err := host.BindFD(int32(s.FD().Raw())); err != nil {

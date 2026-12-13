@@ -128,12 +128,17 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     strategy: *native-matrix
     timeout-minutes: 15
+    env:
+      RESULTS_ARTIFACT: urex-results-${{ matrix.target.arch }}-${{ matrix.go-version }}-${{ github.run_attempt }}
+    outputs:
+      coverage-artifact: ${{ steps.tests.outputs.coverage-artifact }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: urex-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
           path: ${{ runner.temp }}/urex-tests
       - name: Run normal, race and selected coverage binaries
+        id: tests
         shell: bash
         env:
           EXPECT_COVERAGE: ${{ matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x' }}
@@ -190,11 +195,13 @@ jobs:
             packages=(dispatch lobby lobby/bridge examples/match examples/lobbytcp interest/examples/scene)
             for pkg in "${packages[@]}"; do check_coverage "${pkg##*/}" "$pkg"; done
             check_coverage roomview "${packages[@]}" lobby/internal/vacancy
+            # A publisher can rerun without rerunning the coverage producer.
+            echo "coverage-artifact=$RESULTS_ARTIFACT" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: urex-results-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          name: ${{ env.RESULTS_ARTIFACT }}
           path: ${{ runner.temp }}/urex-results/
           if-no-files-found: warn
           retention-days: 7
@@ -228,7 +235,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: urex-results-amd64-1.27.x
+          name: ${{ needs.native.outputs.coverage-artifact }}
           path: ${{ runner.temp }}/urex-results
       - uses: codecov/codecov-action@v7
         with:

@@ -20,7 +20,7 @@ import (
 type packetWireHarness struct {
 	rt       *Runtime
 	host     *Datagrams
-	peer     *sock.UDPConn
+	peer     *sock.NetSocket
 	out, in  packetBuffer
 	pending  Packet
 	finished int
@@ -155,11 +155,15 @@ func newPacketWireHarness(t testing.TB, attempts bool) *packetWireHarness {
 		_ = local.Close()
 		t.Fatal(err)
 	}
-	h.peer, err = sock.ListenUDP4(&sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	// Bind without reuse so the peer cannot share the host's echo port.
+	h.peer, err = sock.NewNetUDPSocket(false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.peer.Close() })
+	if err := h.peer.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)); err != nil {
+		t.Fatal(err)
+	}
 	h.out.data, h.in.data = make([]byte, 32), make([]byte, 32)
 	copy(h.out.data, "packet payload")
 	h.out.send(32, DatagramPath{Peer: p.LocalAddr()})
