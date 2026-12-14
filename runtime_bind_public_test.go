@@ -9,6 +9,7 @@ package urex_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 
 	"code.hybscloud.com/urex"
@@ -164,7 +165,15 @@ func TestPromotedContainerOwnership(t *testing.T) {
 }
 
 func TestNilPromotedHandler(t *testing.T) {
+	type echo struct{ *urex.EchoHandler }
+	type mux struct{ *urex.ServeMux }
+	type driver struct{ *urex.Driver }
+	type packets struct{ *urex.Datagrams }
 	for _, h := range []any{
+		&struct{ *echo }{},
+		&struct{ *mux }{},
+		&struct{ *driver }{},
+		&struct{ *packets }{},
 		&struct{ *urex.ServeMux }{},
 		&struct{ *urex.CodeDispatcher }{},
 		&struct {
@@ -182,6 +191,66 @@ func TestNilPromotedHandler(t *testing.T) {
 		if rt != nil || !errors.Is(err, urex.ErrInvalidHandlerGraph) {
 			t.Errorf("%T: runtime=%p err=%v", h, rt, err)
 		}
+	}
+}
+
+func TestNilIntermediateReceiver(t *testing.T) {
+	type extra struct{ *urex.EchoHandler }
+	type wrapper struct {
+		*urex.ServeMux
+		*extra
+	}
+	// The mux supplies the callbacks. The promoted owner query must cross
+	// the nil extra pointer before it can reach the echo handler.
+	h := &wrapper{ServeMux: new(urex.ServeMux)}
+	calls := 0
+	h.OnDisconnect(func(context.Context, urex.Conn) { calls++ })
+	root := new(urex.ServeMux)
+	opts := urex.RuntimeOptions{Options: []uring.OptionFunc{bindingTestRing, func(*uring.Options) {
+		root.Handle(h)
+	}}}
+	rt, err := urex.NewRuntime(root, opts)
+	if rt != nil {
+		rt.Stop()
+		t.Fatal("accepted a missing receiver during setup")
+	}
+	if !errors.Is(err, urex.ErrInvalidHandlerGraph) {
+		t.Fatalf("NewRuntime error = %v", err)
+	}
+
+	bound := new(urex.ServeMux)
+	newLifetimeRuntime(t, bound)
+	func() {
+		defer func() {
+			if got := recover(); got != urex.ErrInvalidHandlerGraph {
+				t.Fatalf("late registration panic = %v", got)
+			}
+		}()
+		bound.Handle(h)
+	}()
+	h.extra = &extra{urex.NewEchoHandler(nil)}
+	bound.Handle(h)
+	bound.HandleDisconnect(t.Context(), 1)
+	if calls != 1 {
+		t.Fatalf("got %d callbacks for one accepted registration", calls)
+	}
+}
+
+func TestCustomChildPanicPropagates(t *testing.T) {
+	// A nil dereference in application code must escape even when the
+	// runtime reaches the provider through a built-in container.
+	type wrapper struct{ *publicRuntimeContainer }
+	root := new(urex.ServeMux)
+	root.HandleAny(new(wrapper))
+	defer func() {
+		if p := recover(); p == nil {
+			t.Fatal("missing panic from RuntimeChildren")
+		} else if _, ok := p.(runtime.Error); !ok {
+			t.Fatalf("RuntimeChildren panic = %v", p)
+		}
+	}()
+	if rt, _ := urex.NewRuntime(root, urex.RuntimeOptions{}); rt != nil {
+		rt.Stop()
 	}
 }
 

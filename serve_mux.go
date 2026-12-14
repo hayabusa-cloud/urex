@@ -51,8 +51,9 @@ func (m *ServeMux) Handle(h Handler) {
 //
 // An unbound mux defers graph validation to [NewRuntime]. A bound mux
 // validates before binding or registering any callbacks. It panics with
-// [ErrInvalidHandlerGraph] for a nil node, a child provider passed by value
-// or a new service. Existing [Driver] and [Datagrams] services may be shared.
+// [ErrInvalidHandlerGraph] for a nil node, a nil pointer on the path to a
+// built-in receiver, a child provider passed by value or a new service.
+// Existing [Driver] and [Datagrams] services may be shared.
 // A node owned by another runtime causes a panic with [ErrHandlerBound].
 func (m *ServeMux) HandleAny(h any) {
 	if m.rt != nil {

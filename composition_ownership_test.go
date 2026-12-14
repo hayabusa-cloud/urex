@@ -168,6 +168,31 @@ func bindingTestRing(o *uring.Options) {
 	o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18
 }
 
+type panickingBinder struct{ publicRuntimeBinder }
+
+func (h *panickingBinder) BindRuntime(rt *urex.Runtime) {
+	h.rt = rt
+	panic(h)
+}
+
+func TestNewRuntimeReleasesRingOnBinderPanic(t *testing.T) {
+	h := new(panickingBinder)
+	func() {
+		defer func() {
+			if got := recover(); got != h {
+				t.Fatalf("binder panic = %v, want %p", got, h)
+			}
+		}()
+		if rt, _ := urex.NewRuntime(h, urex.RuntimeOptions{Options: []uring.OptionFunc{bindingTestRing}}); rt != nil {
+			rt.Stop()
+		}
+	}()
+	if fd := h.rt.Ring().RingFD(); fd >= 0 {
+		h.rt.Ring().Stop()
+		t.Fatalf("failed construction retained ring fd %d", fd)
+	}
+}
+
 func TestNewRuntimeRejectsValueContainerAddedDuringOption(t *testing.T) {
 	type wrapper struct{ *urex.CodeDispatcher }
 	mux := new(urex.ServeMux)

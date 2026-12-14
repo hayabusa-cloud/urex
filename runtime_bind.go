@@ -9,6 +9,7 @@ package urex
 import (
 	"context"
 	"reflect"
+	"runtime"
 )
 
 type runtimeRef struct {
@@ -226,32 +227,9 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 	if markSeen(v, seen) {
 		return nil
 	}
-	if b, ok := v.(runtimeBinder); ok {
-		owner, valid := b.runtimeOwner()
-		if !valid {
-			return ErrInvalidHandlerGraph
-		}
-		if owner != nil && owner != rt {
-			return ErrHandlerBound
-		}
-	}
-	if h, ok := v.(driverProvider); ok {
-		d := h.runtimeDriver()
-		if d == nil || d.options.Step == nil {
-			return ErrInvalidHandlerGraph
-		}
-		if err := validateServiceOwner(d.runtime, rt); err != nil {
-			return err
-		}
-	}
-	if h, ok := v.(datagramProvider); ok {
-		p := h.runtimeDatagrams()
-		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
-			return ErrInvalidHandlerGraph
-		}
-		if err := validateServiceOwner(p.runtime, rt); err != nil {
-			return err
-		}
+	children, err := inspectBuiltin(v, rt)
+	if err != nil {
+		return err
 	}
 	if b, ok := v.(interface{ BindRuntime(*Runtime) }); ok {
 		owner, ok := b.(RuntimeBinder)
@@ -265,11 +243,9 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 	if _, ok := v.(ConnFinalizer); ok && rv.Kind() != reflect.Pointer {
 		return ErrInvalidHandlerGraph
 	}
-	if cp, ok := v.(runtimeChildrenProvider); ok {
-		for _, child := range cp.runtimeChildren() {
-			if err := validateAnyRuntime(child, rt, seen); err != nil {
-				return err
-			}
+	for _, child := range children {
+		if err := validateAnyRuntime(child, rt, seen); err != nil {
+			return err
 		}
 	}
 	if cp, ok := v.(RuntimeChildrenProvider); ok {
@@ -280,6 +256,51 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 		}
 	}
 	return nil
+}
+
+// A promoted method can fault on a nil intermediate pointer before its
+// receiver check runs. Only inspect urex's private accessors here. Custom
+// hooks and descent into children must run outside this recovery scope.
+func inspectBuiltin(v any, rt *Runtime) (children []any, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(runtime.Error); !ok {
+				panic(p)
+			}
+			err = ErrInvalidHandlerGraph
+		}
+	}()
+	if b, ok := v.(runtimeBinder); ok {
+		owner, valid := b.runtimeOwner()
+		if !valid {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if owner != nil && owner != rt {
+			return nil, ErrHandlerBound
+		}
+	}
+	if h, ok := v.(driverProvider); ok {
+		d := h.runtimeDriver()
+		if d == nil || d.options.Step == nil {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if err := validateServiceOwner(d.runtime, rt); err != nil {
+			return nil, err
+		}
+	}
+	if h, ok := v.(datagramProvider); ok {
+		p := h.runtimeDatagrams()
+		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if err := validateServiceOwner(p.runtime, rt); err != nil {
+			return nil, err
+		}
+	}
+	if cp, ok := v.(runtimeChildrenProvider); ok {
+		return cp.runtimeChildren(), nil
+	}
+	return nil, nil
 }
 
 // bindRuntimeGraph binds every reachable runtime-aware node. The graph

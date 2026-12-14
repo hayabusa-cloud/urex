@@ -49,7 +49,7 @@ Use `RuntimeChildrenProvider` to expose a custom container's children. Keep the 
 
 Embedding `*urex.ServeMux` or `*urex.CodeDispatcher` can give a wrapper `s` the same child traversal. A mux that registers `s` may then reach `s` again during binding, even if its data callback never forwards an event. Use `mux.HandleAny(&s)` to keep that traversal. If the wrapper only needs a reference, use a named field such as `mux *urex.ServeMux`. [Registration tests](../../runtime_bind_public_test.go)
 
-That traversal binds the embedded container itself. Later registrations on the embedded mux inherit its runtime. Initialize embedded handlers before registration. If competing methods hide a dependency, list it explicitly in `RuntimeChildren`.
+That traversal binds the embedded container itself. Later registrations on the embedded mux inherit its runtime. Initialize every pointer along the path to an embedded handler. A nil pointer anywhere along a built-in binding path causes `ErrInvalidHandlerGraph`. If competing methods hide a dependency, list it explicitly in `RuntimeChildren`.
 
 A bound instance belongs to one runtime for its lifetime. `NewRuntime` checks the graph before and after ring options run. It returns `ErrInvalidHandlerGraph` for a provider passed by value. If an option registers a shared dependency on another bound mux, that registration stands and construction returns `ErrHandlerBound`.
 
