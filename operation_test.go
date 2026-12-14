@@ -386,15 +386,43 @@ func TestFileWritesOnAppendFile(t *testing.T) {
 		t.Fatalf("cursor after positional append = %d, %v, want 0", pos, err)
 	}
 	completeFileOp(t, b, urex.WriteOp{FD: fd, Buf: []byte("W"), Offset: -1})
-	if res := completeFileOp(t, b, urex.SyncOp{FD: fd}); res != 0 {
-		t.Fatalf("fsync = %d, want 0", res)
-	}
 	data, err := os.ReadFile(f.Name())
 	if err != nil || string(data) != offsetFileData+"XYZW" {
 		t.Fatalf("append contents = %q, %v", data, err)
 	}
 	if pos, err := app.Seek(0, io.SeekCurrent); err != nil || pos != int64(len(data)) {
 		t.Fatalf("cursor after current-position append = %d, %v, want %d", pos, err, len(data))
+	}
+}
+
+func TestSyncOp(t *testing.T) {
+	f, err := iofd.NewMemFD("sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	b := newTestBackend(t)
+	if n := completeFileOp(t, b, urex.WriteOp{FD: f.Raw(), Buf: []byte("x")}); n != 1 {
+		t.Fatalf("write = %d, want 1", n)
+	}
+	if res := completeFileOp(t, b, urex.SyncOp{FD: f.Raw()}); res != 0 {
+		t.Fatalf("fsync = %d, want 0", res)
+	}
+
+	// A pipe distinguishes fsync from an unconditional successful completion.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	tok, err := b.Submit(urex.SyncOp{FD: int32(w.Fd())})
+	if err != nil || tok == 0 {
+		t.Fatalf("submit pipe fsync = %d, %v", tok, err)
+	}
+	c := pollOne(t, b, tok)
+	if !errors.Is(c.Err, zcall.Errno(zcall.EINVAL)) || c.Value.Res != -int32(zcall.EINVAL) {
+		t.Fatalf("pipe fsync = %+v, want EINVAL", c)
 	}
 }
 
