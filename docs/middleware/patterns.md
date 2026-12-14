@@ -33,7 +33,9 @@ Place `MessageBoundaryMiddleware` or `FramerMiddleware` before a handler that re
 
 ## Runtime binding
 
-Pass `nil` to built-in middleware that takes a runtime during setup. `NewRuntime` binds it before serving. A custom handler that needs the runtime implements `RuntimeBinder` on a non-nil pointer.
+Use `NewEchoHandler`, `NewForwardHandler`, `NewEffHandler` or `NewSessionHandler` even when embedding the handler. Pass `nil` for the runtime to defer binding until `NewRuntime`. For example, `urex.NewEchoHandler(nil)` is ready for registration. A zero-value `urex.EchoHandler` lacks the runtime reference and fails registration with `ErrInvalidHandlerGraph`.
+
+Built-in middleware that takes a runtime also accepts `nil` during setup. A custom handler that needs the runtime implements `RuntimeBinder` on a non-nil pointer.
 
 ```go
 type runtimeHandler struct {

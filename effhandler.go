@@ -22,6 +22,7 @@ import (
 const DefaultEffPendingDataLimit = 1 << 20
 
 // EffHandler bridges kont algebraic effects with the urex event loop.
+// Use [NewEffHandler] to supply the protocol before registration.
 // Each accepted connection maintains a [ConnSuspensionView], a contextualized
 // [kont.Suspension] paired with ambient [ConnContext] via [cove], that
 // is advanced when data arrives. The computation yields [SendDataOp],
@@ -148,7 +149,7 @@ func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}]
 
 func (h *EffHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
 func (h *EffHandler) runtimeOwner() (*Runtime, bool) {
-	if h == nil {
+	if h == nil || h.rt == nil {
 		return nil, false
 	}
 	return h.rt.get(), true

@@ -14,6 +14,7 @@ import (
 )
 
 // EchoHandler echoes received data back to the sender via the [Runtime].
+// Use [NewEchoHandler] to initialize it before registration.
 // Embedded [NoopHandler] methods handle all other events.
 type EchoHandler struct {
 	NoopHandler
@@ -36,7 +37,7 @@ func (h *EchoHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 
 func (h *EchoHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
 func (h *EchoHandler) runtimeOwner() (*Runtime, bool) {
-	if h == nil {
+	if h == nil || h.rt == nil {
 		return nil, false
 	}
 	return h.rt.get(), true
@@ -51,7 +52,7 @@ type DiscardHandler struct {
 func (DiscardHandler) HandleData(context.Context, Conn, []byte) {}
 
 // ForwardHandler forwards received data from one connection to another
-// via the [Runtime]. The destination is determined by a mapping function.
+// via the [Runtime]. Use [NewForwardHandler] to supply the destination mapping.
 type ForwardHandler struct {
 	NoopHandler
 	rt    *runtimeRef
@@ -79,7 +80,7 @@ func (h *ForwardHandler) HandleData(ctx context.Context, conn Conn, data []byte)
 
 func (h *ForwardHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
 func (h *ForwardHandler) runtimeOwner() (*Runtime, bool) {
-	if h == nil {
+	if h == nil || h.rt == nil {
 		return nil, false
 	}
 	return h.rt.get(), true
