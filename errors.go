@@ -93,11 +93,12 @@ var (
 	// their backing resources; a later Shutdown or Stop call retries the drain.
 	ErrDrainTimeout = errors.New("urex: stop drain timeout")
 
-	// ErrInvalidHandlerGraph indicates a nil node, an uninitialized service,
-	// a new service added after construction, an uninspectable RuntimeBinder,
-	// or a custom binder, finalizer, or child provider without stable pointer
-	// identity. The graph identifies each pointer by its dynamic type and
-	// address so validation can terminate on cycles.
+	// ErrInvalidHandlerGraph indicates a nil node or a nil pointer on a
+	// built-in binding path, an uninitialized service, a new service added
+	// after construction, an uninspectable RuntimeBinder,
+	// or a custom binder, custom finalizer, or child provider passed by value.
+	// Child providers require typed pointer identity even when traversal
+	// comes from an embedded handler.
 	ErrInvalidHandlerGraph = errors.New("urex: invalid handler graph")
 
 	// ErrHandlerBound indicates that a handler graph node, policy, or native

@@ -256,11 +256,12 @@ func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Fram
 // BoundRuntime. Reachable [ConnFinalizer] instances are registered for
 // mandatory connection cleanup.
 //
-// [ErrInvalidHandlerGraph] rejects typed nil nodes, uninitialized services
-// and custom child containers without stable typed pointer identity.
+// [ErrInvalidHandlerGraph] rejects typed nil nodes, nil pointers on the
+// path to a built-in receiver, uninitialized services and child providers
+// passed by value. See [RuntimeChildrenProvider].
 // [ErrInvalidParam] rejects conflicting, uninitialized, mismatched, or
 // under-budget Policy, Framed, and Stream options.
-func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
+func NewRuntime(handler Handler, opts RuntimeOptions) (result *Runtime, err error) {
 	if handler == nil {
 		handler = NoopHandler{}
 	}
@@ -291,12 +292,19 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	ring := backend.Ring()
+	// Ownership transfers only on a successful return. A custom hook can
+	// panic during validation or binding while the ring is still idle.
+	defer func() {
+		if result == nil {
+			err = joinRuntimeErrors(err, ring.Stop())
+		}
+	}()
 	if len(opts.Options) != 0 {
 		// A caller option can register handlers or construct another runtime.
 		// The ring is still idle and no binding has been published.
 		policy, storage, err = opts.resolveBindings(handler)
 		if err != nil {
-			return nil, joinRuntimeErrors(err, ring.Stop())
+			return nil, err
 		}
 	}
 	opts.Framed = storage

@@ -9,6 +9,7 @@ package urex
 import (
 	"context"
 	"reflect"
+	"runtime"
 )
 
 type runtimeRef struct {
@@ -30,12 +31,13 @@ func (r *runtimeRef) get() *Runtime {
 	return r.rt
 }
 
-// runtimeBinder is implemented by handler types that hold a late-bound
-// *Runtime (typically via *runtimeRef). [bindRuntimeGraph] invokes
-// bindRuntime exactly once per reachable handler before serving begins.
+// runtimeBinder records the owner of a built-in handler when the handler
+// first joins a runtime, either at construction or through a bound mux.
+// A promoted method may have a nil receiver even on a non-nil wrapper.
+// Only (nil, true) denotes an available handler.
 type runtimeBinder interface {
 	bindRuntime(*Runtime)
-	boundRuntime() *Runtime
+	runtimeOwner() (owner *Runtime, valid bool)
 }
 
 // Embedding can expose a mux, a driver and a datagram host on the same
@@ -103,7 +105,7 @@ func (h *connMiddleware) bindRuntime(rt *Runtime) {
 	h.registered = true
 }
 
-func (h *connMiddleware) boundRuntime() *Runtime { return h.rt.get() }
+func (h *connMiddleware) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
 // Poll excludes nested accepts on one runtime, so only the last visit
 // can repeat. Clear it on retirement before the descriptor can be reused.
@@ -175,24 +177,21 @@ type connCloseFinalizer interface {
 	finalizeClose(Conn, *connSendState)
 }
 
-// runtimeChildrenProvider is implemented by container handlers that
-// wrap one or more sub-handlers. The graph walker recurses into every
-// returned child uniformly. Returning nil means leaf or self-bound.
-//
-// Built-in container handlers that wrap a single downstream handler
-// inherit the implementation from [delegatingHandler] for free; only
-// containers with multiple children or shared state override it.
+// runtimeChildrenProvider exposes the children of a built-in container.
+// Embedding can promote this method to a caller's value type.
 type runtimeChildrenProvider interface {
 	runtimeChildren() []any
 }
 
 // RuntimeChildrenProvider exposes children held by a custom container handler
 // so [NewRuntime] can bind every runtime-aware node in the accepted graph.
-// Implementations must be non-nil pointers so graph cycles have stable typed
-// identity. Returned values may be Handlers or other RuntimeChildrenProvider
-// containers, and every returned value must be non-nil. RuntimeChildren must
-// leave the graph and bindings unchanged. Children must remain stable during
-// traversal and after binding. Use [ServeMux.HandleAny] for late registration.
+// Pass every child provider as a non-nil pointer, including wrappers that
+// inherit child traversal by embedding a *ServeMux or *CodeDispatcher.
+//
+// The graph must be finite. RuntimeChildren must return stable, non-nil
+// children without changing the graph or bindings. After binding, add
+// children only through [ServeMux.HandleAny] or [ServeMux.Handle].
+// Serialize registration with runtime use.
 type RuntimeChildrenProvider interface {
 	RuntimeChildren() []any
 }
@@ -202,10 +201,7 @@ type runtimeNodeID struct {
 	ptr uintptr
 }
 
-// validateRuntimeGraph rejects typed nil nodes and public child
-// containers without stable typed pointer identity. Stable identity is
-// required to prove cycle termination before the runtime allocates kernel
-// resources.
+// validateRuntimeGraph checks identity and ownership before binding.
 func validateRuntimeGraph(h Handler) error {
 	return validateAnyRuntime(h, nil, make(map[runtimeNodeID]struct{}))
 }
@@ -221,36 +217,19 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 			return ErrInvalidHandlerGraph
 		}
 	}
-	if _, ok := v.(RuntimeChildrenProvider); ok {
-		if rv.Kind() != reflect.Pointer {
+	// Even an empty provider can gain a cycle when a mux appends it.
+	if rv.Kind() != reflect.Pointer {
+		switch v.(type) {
+		case runtimeChildrenProvider, RuntimeChildrenProvider:
 			return ErrInvalidHandlerGraph
 		}
 	}
 	if markSeen(v, seen) {
 		return nil
 	}
-	if b, ok := v.(runtimeBinder); ok {
-		if owner := b.boundRuntime(); owner != nil && owner != rt {
-			return ErrHandlerBound
-		}
-	}
-	if h, ok := v.(driverProvider); ok {
-		d := h.runtimeDriver()
-		if d == nil || d.options.Step == nil {
-			return ErrInvalidHandlerGraph
-		}
-		if err := validateServiceOwner(d.runtime, rt); err != nil {
-			return err
-		}
-	}
-	if h, ok := v.(datagramProvider); ok {
-		p := h.runtimeDatagrams()
-		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
-			return ErrInvalidHandlerGraph
-		}
-		if err := validateServiceOwner(p.runtime, rt); err != nil {
-			return err
-		}
+	children, err := inspectBuiltin(v, rt)
+	if err != nil {
+		return err
 	}
 	if b, ok := v.(interface{ BindRuntime(*Runtime) }); ok {
 		owner, ok := b.(RuntimeBinder)
@@ -264,11 +243,9 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 	if _, ok := v.(ConnFinalizer); ok && rv.Kind() != reflect.Pointer {
 		return ErrInvalidHandlerGraph
 	}
-	if cp, ok := v.(runtimeChildrenProvider); ok {
-		for _, child := range cp.runtimeChildren() {
-			if err := validateAnyRuntime(child, rt, seen); err != nil {
-				return err
-			}
+	for _, child := range children {
+		if err := validateAnyRuntime(child, rt, seen); err != nil {
+			return err
 		}
 	}
 	if cp, ok := v.(RuntimeChildrenProvider); ok {
@@ -281,10 +258,53 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 	return nil
 }
 
-// bindRuntimeGraph walks the handler graph starting at h and binds every
-// reachable built-in or public runtime-aware node. Package containers use the
-// internal contracts; custom containers use [RuntimeChildrenProvider], and
-// custom runtime-aware leaves use [RuntimeBinder].
+// A promoted method can fault on a nil intermediate pointer before its
+// receiver check runs. Only inspect urex's private accessors here. Custom
+// hooks and descent into children must run outside this recovery scope.
+func inspectBuiltin(v any, rt *Runtime) (children []any, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(runtime.Error); !ok {
+				panic(p)
+			}
+			err = ErrInvalidHandlerGraph
+		}
+	}()
+	if b, ok := v.(runtimeBinder); ok {
+		owner, valid := b.runtimeOwner()
+		if !valid {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if owner != nil && owner != rt {
+			return nil, ErrHandlerBound
+		}
+	}
+	if h, ok := v.(driverProvider); ok {
+		d := h.runtimeDriver()
+		if d == nil || d.options.Step == nil {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if err := validateServiceOwner(d.runtime, rt); err != nil {
+			return nil, err
+		}
+	}
+	if h, ok := v.(datagramProvider); ok {
+		p := h.runtimeDatagrams()
+		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
+			return nil, ErrInvalidHandlerGraph
+		}
+		if err := validateServiceOwner(p.runtime, rt); err != nil {
+			return nil, err
+		}
+	}
+	if cp, ok := v.(runtimeChildrenProvider); ok {
+		return cp.runtimeChildren(), nil
+	}
+	return nil, nil
+}
+
+// bindRuntimeGraph binds every reachable runtime-aware node. The graph
+// must have passed validation and remained stable since that walk.
 func bindRuntimeGraph(h any, rt *Runtime) {
 	if h == nil || rt == nil {
 		return
@@ -336,9 +356,8 @@ func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
 
 // markSeen records typed pointer values to short-circuit graph cycles. The
 // dynamic type distinguishes an enclosing struct from an offset-zero child at
-// the same address. Non-pointer values pass through unmarked. Public containers
-// are validated as non-nil pointers before traversal; package-internal value
-// containers are acyclic by construction.
+// the same address. Validation ensures that every node with children can
+// be marked before descent. Only leaves can pass through unmarked.
 func markSeen(v any, seen map[runtimeNodeID]struct{}) bool {
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {

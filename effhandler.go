@@ -147,7 +147,12 @@ func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}]
 }
 
 func (h *EffHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *EffHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *EffHandler) runtimeOwner() (*Runtime, bool) {
+	if h == nil {
+		return nil, false
+	}
+	return h.rt.get(), true
+}
 
 func (h *EffHandler) runtime() *Runtime { return h.rt.get() }
 

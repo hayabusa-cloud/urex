@@ -40,20 +40,21 @@ type ServeMux struct {
 // compile-time assertion
 var _ Handler = (*ServeMux)(nil)
 
-// Handle registers h for all event types.
+// Handle registers h for all events under the rules of [ServeMux.HandleAny].
 func (m *ServeMux) Handle(h Handler) {
 	m.HandleAny(h)
 }
 
 // HandleAny registers h for whichever fine-grained handler interfaces it
-// implements. This allows registering a struct that only satisfies a subset
-// of the full [Handler] interface. When the mux is already runtime-bound,
-// HandleAny panics with [ErrInvalidHandlerGraph] rather than accepting a typed
-// nil handler or a custom child container without stable typed pointer
-// identity. A bound mux may refer to an existing [Driver] or [Datagrams]
-// host. Adding a new service panics with [ErrInvalidHandlerGraph]. A node
-// owned by another runtime causes [ErrHandlerBound]. Validation precedes
-// changes to either bindings or registrations.
+// implements. Pass a child provider as a non-nil pointer, even when it
+// inherits child traversal by embedding a *ServeMux or *CodeDispatcher.
+//
+// An unbound mux defers graph validation to [NewRuntime]. A bound mux
+// validates before binding or registering any callbacks. It panics with
+// [ErrInvalidHandlerGraph] for a nil node, a nil pointer on the path to a
+// built-in receiver, a child provider passed by value or a new service.
+// Existing [Driver] and [Datagrams] services may be shared.
+// A node owned by another runtime causes a panic with [ErrHandlerBound].
 func (m *ServeMux) HandleAny(h any) {
 	if m.rt != nil {
 		if err := validateAnyRuntime(h, m.rt, make(map[runtimeNodeID]struct{})); err != nil {
@@ -228,15 +229,14 @@ func (m *ServeMux) OnStop(fn func(context.Context)) {
 	m.onStop = append(m.onStop, fn)
 }
 
-func (m *ServeMux) bindRuntime(rt *Runtime) { m.rt = rt }
-func (m *ServeMux) boundRuntime() *Runtime  { return m.rt }
+// Embedding can promote traversal while hiding a separate binder. Keep
+// ownership and child expansion on the same receiver, even through aliases.
+type muxBinding ServeMux
 
-// runtimeChildren exposes every registered handler/sub-graph for uniform
-// graph binding. Entries are stored as `any` because [ServeMux.HandleAny]
-// accepts fine-grained handler subsets that may not satisfy the full
-// [Handler] interface.
 func (m *ServeMux) runtimeChildren() []any {
-	out := make([]any, len(m.registered))
-	copy(out, m.registered)
-	return out
+	return []any{(*muxBinding)(m)}
 }
+
+func (m *muxBinding) bindRuntime(rt *Runtime)        { m.rt = rt }
+func (m *muxBinding) runtimeOwner() (*Runtime, bool) { return m.rt, true }
+func (m *muxBinding) runtimeChildren() []any         { return m.registered }

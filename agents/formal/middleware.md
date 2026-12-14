@@ -95,8 +95,11 @@ When message and suffix bytes share backing storage, downstream delegation must 
 
 ```text
 admitGraph(G,r) requires
-  every_runtime_aware_owner_in(G) in {unbound, r}
-  /\ stable_non_nil_pointer(custom_binder, child_provider, finalizer)
+  finite(G) /\ stable_during_walk(G)
+  /\ every_runtime_aware_owner_in(G) in {unbound, r}
+  /\ for each v in G,
+       (custom_binder(v) \/ custom_finalizer(v) \/ provides_children(v))
+       -> stable_non_nil_pointer(v)
 rejectGraph(G,r) -> bindings_unchanged /\ registrations_unchanged
 bind(h,r) -> lifetime_owner(h)=r
 
@@ -120,12 +123,18 @@ An earlier `OnClose` observer can [publish a new participant](../../middleware_l
 
 An entry can be removed after publication only when no possible continuation of the observed history still reads it. [`Delivery.retention_iff`](../../proofs/Urex/Room.lean) gives the exact condition for preserving all reads when removal is irreversible. At a wrapper return, an enclosing observer or a later branch can still read the entry. The runtime sees the end of the entire delivery. It registers the [shared map](../../connctx.go) once and removes the entry there. Each wrapper uses the entry published by the first delivered accept in that admission.
 
+Either child interface makes a node a provider, including a method promoted through embedding. Even an empty provider needs a key because appending a [subscriber](../../runtime_bind_public_test.go) can close a cycle. [Validation](../../runtime_bind.go) marks each provider by dynamic type and address before visiting its children. A fresh, successful walk visits the root once plus one occurrence for each edge in both child lists of each reachable provider. Repeated keys stop descent. Value leaves need no mark.
+
+Every path that exposes a mux or dispatcher through child traversal must also expose its owner. Go can promote the traversal while hiding a separate binding method. The traversal therefore leads to a node keyed by the container receiver. That node owns the binding and exposes the children. Two wrappers around the same receiver keep their individual registrations and share this node.
+
+An owner query distinguishes three cases. A missing receiver is invalid. A present receiver with no owner is available. An owned receiver can only join another path in its existing runtime. A promoted method must first reach its receiver through every embedded field. A nil intermediate pointer prevents that step. [Built-in inspection](../../runtime_bind.go) rejects the path before binding.
+
 The first visit to a typed pointer processes its registrations. For any one action, all visits requesting it must share a key and no other visit may have that key. A guard and a context wrapper share the binding of their explicit map. Only the wrapper requests cleanup. The graph therefore exposes two types at the map address, one for binding and one for retirement. [Registration proofs](../../proofs/Urex/Room.lean) · [Both registration orders](../../composition_ownership_test.go)
 
 Each driver or datagram host contributes one service slot at its first occurrence. An embedded service and its middleware share that slot even when the enclosing handlers have different types. A bound mux can add paths to its own services while the service order stays fixed. Each handler still contributes its own bindings and children. [Service ownership](../../runtime_bind_internal_test.go) · [One step per round](../../driver_test.go)
 
 `RuntimeBinder.BoundRuntime` reports the owner during graph inspection. `BindRuntime` records it after validation. A bound instance belongs to that runtime even after shutdown.
 
-The initial check in [NewRuntime](../../runtime.go) excludes invalid inputs before any ring option runs. It reserves no bindings. An option may register a reader on another bound mux or construct a runtime that claims a provider. After the last option, every binding in the current graph, the policy and the selected native storage must still be available. On conflict, the constructor releases its idle ring and leaves all bindings as the option left them. [Registration orders](../../composition_ownership_test.go)
+The initial check in [NewRuntime](../../runtime.go) excludes invalid inputs before any ring option runs. It reserves no bindings. An option may register a reader on another bound mux or construct a runtime that claims a provider. After the last option, every binding in the current graph, the policy and the selected native storage must still be available. Rejection preserves the bindings as the option left them. The constructor owns the idle ring until it returns a runtime. A panic from a custom hook propagates after ring cleanup. [Registration orders](../../composition_ownership_test.go)
 
 Graph registration retains a typed-pointer set and a finalizer slice. Data dispatch needs no graph traversal. Finalizers own only their state and preserve active callback borrows. Both framers participate. Other protocols still require their declared events. Finalization does not synthesize accept, written, or tick delivery through `CodeDispatcher`.

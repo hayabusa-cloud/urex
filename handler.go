@@ -310,8 +310,8 @@ func (c *combinedHandler) HandleStop(ctx context.Context) {
 	}
 }
 
-func (c *combinedHandler) bindRuntime(rt *Runtime) { c.rt.bindRuntime(rt) }
-func (c *combinedHandler) boundRuntime() *Runtime  { return c.rt.get() }
+func (c *combinedHandler) bindRuntime(rt *Runtime)        { c.rt.bindRuntime(rt) }
+func (c *combinedHandler) runtimeOwner() (*Runtime, bool) { return c.rt.get(), true }
 
 func (c *combinedHandler) runtimeChildren() []any {
 	out := make([]any, len(c.handlers))
