@@ -221,25 +221,45 @@ func (s groupRange) contains(rank int) bool {
 	return s.rank <= rank && rank < s.rank+s.size
 }
 
-// Siblings can receive IDs before either has descendants. Compute a
-// separate, contiguous interval for each subtree only for reservations.
-func (v *vocabulary[C, B, R]) ranges() []groupRange {
-	if len(v.groups) == 0 || len(v.codes) == 0 && len(v.paths) == 0 {
-		return nil
+// Reservation checks share one interval index for the duration of Build.
+type reservations[C, B, R any] struct {
+	*vocabulary[C, B, R]
+	spans []groupRange
+}
+
+func (v *reservations[C, B, R]) allowed(owner *Routes[C, B, R], group int) bool {
+	if owner == nil {
+		return true
 	}
-	// An owner outside all action branches keeps the empty interval at zero.
-	spans := make([]groupRange, len(v.groups)+1)
-	for _, g := range slices.Backward(v.groups) {
-		spans[g.id].size++
-		if g.parent != nil {
-			spans[g.parent.id].size += spans[g.id].size
-		}
+	id := owner.id
+	if id == 0 || id > group {
+		return false // Unused branch or registered after the action's group.
+	}
+	if id <= v.common || id == group {
+		return true
+	}
+	// Registration order alone cannot distinguish a sibling from an ancestor.
+	if v.spans == nil {
+		v.spans = v.ranges()
+	}
+	return v.spans[id-v.common].contains(v.spans[group-v.common].rank)
+}
+
+// Contract the common path into the root at index zero. Every remaining
+// group has a parent at or below the last common group.
+func (v *vocabulary[C, B, R]) ranges() []groupRange {
+	groups := v.groups[v.common:]
+	spans := make([]groupRange, len(groups)+1)
+	spans[0].size = 1
+	for i, g := range slices.Backward(groups) {
+		spans[i+1].size++
+		spans[g.parent.id-v.common].size += spans[i+1].size
 	}
 	// Each child takes its size from the high end. Once all children
 	// have taken their share, the parent's rank is its interval's low end.
-	spans[1].rank = len(v.groups)
-	for _, g := range v.groups[1:] {
-		p, c := &spans[g.parent.id], &spans[g.id]
+	spans[0].rank = len(spans)
+	for i, g := range groups {
+		p, c := &spans[g.parent.id-v.common], &spans[i+1]
 		c.rank = p.rank
 		p.rank -= c.size
 	}
@@ -248,14 +268,11 @@ func (v *vocabulary[C, B, R]) ranges() []groupRange {
 
 // At each prefix length only one reservation can match. A narrower
 // reservation never overrides a broader one, even on the same action.
-func (v *vocabulary[C, B, R]) permits(n Name, group int, spans []groupRange) bool {
-	allowed := func(owner *Routes[C, B, R]) bool {
-		return owner == nil || spans[owner.id].contains(spans[group].rank)
-	}
+func (v *reservations[C, B, R]) permits(n Name, group int) bool {
 	switch n.kind {
 	case codeKind:
 		for width, owners := range v.codes {
-			if !allowed(owners[n.code>>(16-width)]) {
+			if !v.allowed(owners[n.code>>(16-width)], group) {
 				return false
 			}
 		}
@@ -267,7 +284,7 @@ func (v *vocabulary[C, B, R]) permits(n Name, group int, spans []groupRange) boo
 			return true
 		}
 		for path := n.path; path != ""; path = path[:strings.LastIndexByte(path, '/')] {
-			if owners := v.paths[len(path)]; owners != nil && !allowed(owners[path]) {
+			if owners := v.paths[len(path)]; owners != nil && !v.allowed(owners[path], group) {
 				return false
 			}
 		}

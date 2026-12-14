@@ -139,21 +139,27 @@ From the repository root on a supported Linux host, compile once and collect two
 
 The [build benchmarks](../../dispatch/benchmark_test.go) measure compilation after declaration. `BenchmarkBuild` gives each of 1,024 actions a code and a path. Compare no reservations, shared prefixes and individual reservations. `BenchmarkBuildGroups` spreads 1,024 codes across 1, 32 or 1,024 groups. Each action inherits two requirements and one identity wrapper.
 
-`BenchmarkBuildDepth` inserts 0, 32 or 1,024 empty groups between a shared code reservation and 1,024 siblings. Each sibling adds one guard to the root guard. The builder counts each group once to assign subtree sizes, then checks each matching reservation by range. Registration and its group numbering happen before the timed loop.
+`BenchmarkBuildPaths` gives all 1,024 actions a path and the first 512 a code. In `ordered`, paths sort in slot order, just like the four paths in [this protocol](protocol.go). The table uses the path position directly. In `swapped`, exchanging the last two codes changes the order locally. The index stores four offsets, `[1, 2, 0, 1]`, for positions 509 through 512. Add the nearest offset to the zero-based path position to get the action slot. That takes 32 bytes of index data on a 64-bit target. The ranked layout would use 4,352 bytes for 512 targets and 16 mask/count pairs. Compare build time and allocations with the same names in both cases.
+
+`BenchmarkBuildDepth` inserts 0, 32 or 1,024 empty groups between a shared code reservation and 1,024 siblings. Each sibling adds one guard to the root guard. Every action passes through the reservation owner, so `Build` needs no subtree intervals here. The siblings use 1,024 temporary scopes at every depth. Registration and group numbering happen before the timed loop.
 
 `BenchmarkBuildInheritance` measures table construction. `BenchmarkGuards` measures calls to `Apply` that succeed, fail the grant check or fail the body check. Both use 1,024 codes split evenly between two branches, with one action per child. Every action needs a grant and a positive body. The builder constructs one wrapper per action in each layout.
 
-| Layout | Grant and wrapper | Body check | Stored guard entries | Links |
+| Layout | Grant and wrapper | Body check | Stored guard entries | Guard index bytes (64-bit) |
 |---|---|---|---:|---:|
 | `root` | Root | Root | 2 | 0 |
 | `split` | Root | Each child | 1,025 | 0 |
-| `paired` | Each branch | Each branch | 4 | 0 |
-| `branches` | Each branch | Each child | 1,026 | 1,022 |
+| `paired` | Each branch | Each branch | 4 | 32 |
+| `blocked` | Each branch | Each branch | 4 | 96 |
+| `swapped` | Each branch | Each branch | 4 | 224 |
+| `branches` | Each branch | Each child | 1,026 | 32 |
 | `children` | Each child | Each child | 2,048 | 0 |
 
-In `paired` the even and odd codes select two distinct guard paths. One bit per action selects the path. On a 64-bit target the index needs 128 bytes for the keys, 32 for the two spans and 64 for the descriptor. Direct spans for all 1,024 actions would take 16,384 bytes. These counts exclude handlers, guard expressions, the table header and allocator rounding.
+In `split` and `children` the action slot selects a row of one or two checks, respectively. Aliases use the same slot. Neither layout needs an index of guard spans, saving 16,384 bytes for 1,024 actions on a 64-bit target.
 
-In `branches` one child per branch follows the grant directly. Each of the other 511 children shares that grant through a link. Every resolved request checks the current grant, including calls through aliases.
+In `paired` even and odd slots select different branches. The low bit selects one of two 16-byte spans. In `blocked` the first 512 slots select one branch and the rest select the other. Reading bit 9 requires a 64-byte descriptor. In `swapped` exchanging codes 0 and 1 in `paired` breaks the pattern, so the builder also stores 128 bytes of packed keys.
+
+In `branches` the low bit selects just the grant. If it passes, the slot selects the child's body check. Aliases repeat the checks with the current view. The index sizes count requested storage, excluding handlers, guard expressions, the table header and allocator rounding.
 
 [`BenchmarkDispatch`](../../dispatch/lookup_test.go) compares `table` and `map` with the same probes, validation, permission check and handlers. Compare matching sizes and outcomes. The timed loop excludes setup and decoding.
 
@@ -163,6 +169,7 @@ In `branches` one child per branch follows the grant directly. Each of the other
 | `path` | Hits and neighboring misses use paths of the form `/match/0000`. The `path/32768/invalid` case sets the high bit of the last byte. Both implementations check segment syntax after an unsuccessful search. |
 | `split/1024` | Each action has one direct code and two aliases. Compare direct hits, alias hits and misses separately. |
 | `paths/1024` | 512 direct paths and 512 aliases. An alias can refer to an action with a code or to an earlier path. |
+| `swapped/1024/hit` | The same slot order as the `swapped` build above. Hit every path, including the four stored positions and both consecutive runs. |
 
 [How the indexes assign slots](../../proofs/README.md#room-decisions)
 

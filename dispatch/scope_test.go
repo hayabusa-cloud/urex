@@ -30,21 +30,28 @@ func TestGroupRanges(t *testing.T) {
 		}
 		var groups [len(parent)]*Routes[byte, byte, int]
 		root := New[byte, byte, int](Limits{})
-		groups[0] = root
+		// The first three IDs collapse into a single root.
+		groups[0] = root.Group().Group()
 		for i, p := range parent {
 			if p >= 0 {
 				groups[i] = groups[p].Group()
 			}
 			groups[i].Action(func(cove.View[byte, byte]) int { return i }, Code(uint16(i)))
 		}
-		if root.tree.ranges() != nil {
-			t.Fatal("computed intervals without reservations")
-		}
 		unused := root.Group()
 		unused.ReserveBits(0xffff, 16)
-		spans := root.tree.ranges()
-		if len(spans) != len(groups)+1 || spans[unused.id] != (groupRange{}) {
-			t.Fatal(parent, spans)
+		check := reservations[byte, byte, int]{vocabulary: root.tree}
+		last := groups[len(groups)-1]
+		if check.permits(Code(0xffff), last.id) || !check.allowed(root, last.id) ||
+			!check.allowed(groups[0], last.id) || !check.allowed(last, last.id) ||
+			check.allowed(last, groups[0].id) || check.spans != nil {
+			t.Fatal(parent, "direct checks", check.spans)
+		}
+		// An earlier local group can be a sibling or an ancestor.
+		check.allowed(groups[1], last.id)
+		spans := check.spans
+		if len(spans) != len(groups) {
+			t.Fatal(parent, "intervals", spans)
 		}
 		for i, owner := range groups {
 			want := 0
@@ -57,16 +64,68 @@ func TestGroupRanges(t *testing.T) {
 				if k == i {
 					want++
 				}
-				if spans[owner.id].contains(spans[target.id].rank) != (k == i) {
+				if check.allowed(owner, target.id) != (k == i) || spans[i].contains(spans[j].rank) != (k == i) {
 					t.Fatal(parent, "owner", i, "target", j, spans)
 				}
 			}
-			if s := spans[owner.id]; s.size != want || s.rank < 1 || s.rank+s.size > len(spans) {
+			if s := spans[i]; s.size != want || s.rank < 1 || s.rank+s.size > len(spans)+1 {
 				t.Fatal(parent, "owner", i, s, "want size", want)
 			}
 		}
 	}
 	visit(1)
+}
+
+func TestSharedBuildSnapshot(t *testing.T) {
+	type view = cove.View[bool, int]
+	type handler = Handler[bool, int, int]
+	root := New[bool, int, int](Limits{PathBytes: 4, Depth: 2})
+	shared := root.Group()
+	shared.ReserveBits(0x1000, 4)
+	shared.ReservePath("/a")
+	shared.Require(cove.ExprAtom(func(grant bool) bool { return grant }))
+	body := func(v view) int { return v.Value }
+	shared.Group().Action(body, Code(0x1001), Path("/a/x"))
+	shared.Group().Action(body, Code(0x1002))
+	made := 0
+	shared.Use(func(next handler) handler {
+		made++
+		if made == 1 {
+			// Shorten the common path before the second constructor runs.
+			root.Action(body, Code(9))
+		}
+		instance := made
+		return func(v view) int { return instance + next(v) }
+	})
+	first, err := root.Build()
+	if err != nil || made != 2 {
+		t.Fatal(err, made)
+	}
+	second, err := root.Build()
+	if err != nil || made != 4 {
+		t.Fatal(err, made)
+	}
+	check := func(table *Table[bool, int, int], name Name, want int) {
+		t.Helper()
+		if got, st := table.Apply(name, cove.Observe(true, 10)); st != Hit || got != want {
+			t.Fatal(name, got, st, "want", want)
+		}
+		if _, st := table.Apply(name, cove.Observe(false, 10)); st != Denied {
+			t.Fatal(name, st)
+		}
+	}
+	check(first, Code(0x1001), 11)
+	check(first, Path("/a/x"), 11)
+	check(first, Code(0x1002), 12)
+	check(second, Code(0x1001), 13)
+	check(second, Path("/a/x"), 13)
+	check(second, Code(0x1002), 14)
+	if _, st := first.Apply(Code(9), cove.Observe(false, 10)); st != Miss {
+		t.Fatal(st)
+	}
+	if got, st := second.Apply(Code(9), cove.Observe(false, 10)); st != Hit || got != 10 {
+		t.Fatal(got, st)
+	}
 }
 
 func TestInheritedScopes(t *testing.T) {
@@ -162,8 +221,8 @@ func checkScopes(t *testing.T, order []int) {
 		if err != nil || trace != made {
 			t.Fatal(order, err, "constructors", trace, "want", made)
 		}
-		if table.common != common || linkCount(table.branches) != links || len(table.guards) != len("abcde") {
-			t.Fatal(order, outside, "shared, links, total", table.common, linkCount(table.branches), len(table.guards))
+		if len(table.common) != common || linkCount(table.branches) != links || cap(table.common) != len("abcde") {
+			t.Fatal(order, outside, "shared, links, total", len(table.common), linkCount(table.branches), cap(table.common))
 		}
 		for i, c := range cases {
 			gs := c.checks
@@ -187,6 +246,94 @@ func checkScopes(t *testing.T, order []int) {
 				}
 			}
 		}
+	}
+}
+
+func TestGuardRows(t *testing.T) {
+	type view = cove.View[byte, byte]
+	type table = Table[byte, byte, int]
+	root := New[byte, byte, int](Limits{PathBytes: 2, Depth: 1})
+	left, right := root.Group(), root.Group()
+	leaf := left.Group().Group()
+	trace := make([]byte, 0, 5)
+	check := func(tag byte) cove.ReqExpr[view] {
+		return cove.ExprAtom(func(v view) bool {
+			trace = append(trace, tag)
+			return v.Value != tag
+		})
+	}
+	// The first action gets the last slot. Its checks straddle an
+	// empty group, while both checks on the second are in one group.
+	left.RequireView(check('a'))
+	leaf.RequireView(check('b'))
+	right.RequireView(check('c'))
+	right.RequireView(check('d'))
+	leaf.Action(func(view) int { return 1 }, Path("/l"), Path("/a"))
+	right.Action(func(view) int { return 2 }, Code(7), Path("/r"))
+	build := func(shared, total, stride int) *table {
+		t.Helper()
+		tbl, err := root.Build()
+		if err != nil || len(tbl.common) != shared || cap(tbl.common) != total || tbl.stride != stride {
+			t.Fatal(shared, total, stride, tbl, err)
+		}
+		if stride != 0 && (tbl.local != nil || tbl.branches != nil) {
+			t.Fatal("unexpected row index")
+		}
+		return tbl
+	}
+	bare := build(0, 4, 2)
+	root.Require(cove.ExprAtom(func(c byte) bool {
+		trace = append(trace, 's')
+		return c != 's'
+	}))
+	shared := build(1, 5, 2)
+	// Six local checks divide evenly, but the paths have lengths 2 and 4.
+	right.RequireView(check('e'))
+	right.RequireView(check('f'))
+	uneven := build(1, 7, 0)
+	leaf.RequireView(check('g'))
+	leaf.RequireView(check('h'))
+	full := build(1, 9, 4)
+	// All four paths now have length 4, but each declaration is used twice.
+	leaf.Action(func(view) int { return 3 }, Code(3))
+	right.Action(func(view) int { return 4 }, Code(4))
+	repeated := build(1, 9, 0)
+
+	// Read every snapshot after the final rebuild. Stop at each possible
+	// refusal and also admit the complete path.
+	verify := func(tbl *table, want int, checks string, names ...Name) {
+		t.Helper()
+		for _, name := range names {
+			for i := 0; i <= len(checks); i++ {
+				stop, result, status := byte(0), want, Hit
+				if i < len(checks) {
+					stop, result, status = checks[i], 0, Denied
+				}
+				trace = trace[:0]
+				got, st := tbl.Apply(name, cove.Observe(stop, stop))
+				if got != result || st != status || string(trace) != checks[:min(i+1, len(checks))] {
+					t.Fatal(name, checks, i, got, st, string(trace))
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		tbl         *table
+		left, right string
+	}{
+		{bare, "ab", "cd"}, {shared, "sab", "scd"}, {uneven, "sab", "scdef"},
+		{full, "sabgh", "scdef"}, {repeated, "sabgh", "scdef"},
+	} {
+		verify(tc.tbl, 1, tc.left, Path("/l"), Path("/a"))
+		verify(tc.tbl, 2, tc.right, Code(7), Path("/r"))
+	}
+	verify(repeated, 3, "sabgh", Code(3))
+	verify(repeated, 4, "scdef", Code(4))
+	if n := testing.AllocsPerRun(50, func() {
+		trace = trace[:0]
+		full.Apply(Path("/a"), view{})
+	}); n != 0 {
+		t.Fatal("row lookup allocations", n)
 	}
 }
 
@@ -214,11 +361,11 @@ func TestGuardSplitSnapshot(t *testing.T) {
 		return h
 	})
 	first, err := root.Build()
-	if err != nil || first.common != 1 || len(first.guards) != 3 {
+	if err != nil || len(first.common) != 1 || cap(first.common) != 3 {
 		t.Fatal(first, err)
 	}
 	second, err := root.Build()
-	if err != nil || second.common != 0 || len(second.guards) != 3 || linkCount(second.branches) != 1 {
+	if err != nil || len(second.common) != 0 || cap(second.common) != 3 || linkCount(second.branches) != 1 {
 		t.Fatal(second, err)
 	}
 	for _, table := range []*Table[bool, int, int]{first, second} {
@@ -287,13 +434,14 @@ func TestGuardKeys(t *testing.T) {
 		for i := tc.actions - 1; i >= 0; i-- {
 			id := strconv.Itoa(i)
 			names[i] = [2]Name{Path("/a" + id), Path("/b" + id)}
-			if i%2 == 0 {
+			// Keep the two-path cases irregular even in the smallest tables.
+			if i%2 == 0 || i == 1 {
 				names[i][0] = Code(uint16(i))
 			}
 			groups[i%tc.paths].Group().Action(func(view) int { return i + 1 }, names[i][:]...)
 		}
 		table, err := root.Build()
-		if err != nil || table.common != 1 || linkCount(table.branches) != tc.paths-2 {
+		if err != nil || len(table.common) != 1 || linkCount(table.branches) != tc.paths-2 {
 			t.Fatal(tc, table, err)
 		}
 		b := table.branches
@@ -333,8 +481,66 @@ func TestGuardKeys(t *testing.T) {
 	}
 }
 
-// Start with one action per leaf. Inserting a lower code on each leaf
-// moves the old slots and makes the same three paths worth indexing.
+// Each letter identifies a separate group. Registration runs backwards
+// so that the first occurrence of a path need not equal its slot key.
+func TestGuardSlotField(t *testing.T) {
+	type view = cove.View[byte, int]
+	for _, tc := range []struct {
+		paths string
+		spans int
+		shift uint
+		mask  uint64
+		words int
+	}{
+		{"bab", 2, 0, 0, 0},               // The low bit needs no descriptor.
+		{"cadbcadbc", 4, 0, 0, 0},         // A partial second period.
+		{"aaaabb", 6, 0, 0, 0},            // A descriptor would cost the saving.
+		{"aaaabbb", 2, 2, 1, 0},           // A partial last block.
+		{"ccccaaaabb", 3, 2, 3, 0},        // Three used values in a two-bit field.
+		{"ddddaaaaccccbbbbe", 5, 2, 7, 0}, // A three-bit field needs no rounding.
+		{"bbaabbaabba", 2, 1, 1, 0},       // Repeated blocks above bit zero.
+		{"aabbbbbbcc", 3, 1, 3, 1},        // Two field values cannot name three paths.
+		{"abacabacabac", 3, 1, 3, 1},      // Bit zero is stable but bit one splits a.
+	} {
+		root := New[byte, int, int](Limits{})
+		var groups [5]*Routes[byte, int, int]
+		for i := len(tc.paths) - 1; i >= 0; i-- {
+			tag := tc.paths[i]
+			g := groups[tag-'a']
+			if g == nil {
+				g = root.Group()
+				g.Require(cove.ExprAtom(func(grant byte) bool { return grant == tag }))
+				groups[tag-'a'] = g
+			}
+			g.Action(func(view) int { return i + 1 }, Code(uint16(i)), Code(uint16(256+i)))
+		}
+		tbl, err := root.Build()
+		if err != nil || len(tbl.local) != tc.spans {
+			t.Fatal(tc, tbl, err)
+		}
+		b := tbl.branches
+		if tc.mask == 0 {
+			if b != nil {
+				t.Fatal(tc, "unexpected descriptor", b)
+			}
+		} else if b == nil || b.shift != tc.shift || b.mask != tc.mask || len(b.keys) != tc.words {
+			t.Fatal(tc, b)
+		}
+		for i := range tc.paths {
+			for _, name := range []Name{Code(uint16(i)), Code(uint16(256 + i))} {
+				if got, st := tbl.Apply(name, view{Ctx: tc.paths[i]}); got != i+1 || st != Hit {
+					t.Fatal(tc, i, name, got, st)
+				}
+				if got, st := tbl.Apply(name, view{Ctx: tc.paths[i] ^ 1}); got != 0 || st != Denied {
+					t.Fatal(tc, i, name, got, st)
+				}
+			}
+		}
+	}
+}
+
+// Start with one private check per action. Adding a second action
+// at each leaf makes even those checks shared and moves the old slots.
 func TestGuardKeyRebuild(t *testing.T) {
 	type view = cove.View[int, int]
 	root := New[int, int, int](Limits{})
@@ -346,14 +552,15 @@ func TestGuardKeyRebuild(t *testing.T) {
 		leaf.Action(func(view) int { return 10 + i }, Code(uint16(10+i)))
 	}
 	first, err := root.Build()
-	if err != nil || len(first.local) != 3 || linkCount(first.branches) != 1 || first.branches.keys != nil {
+	if err != nil || first.stride != 1 || len(first.local) != 3 || first.branches != nil {
 		t.Fatal(first, err)
 	}
 	for i, leaf := range leaves {
 		leaf.Action(func(view) int { return 3 - i }, Code(uint16(3-i)))
 	}
 	second, err := root.Build()
-	if err != nil || len(second.local) != 3 || linkCount(second.branches) != 1 || len(second.branches.keys) != 1 {
+	if err != nil || second.stride != 0 || len(second.local) != 3 ||
+		linkCount(second.branches) != 1 || len(second.branches.keys) != 1 {
 		t.Fatal(second, err)
 	}
 	for i := range leaves {
@@ -373,6 +580,96 @@ func TestGuardKeyRebuild(t *testing.T) {
 				t.Fatal(i, st)
 			}
 		}
+	}
+}
+
+func TestGuardCut(t *testing.T) {
+	type view = cove.View[int, int]
+	trace := make([]int, 0, 6)
+	check := func(tag int) cove.ReqExpr[view] {
+		return cove.ExprAtom(func(v view) bool {
+			trace = append(trace, tag)
+			return v.Value != tag
+		})
+	}
+	// After the common check, one path has only private checks.
+	// Two others share the first branch and then split again.
+	root := New[int, int, int](Limits{PathBytes: 8, Depth: 1})
+	root.RequireView(check(1))
+	fork := root.Group()
+	fork.RequireView(check(2))
+	left, right := fork.Group(), fork.Group()
+	parents := []*Routes[int, int, int]{root, fork, left, right}
+	words := [][]int{{1}, {1, 2}, {1, 2, 3}, {1, 2, 4}}
+	const count = 131 // Cross two packed words and end on a partial period.
+	var paths [count]Name
+	var last *Routes[int, int, int]
+	for i := count - 1; i >= 0; i-- {
+		g := parents[i%4].Group()
+		g.RequireView(check(10 + 2*i))
+		if i%2 == 0 {
+			g = g.Group().Group()
+		}
+		g.RequireView(check(11 + 2*i))
+		paths[i] = Path("/" + strconv.Itoa(i))
+		g.Group().Action(func(view) int { return i + 1 }, Code(uint16(i)), paths[i])
+		last = g
+	}
+	// One bit distinguishes the fork from the empty local prefix.
+	flat, err := root.Build()
+	if err != nil || len(flat.common) != 1 || cap(flat.common) != 2+2*count ||
+		flat.stride != 2 || len(flat.local) != 2 || flat.branches == nil ||
+		len(flat.branches.links) != 0 || flat.branches.shift != 0 || len(flat.branches.keys) != 3 {
+		t.Fatal(flat, err)
+	}
+	left.RequireView(check(3))
+	right.RequireView(check(4))
+	// The low two slot bits now select the entire prefix, including
+	// the empty path. The descriptor still carries the link at the fork.
+	nested, err := root.Build()
+	if err != nil || len(nested.common) != 1 || cap(nested.common) != 4+2*count ||
+		nested.stride != 2 || len(nested.local) != 4 || linkCount(nested.branches) != 1 ||
+		nested.branches.shift != 0 || nested.branches.mask != 3 || nested.branches.keys != nil {
+		t.Fatal(nested, err)
+	}
+	// Changing one private width restores the whole tree for this build.
+	last.RequireView(check(5))
+	uneven, err := root.Build()
+	const roots = 1 + (count+3)/4 // The fork and the children under root.
+	if err != nil || uneven.stride != 0 || len(uneven.local) != count ||
+		linkCount(uneven.branches) != count-roots || cap(uneven.common) != 5+2*count {
+		t.Fatal(uneven, err)
+	}
+	for i, path := range paths {
+		for _, tbl := range []*Table[int, int, int]{flat, nested, uneven} {
+			prefix := words[i%4]
+			if tbl == flat && len(prefix) > 2 {
+				prefix = prefix[:2]
+			}
+			want := append(slices.Clone(prefix), 10+2*i, 11+2*i)
+			if tbl == uneven && i == 0 {
+				want = append(want, 5)
+			}
+			for _, name := range []Name{Code(uint16(i)), path} {
+				for j := 0; j <= len(want); j++ {
+					stop, result, status := 0, i+1, Hit
+					if j < len(want) {
+						stop, result, status = want[j], 0, Denied
+					}
+					trace = trace[:0]
+					got, st := tbl.Apply(name, cove.Observe(0, stop))
+					if st != status || got != result || !slices.Equal(trace, want[:min(j+1, len(want))]) {
+						t.Fatal(name, j, tbl.stride, got, st, trace, want)
+					}
+				}
+			}
+		}
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		trace = trace[:0]
+		nested.Apply(paths[3], view{})
+	}); n != 0 {
+		t.Fatal("cut lookup allocations", n)
 	}
 }
 
@@ -405,7 +702,7 @@ func TestGuardRanks(t *testing.T) {
 			groups[i] = g
 		}
 		table, err := root.Build()
-		if err != nil || table.common != 1 || len(table.guards) != nodes+1 || linkCount(table.branches) != 255 {
+		if err != nil || len(table.common) != 1 || cap(table.common) != nodes+1 || linkCount(table.branches) != 255 {
 			t.Fatal(balanced, table, err)
 		}
 		longest := 0

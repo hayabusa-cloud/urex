@@ -9,6 +9,7 @@ package dispatch
 import (
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ import (
 )
 
 // Both implementations use the same grammar, guard and handlers. Only the
-// lookup differs. Each vocabulary uses exactly one kind of name.
+// lookup differs.
 type lookupSet struct {
 	table     *Table[bool, int, int]
 	limits    Limits
@@ -63,6 +64,9 @@ func newLookupSet(t testing.TB, kind string, size int) *lookupSet {
 	} else {
 		s.limits = Limits{PathBytes: 11, Depth: 2}
 		s.paths = make(map[string]Handler[bool, int, int], size)
+		if kind == "swapped" {
+			s.codes = make(map[uint16]Handler[bool, int, int], size/2)
+		}
 	}
 	r := New[bool, int, int](s.limits)
 	r.Require(s.guard)
@@ -82,7 +86,18 @@ func newLookupSet(t testing.TB, kind string, size int) *lookupSet {
 		} else {
 			path := fmt.Sprintf("/match/%04x", k)
 			s.paths[path] = h
-			r.Action(h, Path(path))
+			if kind == "swapped" && k < 1<<15 {
+				// Reversing the probe bits spaces sorted paths evenly.
+				// Exchange the final two codes as in BenchmarkBuildPaths.
+				code := uint16(int(k) * size >> 16)
+				if int(code) >= size/2-2 {
+					code ^= 1
+				}
+				s.codes[code] = h
+				r.Action(h, Path(path), Code(code))
+			} else {
+				r.Action(h, Path(path))
+			}
 			// Incoming path bytes have independent storage.
 			s.hit[i], s.miss[i] = Path(strings.Clone(path)), Path(fmt.Sprintf("/match/%04x", k+1))
 		}
@@ -106,7 +121,7 @@ func TestSingleIndexLookup(t *testing.T) {
 	for _, kind := range []string{"code", "path"} {
 		for _, size := range []int{16, 512, 32768} {
 			s := newLookupSet(t, kind, size)
-			if s.table.local != nil || s.table.branches != nil || s.table.common != 1 || len(s.table.guards) != 1 {
+			if s.table.local != nil || s.table.branches != nil || len(s.table.common) != 1 || cap(s.table.common) != 1 {
 				t.Fatal("expected only the shared grant check", kind, size)
 			}
 			if (s.table.codes != nil) != (kind == "code") || (s.table.paths != nil) != (kind == "path") || s.table.pathAliases != nil {
@@ -471,14 +486,69 @@ func TestSplitCodeRanks(t *testing.T) {
 	}
 }
 
+func TestPathSuffix(t *testing.T) {
+	// A wrapping page puts a, b, c in that slot order. Only d and e
+	// lack codes. Each string lists the owners in sorted path order.
+	for _, tc := range []struct {
+		owners string
+		suffix bool
+	}{
+		{"abc", true},
+		{"bc", true},
+		{"bced", true},
+		{"ed", true},
+		{"ab", false},     // A prefix of the numeric slots.
+		{"aced", false},   // A gap.
+		{"cbed", false},   // The right slots in the wrong order.
+		{"bdec", false},   // A new slot before the final alias.
+		{"cced", false},   // Two paths for one numeric action.
+		{"cded", false},   // Two paths for one uncoded action.
+		{"abcedd", false}, // More paths than slots.
+	} {
+		names := [5][]Name{{Code(0x1fe)}, {Code(0x100), Code(0x200)}, {Code(0x102)}}
+		for i, owner := range tc.owners {
+			p := Path(fmt.Sprintf("/%d", i))
+			names[owner-'a'] = append(names[owner-'a'], p, p)
+		}
+		r := New[int, int, int](Limits{PathBytes: 2, Depth: 1})
+		r.Use(func(h Handler[int, int, int]) Handler[int, int, int] {
+			calls := 0
+			return func(v cove.View[int, int]) int {
+				calls++
+				return 10*h(v) + calls
+			}
+		})
+		for i := len(names) - 1; i >= 0; i-- {
+			if len(names[i]) == 0 {
+				continue
+			}
+			g := r.Group()
+			g.Require(cove.ExprAtom(func(owner int) bool { return owner == i }))
+			g.Action(func(cove.View[int, int]) int { return i }, names[i]...)
+		}
+		table, err := r.Build()
+		if err != nil || (table.pathAliases == nil) != tc.suffix || len(table.paths) != len(tc.owners) {
+			t.Fatal(tc, err, table)
+		}
+		for i, ns := range names {
+			for j, n := range ns {
+				if got, status := table.Apply(n, cove.Observe(-1, 0)); status != Denied || got != 0 {
+					t.Fatal(tc, n, got, status)
+				}
+				if got, status := table.Apply(n, cove.Observe(i, 0)); status != Hit || got != 10*i+j+1 {
+					t.Fatal(tc, n, got, status)
+				}
+			}
+		}
+	}
+}
+
 func TestPathRepresentatives(t *testing.T) {
 	for _, coded := range []bool{false, true} {
 		r := New[bool, int, int](Limits{PathBytes: 2, Depth: 1})
 		names := []Name{Path("/z"), Path("/a"), Path("/z")}
-		wantTargets := 1 // /a opens the slot, /z refers back.
 		if coded {
 			names = append(names, Code(0))
-			wantTargets = 2 // Both paths refer to the numeric slot.
 		}
 		calls := 0
 		r.Action(func(cove.View[bool, int]) int { calls++; return calls }, names...)
@@ -487,12 +557,83 @@ func TestPathRepresentatives(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := table.pathAliases
-		if (table.codes != nil) != coded || a == nil || len(a.targets) != wantTargets || (a.words == nil) != coded {
+		if (table.codes != nil) != coded || a == nil || a.words != nil || !slices.Equal(a.targets, []int{1, 0}) {
 			t.Fatal(coded, a)
 		}
 		for i, n := range names {
 			if got, status := table.Apply(n, cove.Observe(true, 0)); status != Hit || got != i+1 {
 				t.Fatal(n, got, status)
+			}
+		}
+	}
+}
+
+func (s *lookupSet) checkNames(t *testing.T, names ...Name) {
+	t.Helper()
+	for _, n := range names {
+		for _, grant := range []bool{false, true} {
+			v := cove.Observe(grant, 1)
+			got, status := s.table.Apply(n, v)
+			if want, outcome := s.byMap(n, v); got != want || status != outcome {
+				t.Fatal(n, grant, got, status, want, outcome)
+			}
+		}
+	}
+}
+
+func TestPathWindow(t *testing.T) {
+	s := newLookupSet(t, "swapped", 1024)
+	a := s.table.pathAliases
+	// Positions 509 through 512 refer to slots 510, 512, 511, 513.
+	if a == nil || a.words != nil || a.base != 509 || !slices.Equal(a.targets, []int{1, 2, 0, 1}) {
+		t.Fatal("swapped path interval", a)
+	}
+	s.checkNames(t, s.hit...)
+	s.checkNames(t, s.miss...)
+	for code := range s.codes {
+		s.checkNames(t, Code(code))
+	}
+	v := cove.Observe(true, 1)
+	paths := s.table.paths
+	if n := testing.AllocsPerRun(100, func() {
+		s.table.Apply(Path(paths[0]), v)
+		s.table.Apply(Path(paths[510]), v)
+		s.table.Apply(Path(paths[1023]), v)
+	}); n != 0 {
+		t.Fatal("path window allocations", n)
+	}
+}
+
+func TestPathWindowCost(t *testing.T) {
+	// Two repeated owners delimit the interval. Moving the second
+	// repeat one step past the tie should switch back to ranks.
+	for _, size := range []int{64, 65} {
+		words := (size + 63) / 64
+		tie := 2 + 2*words
+		for width := tie - 1; width <= tie+1; width++ {
+			paths := make([]literal, size)
+			owner := -1
+			for i := range paths {
+				if i != 1 && i != width-1 {
+					owner++
+				}
+				paths[i] = literal{fmt.Sprintf("/%02d", i), owner}
+			}
+			_, a, err := indexPaths(paths, make([]int, size-2), 0)
+			if err != nil || a == nil {
+				t.Fatal(size, width, err)
+			}
+			if width <= tie {
+				if a.words != nil || len(a.targets) != width {
+					t.Fatal("interval", size, width, a)
+				}
+			} else if len(a.words) != words || len(a.targets) != 2 {
+				t.Fatal("ranks", size, width, a)
+			}
+			for i, p := range paths {
+				if got := a.slot(i); got != p.action+1 {
+					t.Fatal(size, width, i, got, p.action+1)
+				}
 			}
 		}
 	}
@@ -576,17 +717,9 @@ func TestPathRanks(t *testing.T) {
 			seen[id] = true
 		}
 	}
-	for _, names := range [][]Name{s.hit, aliases, s.miss} {
-		for _, name := range names {
-			for _, grant := range []bool{false, true} {
-				view := cove.Observe(grant, 1)
-				got, status := table.Apply(name, view)
-				if want, outcome := s.byMap(name, view); got != want || status != outcome {
-					t.Fatal(name, grant, got, status, want, outcome)
-				}
-			}
-		}
-	}
+	s.checkNames(t, s.hit...)
+	s.checkNames(t, aliases...)
+	s.checkNames(t, s.miss...)
 	if n := testing.AllocsPerRun(100, func() {
 		table.Apply(s.hit[0], v)
 		table.Apply(aliases[0], v)
@@ -634,6 +767,8 @@ func BenchmarkDispatch(b *testing.B) {
 			}
 		}
 	}
+	s := newLookupSet(b, "swapped", 1024)
+	s.benchmark(b, "swapped/1024/hit", s.hit)
 	s, aliases := newSplitSet(b, New[bool, int, int](Limits{}))
 	s.benchmark(b, "split/1024/direct", s.hit)
 	s.benchmark(b, "split/1024/alias", aliases)

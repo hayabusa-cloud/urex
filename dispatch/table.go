@@ -29,9 +29,9 @@ type Table[C, B, R any] struct {
 	paths       []string
 	pathAliases *pathAliases
 	actions     []Handler[C, B, R]
-	guards      []guard[C, B]
-	common      int         // Length of the shared prefix in guards.
-	local       []guardSpan // Empty, one per slot, or one per distinct key.
+	common      []guard[C, B] // Local checks follow the prefix up to capacity.
+	stride      int           // Private trailing checks per slot, stored after common.
+	local       []guardSpan   // Remaining paths, indexed by slot, slot field or packed key.
 	branches    *guardBranches
 }
 
@@ -48,7 +48,7 @@ func (r *Routes[C, B, R]) Build() (*Table[C, B, R], error) {
 		return nil, ErrRoutes
 	}
 	t := &Table[C, B, R]{limits: v.limits}
-	spans := v.ranges()
+	owners := reservations[C, B, R]{vocabulary: v}
 	var hasCodes bool
 	var paths []literal
 	for i, d := range v.actions {
@@ -56,7 +56,7 @@ func (r *Routes[C, B, R]) Build() (*Table[C, B, R], error) {
 			return nil, ErrRoutes
 		}
 		for _, n := range d.names {
-			if !v.permits(n, d.group, spans) {
+			if !owners.permits(n, d.group) {
 				return nil, ErrRoutes
 			}
 			switch n.kind {
@@ -152,19 +152,36 @@ func (t *Table[C, B, R]) Apply(n Name, v cove.View[C, B]) (R, Status) {
 	}
 	// Only a resolved name can observe a guard. A refusal in the shared
 	// prefix also skips the lookup of the action's remaining checks.
-	if t.common != 0 && !checkGuards(t.guards[:t.common:t.common], &v) {
+	if len(t.common) != 0 && !checkGuards(t.common, &v) {
 		return zero, Denied
 	}
-	if t.local != nil {
-		i := slot - 1
-		if len(t.local) < len(t.actions) {
-			i = t.branches.key(i)
-		}
-		if !t.admit(t.local[i], &v) {
+	if len(t.common) < cap(t.common) {
+		if len(t.local) != 0 && !t.admit(t.local[t.guardKey(slot-1)], &v) {
 			return zero, Denied
+		}
+		if t.stride != 0 {
+			end := len(t.common) + slot*t.stride
+			if !checkGuards(t.common[end-t.stride:end:end], &v) {
+				return zero, Denied
+			}
 		}
 	}
 	return t.actions[slot-1](v), Hit
+}
+
+func (t *Table[C, B, R]) guardKey(i int) int {
+	if len(t.local) == len(t.actions) {
+		return i
+	}
+	b := t.branches
+	if b == nil {
+		return i & (len(t.local) - 1)
+	}
+	if b.keys == nil {
+		return int((uint64(i) >> b.shift) & b.mask)
+	}
+	word, offset := b.lane(i)
+	return int((b.keys[word] >> offset) & b.mask)
 }
 
 // Each link drops the remaining rank by at least one on the way down
@@ -177,7 +194,7 @@ func (t *Table[C, B, R]) admit(s guardSpan, v *cove.View[C, B]) bool {
 		}
 		s.start = link.start
 	}
-	return checkGuards(t.guards[s.start:s.end:s.end], v)
+	return checkGuards(t.common[s.start:s.end:s.end], v)
 }
 
 // Keep the by-value calls outside the recursion. A large view needs

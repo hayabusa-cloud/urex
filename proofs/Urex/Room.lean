@@ -616,6 +616,170 @@ theorem placement_iff {required available : List Nat}
       exact (List.mem_erase_of_ne ne).mpr (covered (List.mem_cons_of_mem _ hy))
     · rw [List.length_erase_of_mem found, ← size, List.length_cons, Nat.add_sub_cancel]
 
+/-- A field of the resolved, zero-based action slot. -/
+def slotField (s w i : Nat) := (i >>> s) &&& (2^w - 1)
+
+/-- Compare each slot only with its own endpoint's representative.
+    If the field reaches k values, these comparisons also rule out
+    collisions between different endpoints and out-of-range keys. -/
+theorem guard_projection_iff {n k : Nat} (endpoint : Fin n → Fin k)
+    (pick : Fin k → Fin n) (used : ∀ e, endpoint (pick e) = e)
+    (s w : Nat) (fits : k ≤ 2^w) :
+    let key := fun i : Fin n => slotField s w i.val
+    ((∀ i, key i < k) ∧ ∀ i j, endpoint i = endpoint j ↔ key i = key j) ↔
+      (k - 1 ≤ (n - 1) >>> s ∧ ∀ i, key i = key (pick (endpoint i))) := by
+  intro key
+  let labels := (List.finRange k).map (fun e => key (pick e))
+  have size : labels.length = k := by simp [labels]
+  constructor
+  · rintro ⟨_, same⟩
+    refine ⟨?_, fun i => (same _ _).mp (used _).symm⟩
+    have unique : labels.Nodup := by
+      apply List.pairwise_map.mpr
+      apply (List.nodup_finRange k).imp
+      intro i j ne eq
+      exact ne (by simpa only [used] using (same _ _).mpr eq)
+    have sub : labels ⊆ List.range (((n - 1) >>> s) + 1) := by
+      intro x hx
+      obtain ⟨e, _, rfl⟩ := List.mem_map.mp hx
+      apply List.mem_range.mpr
+      simp only [key, slotField, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+      exact Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le _ _)
+        (Nat.div_le_div_right (by have := (pick e).isLt; omega)))
+    have h := unique.length_le_of_subset sub
+    rw [size, List.length_range] at h
+    exact Nat.sub_le_iff_le_add.mpr h
+  · rintro ⟨enough, stable⟩
+    have covers : List.range k ⊆ labels := by
+      intro j hj
+      have lt := List.mem_range.mp hj
+      have le : j * 2^s ≤ n - 1 := by
+        rw [Nat.shiftRight_eq_div_pow] at enough
+        exact (Nat.le_div_iff_mul_le (Nat.pow_pos (by decide))).mp (by omega)
+      have := (pick ⟨j, lt⟩).isLt
+      let i : Fin n := ⟨j * 2^s, by omega⟩
+      refine List.mem_map.mpr ⟨endpoint i, List.mem_finRange _, (stable i).symm.trans ?_⟩
+      change slotField s w (j * 2^s) = j
+      rw [slotField, Nat.shiftRight_eq_div_pow, Nat.and_two_pow_sub_one_eq_mod,
+        Nat.mul_div_cancel _ (Nat.pow_pos (by decide)), Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le lt fits)]
+    have perm := (placement_iff List.nodup_range covers).mp (by simp [size])
+    have read (e : Fin k) : labels[e.val]'(by simp [size]) = key (pick e) := by
+      simp [labels]
+    constructor
+    · intro i
+      apply List.mem_range.mp
+      rw [perm.mem_iff, stable i]
+      exact List.mem_map.mpr ⟨endpoint i, List.mem_finRange _, rfl⟩
+    · intro i j
+      rw [stable i, stable j, ← read, ← read, (perm.nodup List.nodup_range).getElem_inj]
+      exact Fin.ext_iff
+
+/-- The shift is forced. Bit s agrees within every endpoint, and
+    each lower bit separates two slots of the same endpoint. -/
+theorem guard_shift_forced {n k : Nat} (endpoint : Fin n → Fin k)
+    (s w : Nat) (width : 0 < w) (room : 2^s < n)
+    (same : ∀ i j, endpoint i = endpoint j ↔ slotField s w i.val = slotField s w j.val) :
+    (∀ i j, endpoint i = endpoint j → i.val.testBit s = j.val.testBit s) ∧
+    ∀ b < s, ∃ i j, endpoint i = endpoint j ∧ i.val.testBit b ≠ j.val.testBit b := by
+  constructor
+  · intro i j eq
+    have h := congrArg (fun x : Nat => x.testBit 0) ((same i j).mp eq)
+    simpa [slotField, Nat.testBit_two_pow_sub_one, width] using h
+  · intro b lt
+    have low : 2^b < 2^s := Nat.pow_lt_pow_right (by decide) lt
+    refine ⟨⟨0, Nat.lt_trans (Nat.pow_pos (by decide)) room⟩,
+      ⟨2^b, Nat.lt_trans low room⟩, (same _ _).mpr ?_, ?_⟩
+    · simp [slotField, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt low]
+    · simp [Nat.testBit_two_pow_self]
+
+private theorem row_lengths {G : Type} (w : Nat) (rows : List (List G))
+    (bounded : ∀ r ∈ rows, r.length ≤ w) :
+    rows.flatten.length ≤ rows.length * w ∧
+    (rows.flatten.length = rows.length * w ↔ ∀ r ∈ rows, r.length = w) := by
+  induction rows with
+  | nil => simp
+  | cons r rs ih =>
+    have h := bounded r List.mem_cons_self
+    obtain ⟨le, eq⟩ := ih (fun x hx => bounded x (List.mem_cons_of_mem _ hx))
+    rw [List.flatten_cons, List.length_append, List.length_cons, Nat.succ_mul,
+      List.forall_mem_cons, ← eq]
+    omega
+
+/-- Give each local declaration a distinct number. An occurrence serves at
+    least one action. The quotient reaches the width bound exactly when
+    there is neither sharing between rows nor padding within a row. -/
+theorem guard_rows_iff {cells : List Nat} {rows : List (List Nat)} {w : Nat}
+    (live : 0 < rows.length) (distinct : cells.Nodup) (used : cells ⊆ rows.flatten)
+    (bounded : ∀ r ∈ rows, r.length ≤ w) :
+    cells.length / rows.length = w ↔
+      cells.Perm rows.flatten ∧ ∀ r ∈ rows, r.length = w := by
+  have lo := distinct.length_le_of_subset used
+  obtain ⟨hi, exactRows⟩ := row_lengths w rows bounded
+  rw [← placement_iff distinct used, ← exactRows]
+  constructor
+  · intro h
+    have full := (Nat.le_div_iff_mul_le live).mp (Nat.le_of_eq h.symm)
+    rw [Nat.mul_comm w] at full
+    omega
+  · rintro ⟨a, b⟩
+    rw [a, b, Nat.mul_div_cancel_left _ live]
+
+/-- Paths list declaration identities from the leaf up. A slot can
+    store a trailing row without copying a guard used by another slot. -/
+def PrivateRows {A G : Type} (path : A → List G) (width : Nat) : Prop :=
+  ∀ a i, i < width → ∃ g, (path a)[i]? = some g ∧ ∀ b, g ∈ path b → a = b
+
+/-- Suppose a cut leaves two actions with the same prefix. Any shorter
+    row forces the prefix decoder to distinguish every action. A longer
+    row would duplicate a declaration or exceed the end of a path. -/
+theorem guard_cut_iff {A G : Type} {path : A → List G} {w : Nat}
+    (rows : PrivateRows path w)
+    (shared : ¬ Function.Injective (fun a => (path a).drop w)) (b : Nat) :
+    (PrivateRows path b ↔ b ≤ w) ∧
+    (Function.Injective (fun a => (path a).drop b) ↔ b < w) := by
+  have shorter {i j} (fits : PrivateRows path j) (lt : i < j) :
+      Function.Injective (fun a => (path a).drop i) := by
+    intro a a' eq
+    obtain ⟨g, here, only⟩ := fits a i lt
+    apply only
+    apply List.mem_of_getElem? (i := i)
+    change (path a).drop i = (path a').drop i at eq
+    rw [← List.head?_drop, ← eq, List.head?_drop, here]
+  constructor
+  · exact ⟨fun fits => Nat.le_of_not_lt (fun lt => shared (shorter fits lt)),
+      fun le a i lt => rows a i (Nat.lt_of_lt_of_le lt le)⟩
+  · refine ⟨fun inj => ?_, shorter rows⟩
+    refine Nat.lt_of_not_ge fun ge => ?_
+    apply shared
+    intro a a' eq
+    apply inj
+    have same := congrArg (List.drop (b - w)) eq
+    simpa only [List.drop_drop, Nat.add_sub_of_le ge] using same
+
+/-- The logical prefix can include indexed checks stored after all rows.
+    Only the physical base and preceding rows determine this slot's offset.
+    Reading the row preserves effects through the first refusal. -/
+theorem guard_row_read {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (check : G → m Bool) (base shared : List G) (before path : List (List G))
+    (after : List G) {w : Nat} (full : ∀ r ∈ before, r.length = w)
+    (size : path.flatten.length = w) :
+    let row := path.reverse.foldl (fun rest group => group ++ rest) []
+    let guards := (base ++ before.flatten) ++ (row ++ after)
+    (do if ← shared.allM check then
+          ((guards.drop (base.length + before.length * w)).take w).allM check
+        else pure false) = (shared :: path).allM (fun gs => gs.allM check) := by
+  have placed : ∀ blocks : List (List G),
+      blocks.reverse.foldl (fun rest group => group ++ rest) [] = blocks.flatten := by
+    intro blocks
+    rw [List.foldl_reverse]
+    induction blocks with
+    | nil => rfl
+    | cons _ _ ih => rw [List.foldr_cons, List.flatten_cons, ih]
+  have len := (row_lengths w before (fun r h => Nat.le_of_eq (full r h))).2.mpr full
+  dsimp only
+  rw [placed, ← len, ← size, ← List.length_append, List.drop_left, List.take_left,
+    ← flatten_guards, List.flatten_cons, check_append]
+
 /-- List the action of each distinct code once, by whether it addresses a
     slot directly or stores a target. With one slot per action the lower
     bound is attained exactly when every target has a direct name. Then
@@ -688,6 +852,100 @@ theorem path_ranks_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
     intro a
     rw [covered (i+1) h, covered i (Nat.le_of_lt h), List.take_succ_eq_append_getElem h]
     simp only [List.mem_append, List.mem_singleton, or_assoc]
+
+/-- Sorted paths can address the final slots by position alone exactly
+    when the initial aliases agree with the end of the numeric slots.
+    The prefix consumes the entire alias count, forcing every later
+    path to open a slot. -/
+theorem path_suffix_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
+    (count : Nat → Nat) (empty : count 0 = 0)
+    (pop : ∀ i, i < paths.length → count (i + 1) = count i + (redirect i).toNat)
+    (rank : ∀ i (h : i < paths.length), if redirect i then paths[i] < base + (i - count i)
+      else paths[i] = base + (i - count i)) :
+    let extra := count paths.length
+    (∀ i (h : i < paths.length), paths[i] + extra = base + i) ↔
+    (extra ≤ base ∧ ∀ i (h : i < paths.length), i < extra → paths[i] = base - extra + i) := by
+  intro extra
+  constructor
+  · intro all
+    have fits : extra ≤ base := by
+      by_cases h : 0 < paths.length
+      · have := all 0 h
+        omega
+      · simp [extra, Nat.eq_zero_of_not_pos h, empty]
+    exact ⟨fits, fun i h _ => by have := all i h; omega⟩
+  rintro ⟨fits, early⟩
+  have bound (i j) (le : i ≤ j) (hj : j ≤ paths.length) : count i ≤ count j := by
+    induction le with
+    | refl => exact Nat.le_refl _
+    | @step j _ ih =>
+      rw [pop j hj]
+      exact Nat.le_trans (ih (by omega)) (Nat.le_add_right _ _)
+  have used (i) (h : i ≤ paths.length) : min i extra ≤ count i := by
+    induction i with
+    | zero => simp
+    | succ i ih =>
+      have := ih (Nat.le_of_lt h)
+      rw [pop i h]
+      by_cases lt : i < extra
+      · have pos := early i h lt
+        have step := rank i h
+        cases bit : redirect i <;> simp [bit] at step ⊢ <;> omega
+      · omega
+  intro i h
+  by_cases lt : i < extra
+  · have := early i h lt
+    omega
+  have prior := used i (Nat.le_of_lt h)
+  have limit : count (i + 1) ≤ extra := bound _ _ h (Nat.le_refl _)
+  rw [pop i h] at limit
+  have step := rank i h
+  cases bit : redirect i <;> simp [bit] at step limit <;> omega
+
+/-- Keep slots lo through hi and count from the nearest stored position.
+    This recovers every slot exactly when both endpoints of each
+    non-unit step are stored. Thus the first and last such steps force
+    the least interval. With no such steps one position suffices. -/
+theorem path_window_iff (slot : Nat → Nat) {n lo hi : Nat} (ordered : lo ≤ hi) (bound : hi < n) :
+    (∀ i, i < n → let k := min (max i lo) hi
+                  slot i + k = slot k + i) ↔
+    ∀ i, i + 1 < n → slot (i + 1) ≠ slot i + 1 → lo ≤ i ∧ i < hi := by
+  constructor
+  · intro read i h gap
+    have left := read i (by omega)
+    have right := read (i + 1) h
+    by_cases inside : lo ≤ i ∧ i < hi
+    · exact inside
+    have same : min (max (i + 1) lo) hi = min (max i lo) hi := by omega
+    dsimp only at left right
+    rw [same] at right
+    omega
+  intro cover i h
+  have run (a b : Nat) (ab : a ≤ b) (hb : b < n) (outside : b ≤ lo ∨ hi ≤ a) :
+      slot b + a = slot a + b := by
+    induction ab with
+    | refl => rfl
+    | @step b ab ih =>
+      have prev := ih (by omega) (by omega)
+      have next : slot (b + 1) = slot b + 1 := by
+        by_cases step : slot (b + 1) = slot b + 1
+        · exact step
+        obtain ⟨left, right⟩ := cover b hb step
+        rcases outside with early | late
+        · exact absurd early (Nat.not_lt_of_ge left)
+        · exact absurd right (Nat.not_lt_of_ge (Nat.le_trans late ab))
+      change slot (b + 1) + a = _
+      rw [next]
+      omega
+  dsimp only
+  rcases Nat.le_total i lo with before | rest
+  · rw [Nat.max_eq_right before, Nat.min_eq_left ordered]
+    exact (run i lo before (by omega) (by omega)).symm
+  rw [Nat.max_eq_left rest]
+  rcases Nat.le_total i hi with inside | after
+  · rw [Nat.min_eq_left inside]
+  rw [Nat.min_eq_right after]
+  exact run hi i after h (by omega)
 
 /-- A fork splits off the first child's subtree. The owner stays with
     its remaining children. A leaf counts the owner alone. -/
