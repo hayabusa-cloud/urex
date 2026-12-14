@@ -100,15 +100,13 @@ func (t *HandlerTree) Use(code EventCode, bits uint8, m Middleware) {
 	node.middlewares = append(node.middlewares, m)
 }
 
-// UseGuard registers an Expr-world [ConnReqExpr] guard at the node
-// reached by traversing the top bits of code. Guards accumulate
-// root-to-leaf via [cove.ExprAll] during [HandlerTree.Build]: a handler
-// at a leaf node inherits all ancestor guards as a conjunction.
+// UseGuard registers a guard on the top bits of code. [HandlerTree.Build]
+// combines inherited and local guards from root to leaf with [cove.ExprAll].
 //
-// At dispatch time, the accumulated guard is checked against the
-// connection's [ConnContext] before the handler is invoked. If the
-// guard fails, the event is suppressed (see [CodeDispatcher]). A runtime-bound
-// dispatcher stops between registrations if a guard closes the connection.
+// [NewGuardedCodeDispatcher] checks the guards only when the connection
+// has a [ConnContextMap] entry. Without an entry the matched handler runs
+// unchecked. A runtime-bound dispatcher stops between registrations if a
+// guard closes the connection.
 func (t *HandlerTree) UseGuard(code EventCode, bits uint8, req ConnReqExpr) {
 	node := t.peekOrCreate(code, bits)
 	node.guards = append(node.guards, req)
@@ -226,14 +224,7 @@ func (t *HandlerTree) peekOrCreate(code EventCode, bits uint8) *HandlerTree {
 // fallback handler. The event code is extracted from each data payload
 // by a user-supplied function.
 //
-// When a [ConnContextMap] is set via [NewGuardedCodeDispatcher], the
-// dispatcher checks accumulated [ConnReqExpr] guards (registered via
-// [HandlerTree.UseGuard]) against the connection's [ConnContext] before
-// dispatching. If the guard fails, the data event is suppressed and the
-// connection is closed via the runtime.
-//
-// This bridges the HandlerTree routing with the urex Handler interface,
-// providing code-based dispatch within the proactor loop.
+// [NewGuardedCodeDispatcher] applies tree guards on a context map hit.
 // Reachable [ConnFinalizer] instances retire their state independently of
 // event routing. Routed handlers that require accept, written, or tick events
 // must receive those events through a separate application-defined route.
@@ -257,12 +248,16 @@ func NewCodeDispatcher(tree *HandlerTree, fallback Handler, codeFunc func([]byte
 	}
 }
 
-// NewGuardedCodeDispatcher creates a dispatcher that checks accumulated
-// [HandlerTree.UseGuard] guards against the connection's [ConnContext]
-// before dispatching data events. If the guard fails, the data event is
-// suppressed and the connection is closed via rt. If rt is nil during setup,
-// [NewRuntime] binds the dispatcher automatically when the final handler graph
-// is installed; standalone use with nil suppresses the event without closing.
+// NewGuardedCodeDispatcher routes data like [NewCodeDispatcher] and checks
+// [HandlerTree.UseGuard] guards when m contains the connection's [ConnContext].
+// If m is nil or the entry is missing, the matched handler receives the data
+// without a guard check. [WithConnContext] creates entries on accept. For a
+// rule that also covers [Runtime.Connect], use [PolicyRule] at [DeliveryFrontier].
+//
+// A failed guard suppresses delivery. A bound runtime reports [GuardViolation]
+// and closes the connection if it is still live. If rt is nil, [NewRuntime]
+// binds the dispatcher during setup. Standalone use with nil only suppresses
+// delivery.
 func NewGuardedCodeDispatcher(tree *HandlerTree, fallback Handler, codeFunc func([]byte) EventCode, m *ConnContextMap, rt *Runtime) *CodeDispatcher {
 	return &CodeDispatcher{
 		delegatingHandler: delegatingHandler{next: fallback},
@@ -276,10 +271,8 @@ func NewGuardedCodeDispatcher(tree *HandlerTree, fallback Handler, codeFunc func
 func (d *CodeDispatcher) bindRuntime(rt *Runtime) { d.rt = rt }
 func (d *CodeDispatcher) boundRuntime() *Runtime  { return d.rt }
 
-// HandleData routes data by event code, checks guards, and falls back
-// when no handler matches. If a [ConnContextMap] is configured and the
-// handler's accumulated guard fails, the event is suppressed and the
-// connection is closed.
+// HandleData routes data by event code and uses the fallback only when no
+// handler matches. A missing context skips the guards on the matched route.
 func (d *CodeDispatcher) HandleData(ctx context.Context, conn Conn, data []byte) {
 	admission := borrowAdmission(d.rt, conn)
 	code := d.codeFunc(data)

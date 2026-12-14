@@ -9,6 +9,8 @@ Choose the transport by what the peer sees on the wire. One runtime owner drives
 | One addressed packet per send or receive | `Datagrams` preserves UDP boundaries and reports path and ECN metadata. |
 | Bounded protocol work triggered by input, capacity or a deadline | Mount a `Driver` alongside the transport. |
 
+Embedding `*urex.Driver` or `*urex.Datagrams` directly in a handler exposes that service to runtime binding. Use a named field such as `driver *urex.Driver` to hold a reference without registering it. If several handlers or middleware paths expose the same service, its first occurrence determines its place in the service order. A bound `ServeMux` can add handlers that share an existing service. [Driver registration test](../driver_test.go)
+
 ## Raw streams
 
 Bind `RuntimeOptions.Stream` to a `ByteStream` and supply a policy with the same resident capacity; `Stream` and `Framed` are mutually exclusive. `OnData` and `OnReceipt` replace `HandleData` and `HandleWritten` while lifecycle handlers still run, `Runtime.Send` returns `ErrFramedOnly`, and the profile supports one listener and rejects application timers. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes read-only until `Return`. Reads may split or combine application messages.

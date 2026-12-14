@@ -38,11 +38,29 @@ type runtimeBinder interface {
 	boundRuntime() *Runtime
 }
 
+// Embedding can expose a mux, a driver and a datagram host on the same
+// handler. Give each role its own method so their bindings stay independent.
+type driverProvider interface{ runtimeDriver() *Driver }
+type datagramProvider interface{ runtimeDatagrams() *Datagrams }
+
+// A bound mux may add another path to an existing service. The runtime
+// fixes its service lists at construction.
+func validateServiceOwner(owner, rt *Runtime) error {
+	if owner == rt {
+		return nil
+	}
+	if owner == nil {
+		return ErrInvalidHandlerGraph
+	}
+	return ErrHandlerBound
+}
+
 // RuntimeBinder is the public late-binding contract for custom handlers that
 // need the Runtime created by [NewRuntime]. Implementations must be non-nil
 // pointers. BoundRuntime returns nil before binding and the assigned Runtime
-// thereafter. BindRuntime records that Runtime without invoking callbacks or
-// changing the graph. The runtime checks the whole graph before binding it.
+// thereafter. BoundRuntime must leave the graph and bindings unchanged.
+// BindRuntime records that Runtime without invoking callbacks or changing
+// the graph. The runtime checks the whole graph before binding it.
 //
 // A bound instance belongs to one Runtime for its entire lifetime, including
 // after shutdown. Construct a separate instance for another runtime. Graph
@@ -172,8 +190,9 @@ type runtimeChildrenProvider interface {
 // so [NewRuntime] can bind every runtime-aware node in the accepted graph.
 // Implementations must be non-nil pointers so graph cycles have stable typed
 // identity. Returned values may be Handlers or other RuntimeChildrenProvider
-// containers, and every returned value must be non-nil. Children must remain
-// stable after binding; use [ServeMux.HandleAny] for late registration.
+// containers, and every returned value must be non-nil. RuntimeChildren must
+// leave the graph and bindings unchanged. Children must remain stable during
+// traversal and after binding. Use [ServeMux.HandleAny] for late registration.
 type RuntimeChildrenProvider interface {
 	RuntimeChildren() []any
 }
@@ -214,16 +233,23 @@ func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) err
 		if owner := b.boundRuntime(); owner != nil && owner != rt {
 			return ErrHandlerBound
 		}
-		if _, fixed := v.(runtimeFixedNode); fixed && rt != nil && b.boundRuntime() == nil {
+	}
+	if h, ok := v.(driverProvider); ok {
+		d := h.runtimeDriver()
+		if d == nil || d.options.Step == nil {
 			return ErrInvalidHandlerGraph
 		}
+		if err := validateServiceOwner(d.runtime, rt); err != nil {
+			return err
+		}
 	}
-	if d, ok := v.(*Driver); ok && d.options.Step == nil {
-		return ErrInvalidHandlerGraph
-	}
-	if p, ok := v.(*Datagrams); ok {
-		if len(p.inputs) == 0 || len(p.records) == 0 {
+	if h, ok := v.(datagramProvider); ok {
+		p := h.runtimeDatagrams()
+		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
 			return ErrInvalidHandlerGraph
+		}
+		if err := validateServiceOwner(p.runtime, rt); err != nil {
+			return err
 		}
 	}
 	if b, ok := v.(interface{ BindRuntime(*Runtime) }); ok {
@@ -269,15 +295,20 @@ func bindRuntimeGraph(h any, rt *Runtime) {
 	bindAnyRuntime(h, rt, rt.boundNodes)
 }
 
-// bindAnyRuntime is the uniform binding step. It binds the value if it
-// is a runtimeBinder, then recurses into its children if it is a
-// runtimeChildrenProvider. Cycles are short-circuited via the seen set.
+// The seen set breaks cycles by typed pointer. Different handlers may
+// expose the same service, so each service records its own registration.
 func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
 	if v == nil || markSeen(v, seen) {
 		return
 	}
 	if b, ok := v.(runtimeBinder); ok {
 		b.bindRuntime(rt)
+	}
+	if h, ok := v.(driverProvider); ok {
+		h.runtimeDriver().register(rt)
+	}
+	if h, ok := v.(datagramProvider); ok {
+		h.runtimeDatagrams().register(rt)
 	}
 	if b, ok := v.(RuntimeBinder); ok {
 		b.BindRuntime(rt)

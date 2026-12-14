@@ -18,6 +18,7 @@ import (
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/iobuf"
 	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
 )
 
 func assemblyWire(payload []byte) []byte {
@@ -313,6 +314,34 @@ func TestAssemblyProfileAdmission(t *testing.T) {
 	for _, count := range []int{-1, int(^uint(0) >> 1)} {
 		if _, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1, Observations: count}); err != urex.ErrInvalidParam {
 			t.Fatal("invalid observation capacity accepted")
+		}
+	}
+}
+
+func TestAssemblyBindingReservations(t *testing.T) {
+	f, err := urex.NewFramed(urex.FramedOptions{Residents: 1, Messages: 1, MaxMessage: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ ordinary, control int }{{0, 1}, {1, 2}, {2, 0}, {2, 1}} {
+		p, err := urex.NewPolicy(urex.PolicyOptions[int]{
+			Residents: 1, Reservations: tc.ordinary + tc.control, ControlReservations: tc.control,
+			Budget:         urex.Resources{Bytes: iobuf.BufferSizeMedium, Blocks: 1, Requests: 4, Records: 1, Spans: 1, Waiters: 1},
+			ControlReserve: urex.Resources{Requests: 2},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt, err := urex.NewRuntime(nil, urex.RuntimeOptions{Policy: p, Framed: f, Options: []uring.OptionFunc{bindingTestRing}})
+		if rt != nil {
+			rt.Stop()
+		}
+		if tc.ordinary < 2 || tc.control < 1 {
+			if rt != nil || err != urex.ErrInvalidParam {
+				t.Fatalf("claims %+v: runtime=%p err=%v", tc, rt, err)
+			}
+		} else if err != nil || rt == nil {
+			t.Fatalf("minimum claims %+v: runtime=%p err=%v", tc, rt, err)
 		}
 	}
 }

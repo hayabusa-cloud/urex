@@ -23,7 +23,7 @@ func packetState(t *testing.T) *Datagrams {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.bindRuntime(&Runtime{})
+	bindRuntimeGraph(p, &Runtime{})
 	p.bound, p.ipv4, p.local = true, true, netip.MustParseAddrPort("127.0.0.1:9000")
 	return p
 }

@@ -18,7 +18,9 @@ An optional [Policy[S]](../../docs/policy.md) binds finite resident state and in
 
 Enable Messages for whole-message input through Inbox. Take releases queue capacity; Message.Return releases the outstanding message and its retained storage. Assembly reserves its completion envelope before consuming a header. See the [native recipe](../recipes/native.md) for input modes, deadlines, bounded observations and checked finite workflows.
 
-Use `ByteStream` when the protocol owns its byte framing. `Framed` and `ByteStream` are mutually exclusive native stream profiles that bypass `HandleData`/`HandleWritten`, reject `Runtime.Send` with `ErrFramedOnly`, and reject `RegisterTimer` and a second listener with `ErrInvalidParam`. Bind `Driver` for bounded protocol service or `Datagrams` for UDP before constructing the runtime. A driver deadline bounds the sleep requested by `Run`.
+Use `ByteStream` when the protocol owns its byte framing. `Framed` and `ByteStream` are mutually exclusive native stream profiles that bypass `HandleData`/`HandleWritten`, reject `Runtime.Send` with `ErrFramedOnly`, and reject `RegisterTimer` and a second listener with `ErrInvalidParam`.
+
+Mount `Driver` for bounded protocol service or `Datagrams` for UDP before constructing the runtime. Each service registers once across [embedded handlers and middleware](../../docs/transports.md). A driver deadline bounds the sleep requested by `Run`.
 
 `Datagrams.BindFD` transfers the UDP socket on success. Each host owns a receive context, so a quiet socket can stay armed while its neighbors receive. [Receive capacity and reply addresses](../recipes/protocol.md#udp-receives-and-replies)
 

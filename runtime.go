@@ -191,66 +191,82 @@ type Runtime struct {
 	cancelSQE uring.ExtSQE
 }
 
+// resolveBindings checks the whole graph without claiming it. ByteStream
+// shares the binding of its underlying Framed storage.
+func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Framed, error) {
+	if err := validateRuntimeGraph(handler); err != nil {
+		return nil, nil, err
+	}
+	f := opts.Framed
+	if opts.Stream != nil {
+		if f != nil || opts.Stream.storage == nil {
+			return nil, nil, ErrInvalidParam
+		}
+		f = opts.Stream.storage
+	}
+	var p *policyState
+	if opts.Policy != nil {
+		p = opts.Policy.policyState()
+		if p == nil || len(p.slots) == 0 {
+			return nil, nil, ErrInvalidParam
+		}
+		if p.runtime != nil {
+			return nil, nil, ErrHandlerBound
+		}
+	}
+	if f != nil {
+		if p == nil || len(f.conns) != len(p.slots) {
+			return nil, nil, ErrInvalidParam
+		}
+		if f.runtime != nil {
+			return nil, nil, ErrHandlerBound
+		}
+		if f.options.Messages > 0 {
+			// Before binding, all claims are free. Assembly needs two ordinary
+			// claims and one control claim.
+			if p.ordinaryFree < 0 || p.claims[p.ordinaryFree].next < 0 || p.controlFree < 0 {
+				return nil, nil, ErrInvalidParam
+			}
+			minimum := Resources{Bytes: f.options.InputBlocks * 8192, Blocks: f.options.InputBlocks,
+				Requests: 2, Records: 1, Spans: inputEnvelope(f.options.MaxMessage), Waiters: 1}
+			if !minimum.fits(p.budget.sub(p.controlReserve)) ||
+				!(Resources{Requests: 2}).fits(p.controlReserve) ||
+				!policyAllocationFits(3*len(p.slots), unsafe.Sizeof(policyDeadline{})) {
+				return nil, nil, ErrInvalidParam
+			}
+		}
+	}
+	return p, f, nil
+}
+
 // NewRuntime creates a Runtime with the given handler and options.
 // The uring ring is created and started internally. Built-in runtime-aware
 // handlers and middlewares in the supplied handler graph are bound to the new
 // Runtime before the constructor returns. Callers must eventually call
 // [Runtime.Stop] to release listeners, timers, connection state, and the
-// underlying ring. NewRuntime returns [ErrInvalidHandlerGraph] before creating
-// the ring when a handler node is a typed nil value or a custom child
-// container lacks stable typed pointer identity. [ErrHandlerBound] rejects a
-// handler node, Policy, Framed, or ByteStream already bound to another
-// runtime, even after that runtime stops. [ErrInvalidParam] rejects
-// conflicting, uninitialized, mismatched, or under-budget Policy, Framed, and
-// Stream options. The entire graph is checked before any binding changes.
+// underlying ring. A nil Handler uses [NoopHandler].
+//
+// NewRuntime checks the graph and providers before calling ring options and
+// again after they run. [ErrHandlerBound] rejects a handler node, Policy,
+// Framed, or ByteStream bound to another runtime, including one claimed
+// during setup. Rejection preserves existing bindings. Bindings remain
+// exclusive after shutdown.
+//
 // Custom [RuntimeBinder] implementations must expose their owner through
 // BoundRuntime. Reachable [ConnFinalizer] instances are registered for
-// mandatory connection cleanup. A nil Handler uses [NoopHandler].
+// mandatory connection cleanup.
+//
+// [ErrInvalidHandlerGraph] rejects typed nil nodes, uninitialized services
+// and custom child containers without stable typed pointer identity.
+// [ErrInvalidParam] rejects conflicting, uninitialized, mismatched, or
+// under-budget Policy, Framed, and Stream options.
 func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 	if handler == nil {
 		handler = NoopHandler{}
 	}
-	if err := validateRuntimeGraph(handler); err != nil {
+	policy, storage, err := opts.resolveBindings(handler)
+	if err != nil {
 		return nil, err
-	}
-	if opts.Stream != nil {
-		if opts.Framed != nil || opts.Stream.storage == nil {
-			return nil, ErrInvalidParam
-		}
-		opts.Framed = opts.Stream.storage
-	}
-	if opts.Policy != nil {
-		p := opts.Policy.policyState()
-		if p == nil || len(p.slots) == 0 {
-			return nil, ErrInvalidParam
-		}
-		if p.runtime != nil {
-			return nil, ErrHandlerBound
-		}
-	}
-	if f := opts.Framed; f != nil {
-		if opts.Policy == nil || len(f.conns) != len(opts.Policy.policyState().slots) {
-			return nil, ErrInvalidParam
-		}
-		if f.runtime != nil {
-			return nil, ErrHandlerBound
-		}
-		if f.options.Messages > 0 {
-			p := opts.Policy.policyState()
-			ordinary := 0
-			for _, claim := range p.claims {
-				if !claim.control {
-					ordinary++
-				}
-			}
-			minimum := Resources{Bytes: f.options.InputBlocks * 8192, Blocks: f.options.InputBlocks,
-				Requests: 2, Records: 1, Spans: inputEnvelope(f.options.MaxMessage), Waiters: 1}
-			if !minimum.fits(p.budget.sub(p.controlReserve)) || ordinary < 2 || p.controlFree < 0 ||
-				!(Resources{Requests: 2}).fits(p.controlReserve) ||
-				!policyAllocationFits(3*len(p.slots), unsafe.Sizeof(policyDeadline{})) {
-				return nil, ErrInvalidParam
-			}
-		}
 	}
 	if opts.MaxCompletions < 1 {
 		opts.MaxCompletions = defaultMaxCompletions
@@ -275,6 +291,15 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 		return nil, err
 	}
 	ring := backend.Ring()
+	if len(opts.Options) != 0 {
+		// A caller option can register handlers or construct another runtime.
+		// The ring is still idle and no binding has been published.
+		policy, storage, err = opts.resolveBindings(handler)
+		if err != nil {
+			return nil, joinRuntimeErrors(err, ring.Stop())
+		}
+	}
+	opts.Framed = storage
 
 	rt := &Runtime{
 		backend:             backend,
@@ -303,13 +328,13 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 	if len(rt.datagrams) > 0 {
 		rt.packetRoutes = newBoundedTokenRouteTable[packetRoute](4 * len(rt.datagrams))
 	}
-	if opts.Policy != nil {
-		opts.Policy.policyState().runtime = rt
+	if policy != nil {
+		policy.runtime = rt
 	}
 	if opts.Framed != nil {
 		opts.Framed.runtime = rt
 		if opts.Framed.options.AssemblyTimeout > 0 {
-			opts.Policy.policyState().assemblyDeadlines()
+			policy.assemblyDeadlines()
 		}
 		rt.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4*len(opts.Framed.conns) + 2)
 		// Provision owner maps before the first native receive or cancellation.

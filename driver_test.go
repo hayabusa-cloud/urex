@@ -101,6 +101,41 @@ func TestDriverBoundedWakeDeadlineAndStop(t *testing.T) {
 	}
 }
 
+func TestDriverSharedByEmbeddedHandlers(t *testing.T) {
+	type root struct {
+		*urex.ServeMux
+		*urex.Driver
+	}
+	type alias struct {
+		publicRuntimeBinder
+		*urex.Driver
+	}
+	steps := 0
+	d, err := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stopping bool) urex.DriverState {
+		if stopping {
+			return urex.DriverState{Retired: true}
+		}
+		steps++
+		return urex.DriverState{Ready: true}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := new(urex.ServeMux)
+	mux.Handle(&alias{Driver: d})
+	r := driverRuntime(t, d.Middleware()(&root{mux, d}))
+	for want := 1; want <= 2; want++ {
+		late := &alias{Driver: d}
+		mux.Handle(late)
+		if late.BoundRuntime() != r {
+			t.Fatal("shared driver prevented late handler binding")
+		}
+		if err := r.Poll(); err != nil || steps != want {
+			t.Fatalf("poll %d: steps=%d err=%v", want, steps, err)
+		}
+	}
+}
+
 func TestDriverDrainRequiresResidualRetirement(t *testing.T) {
 	returned, stopping := false, false
 	d, _ := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stop bool) urex.DriverState {

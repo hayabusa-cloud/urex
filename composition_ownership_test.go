@@ -16,6 +16,7 @@ import (
 
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/urex"
+	"code.hybscloud.com/uring"
 )
 
 func TestSetupOptions(t *testing.T) {
@@ -161,6 +162,100 @@ func rejectForeignHandler(t *testing.T, mux *urex.ServeMux, h urex.Handler) {
 		}
 	}()
 	mux.Handle(h)
+}
+
+func bindingTestRing(o *uring.Options) {
+	o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18
+}
+
+func TestNewRuntimeContextBindingOrder(t *testing.T) {
+	mux := new(urex.ServeMux)
+	first := newLifetimeRuntime(t, mux)
+	for _, when := range []string{"before", "during", "after"} {
+		t.Run(when, func(t *testing.T) {
+			m := urex.NewConnContextMap()
+			reader := urex.GuardExprMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))
+			fresh := new(publicRuntimeBinder)
+			publisher := urex.WithConnContext(m)(fresh)
+			if when == "before" {
+				mux.Handle(reader(urex.NoopHandler{}))
+			}
+			calls := 0
+			opts := urex.RuntimeOptions{Options: []uring.OptionFunc{bindingTestRing, func(*uring.Options) {
+				calls++
+				if when == "during" {
+					mux.Handle(reader(urex.NoopHandler{}))
+				}
+			}}}
+			rt, err := urex.NewRuntime(publisher, opts)
+			if rt != nil {
+				defer rt.Stop()
+			}
+			if when == "after" {
+				if err != nil || rt == nil || fresh.rt != rt || calls != 1 {
+					t.Fatalf("runtime=%p err=%v owner=%p calls=%d", rt, err, fresh.rt, calls)
+				}
+				rejectForeignHandler(t, mux, reader(urex.NoopHandler{}))
+				return
+			}
+			if rt != nil || !errors.Is(err, urex.ErrHandlerBound) || fresh.rt != nil {
+				t.Fatalf("runtime=%p err=%v owner=%p", rt, err, fresh.rt)
+			}
+			if when == "before" && calls != 0 || when == "during" && calls != 1 {
+				t.Fatalf("option ran %d times", calls)
+			}
+			// The reader's owner can still claim the entire rejected graph.
+			mux.Handle(publisher)
+			if fresh.rt != first {
+				t.Fatal("publisher did not join the original owner")
+			}
+		})
+	}
+}
+
+func TestNewRuntimeProviderBoundDuringOption(t *testing.T) {
+	policy := func(t *testing.T) *urex.Policy[int] {
+		t.Helper()
+		p, err := urex.NewPolicy(urex.PolicyOptions[int]{Residents: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, shared := range []string{"policy", "framed", "stream"} {
+		t.Run(shared, func(t *testing.T) {
+			inner := urex.RuntimeOptions{Policy: policy(t), Options: []uring.OptionFunc{bindingTestRing}}
+			var err error
+			switch shared {
+			case "framed":
+				inner.Framed, err = urex.NewFramed(urex.FramedOptions{Residents: 1})
+			case "stream":
+				inner.Stream, err = urex.NewByteStream(urex.ByteStreamOptions{Residents: 1})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			outer := inner
+			if shared != "policy" {
+				outer.Policy = policy(t)
+			}
+			outer.Options = []uring.OptionFunc{bindingTestRing, func(*uring.Options) {
+				rt, err := urex.NewRuntime(nil, inner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(rt.Stop)
+			}}
+			fresh := new(publicRuntimeBinder)
+			rt, err := urex.NewRuntime(fresh, outer)
+			if rt != nil {
+				rt.Stop()
+			}
+			if rt != nil || !errors.Is(err, urex.ErrHandlerBound) || fresh.rt != nil {
+				t.Fatalf("runtime=%p err=%v owner=%p", rt, err, fresh.rt)
+			}
+		})
+	}
 }
 
 func TestServeMuxRejectsForeignBindingBeforeRegistration(t *testing.T) {
