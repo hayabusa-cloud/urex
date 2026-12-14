@@ -112,6 +112,66 @@ func BenchmarkRawSendQueue(b *testing.B) {
 	}
 }
 
+func BenchmarkRawSendRetryPressure(b *testing.B) {
+	benchmarkRawRetryPressure(b, rawSend)
+}
+
+func BenchmarkRawReceiveRetryPressure(b *testing.B) {
+	benchmarkRawRetryPressure(b, rawRecv)
+}
+
+func benchmarkRawRetryPressure(b *testing.B, dir rawDirection) {
+	for _, n := range []int{1, 8, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			probes := 0
+			block := func(Conn) error {
+				probes++
+				return ErrWouldBlock
+			}
+			rt := &Runtime{opts: RuntimeOptions{MaxPendingSends: 1, MaxPendingSendBytes: 1},
+				connBufs: make(map[Conn][]byte, n), sendStarter: block, recvStarter: block}
+			ctx := b.Context()
+			for i := range n {
+				c := Conn(i)
+				rt.openConn(c)
+				if dir == rawRecv {
+					rt.handleRecvArmError(ctx, c, rt.startRecv(c, rt.sends[c]))
+				} else if err := rt.Send(c, []byte{1}); err != ErrWouldBlock {
+					b.Fatalf("Send(%d) = %v", i, err)
+				}
+			}
+			probes = 0
+			b.ReportAllocs()
+			for b.Loop() {
+				if rt.flushPendingWork(ctx) {
+					b.Fatal("refusal counted as progress")
+				}
+			}
+			b.ReportMetric(float64(probes)/float64(b.N), "attempts/op")
+		})
+	}
+}
+
+func BenchmarkRuntimeRouteRetryPressure(b *testing.B) {
+	for _, n := range []int{1, 8, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			attempts := 0
+			rt := pendingRouteArms(n, func(byte, int) error {
+				attempts++
+				return ErrWouldBlock
+			})
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if rt.flushPendingWork(ctx) {
+					b.Fatal("refusal counted as progress")
+				}
+			}
+			b.ReportMetric(float64(attempts)/float64(b.N), "attempts/op")
+		})
+	}
+}
+
 func BenchmarkRuntimeSend32(b *testing.B) {
 	rt := &Runtime{
 		handler:     NoopHandler{},

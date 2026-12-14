@@ -5,12 +5,13 @@ open Receipt.Close Receipt.Reclaim
 
 def stride : Nat := %d
 
-/-- Address-stable backing for one ordinary pool and the token of its separate
-    private cancel context. The regular slot starts with the inline ExtSQE. -/
+/-- Address-stable backing for one ordinary pool and its private cancel and
+    writer contexts. The regular slot starts with the inline ExtSQE. -/
 structure Pool where
   base : UInt64
   count : Nat
   reserve : UInt64
+  writer : UInt64
   fitsIndex : count ≤ UInt32.size
   mapped : base.toNat + count * stride ≤ UInt64.size
 
@@ -28,24 +29,32 @@ theorem borrow_return (p : Pool) (i : Fin p.count) : (p.index (p.address i)).toN
 def Pool.Borrowed (p : Pool) (x : Nat) :=
   ∃ i : Fin p.count, p.address i &&& 0xc000000000000000 = 0 ∧ x = (pack (p.address i)).toNat
 
-/-- An accepted name is the private token or the tagged address of a borrowed slot. -/
-def Pool.Managed (p : Pool) (x : Nat) := x = p.reserve.toNat ∨ p.Borrowed x
+/-- An accepted name is a private token or the tagged address of a borrowed slot. -/
+def Pool.Managed (p : Pool) (x : Nat) :=
+  x = p.reserve.toNat ∨ x = p.writer.toNat ∨ p.Borrowed x
 
 /-- Which context actually has its token word cleared when the named pointer
     is returned. The ordinary branch round-trips through the backing array. -/
 def Pool.clearName (p : Pool) (x : Nat) : Nat :=
   if Receipt.Reclaim.Source.toPrivate p.reserve.toNat x then p.reserve.toNat else
+  if Receipt.Reclaim.Source.toWriter p.writer.toNat x then p.writer.toNat else
     let ext := (copyEntry ⟨UInt64.ofNat x,0,0⟩).ext
     (pack (p.address (p.index ext).toNat)).toNat
 
-theorem clears_borrowed (p : Pool) {x} (owned : p.Managed x) : p.clearName x = x := by
-  rcases owned with rfl | ⟨i,valid,rfl⟩
-  · simp [Pool.clearName,Receipt.Reclaim.Source.keeps_private_name]
-  · unfold Pool.clearName
+theorem clears_managed (p : Pool) {x} (owned : p.Managed x) : p.clearName x = x := by
+  unfold Pool.clearName
+  split
+  · rename_i h
+    exact Eq.symm (by simpa [Receipt.Reclaim.Source.toPrivate] using h)
+  next hc =>
     split
     · rename_i h
-      exact Eq.symm (by simpa [Receipt.Reclaim.Source.toPrivate] using h)
-    · simp only [UInt64.ofNat_toNat,CompletionWindow.Source.copy_packed _ valid,borrow_return]
+      exact Eq.symm (by simpa [Receipt.Reclaim.Source.toWriter] using h)
+    next hw =>
+      simp only [Receipt.Reclaim.Source.toPrivate, Receipt.Reclaim.Source.toWriter,
+        ite_true, beq_iff_eq] at hc hw
+      obtain ⟨i,valid,rfl⟩ := (owned.resolve_left hc).resolve_left hw
+      simp only [UInt64.ofNat_toNat,CompletionWindow.Source.copy_packed _ valid,borrow_return]
 
 def Owned (p : Pool) (a : Table) := ∀ x k, Blocks a x k → p.Managed x
 
@@ -90,22 +99,23 @@ private theorem terminal_write {a : Table} (wf : Coherent a) (p : Pool) (owned :
   obtain ⟨names,actual,returned⟩ := Receipt.Reclaim.Source.returned_names wf hit res
   have members : x ∈ names.map p.clearName ↔ x ∈ (dispatch exactPeer a t t).recycle := by
     have clear : names.map p.clearName = names.map id :=
-      List.map_congr_left fun n hn => clears_borrowed p (owned _ _ ((returned n).mp hn).1)
+      List.map_congr_left fun n hn => clears_managed p (owned _ _ ((returned n).mp hn).1)
     rw [clear,List.map_id,returned,last_blocker wf hit]
   simp [writeWord,hit,actual,-List.mem_map,members]
 
 def Matches (a : Table) (x : Nat) (word : UInt64) :=
   (Free a x → word = 0) ∧ (¬Free a x → word = UInt64.ofNat x)
 
-/-- A pooled submission stores its name before trying the operation. On
-    refusal it returns the borrow without publishing a route. -/
+/-- Only the ordinary path writes a tentative token. Refusal clears the
+    selected context on either path without publishing a route. -/
 def refusedWord (p : Pool) (x t : Nat) (before : UInt64) :=
-  let tentative := if x = t then UInt64.ofNat t else before
+  let tentative := if x = t ∧ Receipt.Reclaim.Source.pooled p.reserve.toNat p.writer.toNat t
+    then UInt64.ofNat t else before
   if x = p.clearName t then 0 else tentative
 
-theorem rollback {p a x t before} (slot : Pool.Borrowed p t) (fresh : Free a t) (start : Matches a x before) :
+theorem rollback {p a x t before} (slot : Pool.Managed p t) (fresh : Free a t) (start : Matches a x before) :
     refusedWord p x t before = before := by
-  rw [refusedWord,clears_borrowed p (Or.inr slot)]
+  rw [refusedWord,clears_managed p slot]
   by_cases same : x = t
   · subst x; simpa using (start.1 fresh).symm
   · simp [same]
@@ -134,13 +144,13 @@ private theorem matches_step {a : Table} {ev b p x before after res}
     exact eq ▸ was
 
 /-- Serialized edits with their physical effect on the saved word. A refused
-    attempt has no route edit and still executes the store and clear. -/
+    attempt has no route edit and clears only the offered context. -/
 inductive History (p : Pool) (x : Nat) : Table → UInt64 → List Edit → Table → UInt64 → Prop where
   | nil (a word) : History p x a word [] a word
   | cons {a b last before after final ev rest} (res : Int) :
       Step exactPeer a ev b → Admitted p ev → writeWord p x before a res ev = some after →
       History p x b after rest last final → History p x a before (ev::rest) last final
-  | refused {a before t rest last final} : p.Borrowed t → Free a t →
+  | refused {a before t rest last final} : p.Managed t → Free a t →
       History p x a (refusedWord p x t before) rest last final → History p x a before rest last final
 
 theorem word_history {p x a before edits last final} (run : History p x a before edits last final)
@@ -192,7 +202,7 @@ theorem pending_window {p x a before edits last after} (run : History p x a befo
     exact ⟨held',same'.trans same,fun ev mem => (List.mem_cons.mp mem).elim (fun h => h ▸ fresh) (fresh' ev)⟩
   | @refused a before t _ _ _ slot fresh _ ih =>
     have ne : x ≠ t := by rintro rfl; exact fresh x live
-    simpa only [refusedWord,clears_borrowed p (Or.inr slot),ite_eq_right ne] using ih wf owned live pending
+    simpa [refusedWord, clears_managed p slot, ne] using ih wf owned live pending
 
 #print axioms borrow_return
 #print axioms rollback

@@ -15,7 +15,7 @@ import (
 	"code.hybscloud.com/iox"
 )
 
-func queueNativeByte(t *testing.T, f *Framed, e Endpoint) Receipt {
+func queueNativeByte(t testing.TB, f *Framed, e Endpoint) Receipt {
 	t.Helper()
 	draft, err := f.Borrow(e, 1)
 	if err != nil {
@@ -33,7 +33,7 @@ func queueNativeByte(t *testing.T, f *Framed, e Endpoint) Receipt {
 	return receipt
 }
 
-func pollNativeUntil(t *testing.T, rt *Runtime, ready func() bool) {
+func pollNativeUntil(t testing.TB, rt *Runtime, ready func() bool) {
 	t.Helper()
 	var backoff iox.Backoff
 	deadline := time.Now().Add(2 * time.Second)
@@ -71,8 +71,7 @@ func TestRuntimePollNativeSendDeadline(t *testing.T) {
 	p := rt.opts.Policy.(*Policy[int])
 	f.options.OnReceipt = nil
 	receipt := queueNativeByte(t, f, e)
-	t.Run("submission pressure", func(t *testing.T) {
-		holdSpareContexts(t, rt.backend)
+	withPumpSupply(t, rt, 0, false, func() {
 		err := rt.Poll()
 		result, ok := receipt.Observe()
 		if err != ErrWouldBlock || !ok || result.Done || result.Released {
@@ -111,7 +110,7 @@ func TestRuntimePollNativeReceiveRearm(t *testing.T) {
 	if n, err := h.peer.Write([]byte{1, 'x'}); n != 2 || err != nil {
 		t.Fatalf("write = %d, %v", n, err)
 	}
-	pollNativeUntil(t, rt, func() bool { return !rt.isReading(conn) })
+	pollNativeUntil(t, rt, func() bool { return !rt.sends[conn].isReading() })
 	if err := rt.Poll(); err != ErrWouldBlock {
 		t.Fatalf("receive rearm under pressure = %v", err)
 	}
@@ -152,8 +151,8 @@ func TestRuntimePollInitialNativeReceive(t *testing.T) {
 			rt := h.rt
 			checkWorld := func(reading bool) {
 				t.Helper()
-				if _, pending := rt.pendingRecv[conn]; pending || rt.isReading(conn) != reading || !RuntimeWorldValid(rt.snapshotWorld()) {
-					t.Fatalf("pending=%t reading=%t, want only reading=%t", pending, rt.isReading(conn), reading)
+				if pending := rt.pending[rawRecv].count != 0; pending || rt.sends[conn].isReading() != reading || !RuntimeWorldValid(rt.snapshotWorld()) {
+					t.Fatalf("pending=%t reading=%t, want only reading=%t", pending, rt.sends[conn].isReading(), reading)
 				}
 			}
 			checkWorld(false)

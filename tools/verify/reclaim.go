@@ -41,7 +41,7 @@ func recycleGuards(expr ast.Expr) ([]string, error) {
 
 func reclaimSource(decls map[string]ast.Node) (string, error) {
 	recycle, ok := decls["*Runtime.recycleCompletionExt"].(*ast.FuncDecl)
-	if !ok || recycle.Body == nil || len(recycle.Body.List) != 2 || syntax(recycle.Body.List[1]) != "r.ring.PutExtSQE(cqe.Ext)" {
+	if !ok || recycle.Body == nil || len(recycle.Body.List) != 3 || syntax(recycle.Body.List[2]) != "r.ring.PutExtSQE(cqe.Ext)" {
 		return "", fmt.Errorf("missing terminal context return to its ring")
 	}
 	guard, ok := recycle.Body.List[0].(*ast.IfStmt)
@@ -80,15 +80,28 @@ func reclaimSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	matches, err := cancelCondition(finish, "r.cancelSQE = uring.ExtSQE{}", "cqe.Ext == &r.cancelSQE", "cqe.Ext != &r.cancelSQE")
+	matches, err := allocatorCondition(finish, "r.cancelSQE = uring.ExtSQE{}", "cqe.Ext == &r.cancelSQE", "cqe.Ext != &r.cancelSQE")
 	if err != nil {
 		return "", err
 	}
-	submit, ok := decls["*Runtime.submitCancel"].(*ast.FuncDecl)
-	if !ok {
-		return "", fmt.Errorf("missing cancellation submission")
+	writer, err := allocatorCondition(recycle, "*cqe.Ext = uring.ExtSQE{}", "cqe.Ext == &r.writeSQE", "cqe.Ext != &r.writeSQE")
+	if err != nil {
+		return "", err
 	}
-	poolWhenBusy, err := cancelCondition(submit, "return submitBackendOpConcrete(r.backend, op)", "loadToken(ext) != 0", "loadToken(ext) == 0")
+	send, ok := decls["*Runtime.submitSend"].(*ast.FuncDecl)
+	if !ok {
+		return "", fmt.Errorf("missing raw send submission")
+	}
+	queued, err := allocatorCondition(send, "tok, err = submitReserved(r, &r.writeSQE, op)",
+		"state.waiting[rawSend]", "!state.waiting[rawSend]")
+	if err != nil {
+		return "", err
+	}
+	submit, ok := decls["submitReserved"].(*ast.FuncDecl)
+	if !ok {
+		return "", fmt.Errorf("missing private context submission")
+	}
+	poolWhenBusy, err := allocatorCondition(submit, "return submitBackendOpConcrete(r.backend, op)", "loadToken(ext) != 0", "loadToken(ext) == 0")
 	if err != nil {
 		return "", err
 	}
@@ -100,7 +113,7 @@ func reclaimSource(decls map[string]ast.Node) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(reclaimProof, strings.Join(guards, ","), forwarded, saved, early, poolWhenBusy, matches) + direct, nil
+	return fmt.Sprintf(reclaimProof, strings.Join(guards, ","), forwarded, saved, early, poolWhenBusy, matches, writer, queued) + direct, nil
 }
 
 // Normalize the actual Go guards only after translating their alternatives.
@@ -189,7 +202,7 @@ var polledControlProof string
 
 // Extract the guard at the selected allocator action. The enclosing
 // declaration digest fixes the remaining control flow and the operands.
-func cancelCondition(fn *ast.FuncDecl, action, reviewed, inverted string) (string, error) {
+func allocatorCondition(fn *ast.FuncDecl, action, reviewed, inverted string) (string, error) {
 	branch, err := receiveSite(fn, func(g *ast.IfStmt) bool {
 		return len(g.Body.List) > 0 && syntax(g.Body.List[0]) == action
 	})

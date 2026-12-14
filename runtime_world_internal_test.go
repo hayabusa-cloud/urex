@@ -417,15 +417,15 @@ func TestRuntimeWorldAcceptRecvConnectTransitions(t *testing.T) {
 		handler:      NoopHandler{},
 		connBufs:     map[Conn][]byte{readConn: []byte("abc"), pendingConn: nil},
 		closing:      make(map[Conn]struct{}),
-		reading:      map[Conn]struct{}{readConn: {}},
 		pendingConns: map[Conn]struct{}{pendingConn: {}},
 		listeners:    map[Listener]struct{}{listener: {}},
 		routes: testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{
 			1: {kind: runtimeRouteAccept, fd: int32(listener)},
 		}),
 	})
+	rt.sends[readConn].receiving = inputInFlight
 	rt.recvStarter = func(conn Conn) error {
-		rt.reading[conn] = struct{}{}
+		rt.sends[conn].receiving = inputInFlight
 		return nil
 	}
 
@@ -798,14 +798,13 @@ func TestRuntimeWorldErrMoreAcceptRouteLivenessRelation(t *testing.T) {
 		handler:       NoopHandler{},
 		connBufs:      make(map[Conn][]byte),
 		closing:       make(map[Conn]struct{}),
-		reading:       make(map[Conn]struct{}),
 		listeners:     map[Listener]struct{}{listener: {}},
 		routes:        testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{tok: {kind: runtimeRouteAccept, fd: int32(listener)}}),
 		ctx:           context.Background(),
 		acceptStarter: func(Listener) error { return nil },
 	})
 	rt.recvStarter = func(conn Conn) error {
-		rt.reading[conn] = struct{}{}
+		rt.sends[conn].receiving = inputInFlight
 		return nil
 	}
 
@@ -871,12 +870,12 @@ func TestRuntimeWorldErrMoreRecvRearmWithoutRouteOwnership(t *testing.T) {
 		handler:  handler,
 		connBufs: map[Conn][]byte{conn: []byte("abc")},
 		closing:  make(map[Conn]struct{}),
-		reading:  map[Conn]struct{}{conn: {}},
 		routes:   testRuntimeRoutes(map[takt.Token]runtimeCompletionRoute{tok: {kind: runtimeRouteRecv, fd: int32(conn)}}),
 		ctx:      context.Background(),
 	})
+	rt.sends[conn].receiving = inputInFlight
 	rt.recvStarter = func(c Conn) error {
-		rt.reading[c] = struct{}{}
+		rt.sends[c].receiving = inputInFlight
 		return nil
 	}
 	rt.rememberRoute(tok, runtimeRouteRecv, int32(conn))

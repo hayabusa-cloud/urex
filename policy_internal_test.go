@@ -421,6 +421,61 @@ func TestPolicyFreshAndReuseAllocations(t *testing.T) {
 	}
 }
 
+func TestPolicyExpiryAtRawSendRetry(t *testing.T) {
+	testPolicyExpiryAtRawRetry(t, rawSend)
+}
+
+func TestPolicyExpiryAtRawReceiveRetry(t *testing.T) {
+	testPolicyExpiryAtRawRetry(t, rawRecv)
+}
+
+func testPolicyExpiryAtRawRetry(t *testing.T, dir rawDirection) {
+	t.Helper()
+	p, err := NewPolicy(PolicyOptions[int]{Residents: 2, Inbound: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := new(runtimeSendHandler)
+	rt := &Runtime{ctx: t.Context(), handler: h, opts: RuntimeOptions{Policy: p},
+		connBufs: make(map[Conn][]byte), closing: make(map[Conn]struct{}),
+		sendStarter: func(Conn) error { return ErrWouldBlock }}
+	rt.recvStarter = rt.sendStarter
+	p.state.runtime = rt
+	rt.closeStarter = func(c Conn) error {
+		p.state.settle(rt.sends[c].endpoint)
+		delete(rt.sends, c)
+		delete(rt.closing, c)
+		return nil
+	}
+	for _, c := range []Conn{1, 2} {
+		e, err := p.admit(Admission{Conn: c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt.openConn(c)
+		rt.attachEndpoint(c, e)
+		if dir == rawRecv {
+			rt.handleRecvArmError(rt.ctx, c, rt.startRecv(c, rt.sends[c]))
+		} else if err := rt.Send(c, []byte("a")); err != ErrWouldBlock {
+			t.Fatalf("Send(%d) = %v", c, err)
+		}
+	}
+	// The head expires between the deadline sweep and submission.
+	if err := p.Deadline(rt.sends[1].endpoint, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var posted []Conn
+	rt.sendStarter = func(c Conn) error { posted = append(posted, c); return nil }
+	rt.recvStarter = rt.sendStarter
+	if !rt.flushPendingWork(rt.ctx) || !slices.Equal(h.errors, []error{ErrDeadline}) ||
+		len(posted) != 0 || rt.pending[dir].first != 2 || p.Stats().Expired != 1 {
+		t.Fatalf("expiry pass posted %v, errors %v, queue %+v", posted, h.errors, rt.pending[dir])
+	}
+	if !rt.flushPendingWork(rt.ctx) || !slices.Equal(posted, []Conn{2}) || rt.pending[dir].count != 0 {
+		t.Fatalf("next pass posted %v, queue %+v", posted, rt.pending[dir])
+	}
+}
+
 func TestPolicyExpiryBacklogAndWaitBound(t *testing.T) {
 	p, _ := NewPolicy(PolicyOptions[int]{Residents: 3, Inbound: 3, MaxExpired: 1, IdleCeiling: time.Millisecond})
 	rt := &Runtime{opts: RuntimeOptions{Policy: p}, handler: NoopHandler{}, ctx: context.Background(), sends: make(map[Conn]*connSendState), connBufs: make(map[Conn][]byte), closing: make(map[Conn]struct{})}

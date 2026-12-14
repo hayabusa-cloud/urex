@@ -381,6 +381,227 @@ theorem split_eq {c h n k : Nat} (head : h < c) (fits : n ≤ c) (pending : k < 
   dsimp only [available, index]
   split <;> split <;> apply Prod.ext <;> dsimp <;> omega
 
+namespace Retry
+
+variable {α : Type} [DecidableEq α]
+
+/-- Project the raw SEND history onto a fixed waiting turn. A post grants
+one turn. A close or terminal error can withdraw a named predecessor.
+Pressure and arrivals behind the observer have no effect and are omitted. -/
+inductive Event (α : Type) where
+  | post
+  | withdraw (who : α)
+
+/-- Whether the observer still waits, given the list of turns ahead.
+The observer itself stays eligible until it gets a post. -/
+def Waits : List α → List (Event α) → Prop
+  | _, [] => True
+  | ahead, .withdraw x :: rest => Waits (ahead.erase x) rest
+  | [], .post :: _ => False
+  | _ :: ahead, .post :: rest => Waits ahead rest
+
+def posts (events : List (Event α)) : Nat :=
+  events.countP fun e => match e with | .post => true | .withdraw _ => false
+
+/-- A live turn with k predecessors cannot miss k+1 successful raw posts,
+even if earlier turns withdraw and rejoin behind it. -/
+theorem bound {ahead : List α} {events : List (Event α)} (waiting : Waits ahead events) :
+    posts events ≤ ahead.length := by
+  induction events generalizing ahead with
+  | nil => simp [posts]
+  | cons e rest ih =>
+    cases e with
+    | withdraw x =>
+      have le := ih (ahead := ahead.erase x) (by simpa [Waits] using waiting)
+      simpa [posts, List.countP_cons] using Nat.le_trans le List.length_erase_le
+    | post =>
+      cases ahead with
+      | nil => simp [Waits] at waiting
+      | cons x xs =>
+        have le := ih (ahead := xs) (by simpa [Waits] using waiting)
+        simpa [posts, List.countP_cons] using Nat.succ_le_succ le
+
+/-- With no withdrawals every predecessor consumes exactly one post. -/
+theorem exact_wait (ahead : List α) (n : Nat) :
+    Waits ahead (List.replicate n .post) ↔ n ≤ ahead.length := by
+  induction n generalizing ahead with
+  | zero => simp [Waits]
+  | succ n ih => cases ahead <;> simp [List.replicate_succ, Waits, ih]
+
+/-- Observe whether the turn still waits after k posts, withdrawal of x,
+and n more posts. A withdrawal of a peer already served has no effect. -/
+def probe (ahead : List α) (k : Nat) (x : α) (n : Nat) : Prop :=
+  Waits ahead (List.replicate k .post ++ .withdraw x :: List.replicate n .post)
+
+/-- Closing x after k posts can change the answer only at exactly the
+original number of predecessors, and only if x is still ahead at the cut. -/
+theorem withdrawal_iff (ahead : List α) (k : Nat) (x : α) (n : Nat) :
+    probe ahead k x n ↔
+      k + n < ahead.length ∨ k + n = ahead.length ∧ x ∉ ahead.drop k := by
+  induction k generalizing ahead with
+  | zero =>
+    by_cases h : x ∈ ahead
+    · have pos := List.length_pos_of_mem h
+      simp [probe, Waits, exact_wait, List.length_erase_of_mem h, h]
+      omega
+    · simp [probe, Waits, exact_wait, List.erase_of_not_mem h, h]
+      omega
+  | succ k ih =>
+    cases ahead with
+    | nil => simp [probe, List.replicate_succ, Waits, Nat.succ_add]
+    | cons a as =>
+      simpa [probe, List.replicate_succ, Waits, Nat.succ_add] using ih as
+
+/-- For a fixed set of m ≥ 1 distinct predecessors, m-1 probes suffice.
+At each interior cut k withdraw the expected next writer and allow a
+total of m posts. The observer should have received its turn. -/
+theorem order_iff {a b : List α} (distinct : a.Nodup) (same : a.Perm b) :
+    (∀ k (hk : k < a.length), 0 < k → ¬probe b k a[k] (a.length - k)) ↔ a = b := by
+  have member (k : Nat) (hk : k < a.length) :
+      ¬probe b k a[k] (a.length - k) ↔ a[k] ∈ b.drop k := by
+    rw [withdrawal_iff, Nat.add_sub_of_le (Nat.le_of_lt hk), same.length_eq]
+    simp
+  simp only [member]
+  constructor
+  · intro cuts
+    have all : ∀ k (hk : k < a.length), a[k] ∈ b.drop k := by
+      intro k hk
+      cases k with
+      | zero => simpa using same.mem_iff.mp (List.getElem_mem hk)
+      | succ k => exact cuts _ hk (by omega)
+    have len := same.length_eq
+    clear cuts member same
+    induction a generalizing b with
+    | nil => cases b <;> simp_all
+    | cons x xs ih =>
+      cases b with
+      | nil => simp at len
+      | cons y ys =>
+        obtain ⟨fresh, tail⟩ := List.nodup_cons.mp distinct
+        have eq : xs = ys := ih tail (fun k hk => by
+          have h := all (k + 1) (by simpa using hk)
+          rw [List.getElem_cons_succ, List.drop_succ_cons] at h
+          exact h) (by simpa using len)
+        subst ys
+        have h := all 0 (by simp)
+        rw [List.getElem_cons_zero] at h
+        simpa [fresh] using h
+  · rintro rfl k hk _
+    have h : 0 < (a.drop k).length := by rw [List.length_drop]; omega
+    simpa [List.getElem_drop] using List.getElem_mem h
+
+/-- An adjacent swap can only be detected by withdrawing between the
+two swapped positions. Every interior cut is therefore necessary. -/
+theorem swap_cut (before after : List α) (x y who : α) (k n : Nat)
+    (diff : ¬ (probe (before ++ x :: y :: after) k who n ↔
+               probe (before ++ y :: x :: after) k who n)) :
+    k = before.length + 1 := by
+  induction before generalizing k with
+  | nil =>
+    cases k with
+    | zero => simp [withdrawal_iff, or_left_comm, and_left_comm] at diff
+    | succ k =>
+      cases k with
+      | zero => rfl
+      | succ k => simp [withdrawal_iff] at diff
+  | cons a as ih =>
+    cases k with
+    | zero => simp [withdrawal_iff, or_left_comm, and_left_comm] at diff
+    | succ k =>
+      have h := ih k (by simpa [probe, List.replicate_succ, Waits] using diff)
+      simp [h]
+
+end Retry
+
+namespace Service
+
+/-- The number of writers that can hold a context together.
+Each writer has just one front, however many records it owns. -/
+def width (waiting posted free : Nat) := posted + min waiting free
+
+theorem reads_iff {w p f n : Nat} (fits : n ≤ f) :
+    width w p (f - n) = width w p f ↔ n ≤ f - w := by
+  unfold width
+  omega
+
+/-- A queued writer may also borrow the idle writer context. Reads
+can spend only ordinary capacity. -/
+theorem reserved_reads_iff {w p f n : Nat} (idle : Bool) (fits : n ≤ f) :
+    width w p (f - n + idle.toNat) = width w p (f + idle.toNat) ↔
+      n ≤ f - (w - idle.toNat) := by
+  unfold width
+  omega
+
+/-- If the caller knows only that the next context exists, waiting = 0
+is the largest permission which preserves width for every such supply. -/
+theorem one_read_iff (w p : Nat) :
+    (∀ f, 0 < f → width w p (f - 1) = width w p f) ↔ w = 0 := by
+  constructor
+  · intro allow
+    have := (reads_iff (n := 1) (f := 1) (by decide)).mp (allow 1 (by decide))
+    omega
+  · rintro rfl f pos
+    simp [width]
+
+/-- A finite raw batch without new writes. Indices after free count SEND
+events (posts and target returns), EAGAIN returns, bytes completed, and
+the sum of positive results in excess of one. A positive return either
+retains the writer for another turn or retires its last byte. -/
+inductive Window (w₀ p₀ f₀ : Nat) :
+    (waiting posted free events retries bytes excess : Nat) → Prop
+  | start : Window w₀ p₀ f₀ w₀ p₀ f₀ 0 0 0 0
+  | post : Window w₀ p₀ f₀ (w+1) p (f+1) n a b e →
+      Window w₀ p₀ f₀ w (p+1) f (n+1) a b e
+  | again : Window w₀ p₀ f₀ w (p+1) f n a b e →
+      Window w₀ p₀ f₀ (w+1) p (f+1) (n+1) (a+1) b e
+  | sent (k : Nat) (more : Bool) : Window w₀ p₀ f₀ w (p+1) f n a b e →
+      Window w₀ p₀ f₀ (w + more.toNat) p (f+1) (n+1) a (b+k+1) (e+k)
+  | arm : Window w₀ p₀ f₀ 0 p (f+1) n a b e →
+      Window w₀ p₀ f₀ 0 p f n a b e
+  | release : Window w₀ p₀ f₀ w p f n a b e →
+      Window w₀ p₀ f₀ w p (f+1) n a b e
+
+variable {w₀ p₀ f₀ w p f n a b e : Nat}
+
+/-- Even across arbitrary read returns and rearming, only a reduction
+in demand can lower the initially attainable width. -/
+theorem capacity (run : Window w₀ p₀ f₀ w p f n a b e) :
+    min (w + p) (f₀ + p₀) ≤ width w p f := by
+  unfold width
+  induction run with
+  | sent k more _ ih => cases more <;> simp [Bool.toNat] <;> omega
+  | _ => omega
+
+/-- Exact accounting at every prefix, including in-flight SENDs. -/
+theorem balance (run : Window w₀ p₀ f₀ w p f n a b e) :
+    n + p₀ + 2 * e = 2 * (b + a) + p := by
+  induction run <;> omega
+
+/-- A posted SEND still owns at least one byte of the fixed budget.
+This bound also covers unfinished prefixes. -/
+theorem event_bound (run : Window w₀ p₀ f₀ w p f n a b e)
+    {budget : Nat} (fits : b + p ≤ budget) :
+    n + p₀ ≤ 2 * (budget + a) := by
+  have := balance run
+  omega
+
+/-- A stuck write has neither a target outstanding nor an available post.
+With positive initial supply no such prefix exists. Zero supply already
+permits it at the initial cut if no read ever returns. -/
+theorem progress_iff (w₀ p₀ f₀ : Nat) (work : 0 < w₀ + p₀) :
+    (∀ {w p f n a b e}, Window w₀ p₀ f₀ w p f n a b e →
+      0 < w + p → 0 < p ∨ (0 < w ∧ 0 < f)) ↔ 0 < f₀ + p₀ := by
+  constructor
+  · intro live
+    have := live .start work
+    omega
+  · intro supply w p f n a b e run pending
+    have floor := capacity run
+    unfold width at floor
+    omega
+
+end Service
+
 end Raw
 
 end Urex.SendQueue

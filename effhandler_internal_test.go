@@ -59,7 +59,7 @@ func TestEffHandlerSendWouldBlockArmsWrittenWait(t *testing.T) {
 	if cc == nil || cc.waitKind != waitWritten {
 		t.Fatalf("wait state = %#v, want waitWritten", cc)
 	}
-	if _, ok := rt.pendingSubmit[conn]; !ok {
+	if !rt.sends[conn].waiting[rawSend] {
 		t.Fatal("send backpressure should leave conn pending for resubmit")
 	}
 	if _, ok := rt.closing[conn]; ok {
@@ -327,7 +327,7 @@ func TestEffectWrittenSuppressionDischargesWait(t *testing.T) {
 	rt.handler.HandleAccept(ctx, conn, 7)
 	rt.handler.HandleData(ctx, conn, []byte("later"))
 	wait := h.conns[conn]
-	if wait == nil || wait.pendingDataBytes != 5 || !rt.flushPendingSubmits(ctx) {
+	if wait == nil || wait.pendingDataBytes != 5 || !rt.flushPendingWork(ctx) {
 		t.Fatal("accepted send did not retain the wait and its queued input across retry")
 	}
 	rt.onSend(ctx, &uring.CQEView{Res: 1}, int32(conn))
@@ -425,12 +425,11 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 	const conn = Conn(403)
 	first := &acceptSendHandler{data: []byte("first")}
 	rt := withTestSendStorage(&Runtime{
-		opts:          DefaultRuntimeOptions(),
-		connBufs:      map[Conn][]byte{conn: nil},
-		closing:       make(map[Conn]struct{}),
-		sends:         make(map[Conn]*connSendState),
-		pendingConns:  make(map[Conn]struct{}),
-		pendingSubmit: make(map[Conn]struct{}),
+		opts:         DefaultRuntimeOptions(),
+		connBufs:     map[Conn][]byte{conn: nil},
+		closing:      make(map[Conn]struct{}),
+		sends:        make(map[Conn]*connSendState),
+		pendingConns: make(map[Conn]struct{}),
 	})
 	first.rt = rt
 	eff := NewEffHandler(rt, func(conn Conn, _ *Runtime) kont.Eff[struct{}] {
@@ -707,7 +706,6 @@ func TestEffHandlerCloseFallbackRejectsForeignContinuation(t *testing.T) {
 	rt.handler = CombineHandlers(rec, h)
 	rt.closeStarter = func(conn Conn) error {
 		delete(rt.closing, conn)
-		delete(rt.reading, conn)
 		delete(rt.sends, conn)
 		rt.handler.HandleClose(context.Background(), int32(conn))
 		return nil
@@ -755,7 +753,6 @@ func TestEffHandlerCloseCompletionDiscardsPostCloseWait(t *testing.T) {
 			rt := withTestSendStorage(&Runtime{
 				connBufs: map[Conn][]byte{conn: nil},
 				closing:  make(map[Conn]struct{}),
-				reading:  make(map[Conn]struct{}),
 				sends:    make(map[Conn]*connSendState),
 			})
 			h := NewEffHandler(rt, func(conn Conn, _ *Runtime) kont.Eff[struct{}] {
@@ -764,7 +761,6 @@ func TestEffHandlerCloseCompletionDiscardsPostCloseWait(t *testing.T) {
 			rt.handler = CombineHandlers(rec, h)
 			rt.closeStarter = func(closed Conn) error {
 				delete(rt.closing, closed)
-				delete(rt.reading, closed)
 				delete(rt.sends, closed)
 				rt.handler.HandleClose(context.Background(), int32(closed))
 				return nil

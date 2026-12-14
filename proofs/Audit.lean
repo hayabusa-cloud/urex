@@ -32,6 +32,7 @@ import Urex.WirePrefix
 import Urex.ShutdownReceipt
 import Urex.PumpAdmission
 import Urex.ReceiptService
+import Urex.PumpCycle
 import Urex.SendOperand
 import Urex.OutputMemory
 import Urex.DraftView
@@ -162,6 +163,8 @@ run_cmd do
     `Urex.SendOperand.frame_reads_iff,
     `Urex.SendOperand.timed_reads_iff, `Urex.SendOperand.snapshot_gap, `Urex.SendOperand.realizable_iff,
     `Urex.SendOperand.missing_bytes, `Urex.SendOperand.recovery_bound,
+    `Urex.Receive.observation_iff, `Urex.Receive.probes_iff, `Urex.Receive.single_probe_iff,
+    `Urex.Receive.Pending.stable, `Urex.Receive.Pending.completed,
     `Urex.Receive.advance_prefix, `Urex.Receive.after_prefix, `Urex.Receive.payload_within, `Urex.Receive.coalesce_prefix,
     `Urex.Decoder.header_fits, `Urex.Decoder.body_bounds, `Urex.Decoder.piece_origin,
     `Urex.Packing.least_uniform, `Urex.Packing.envelope_one, `Urex.Packing.at_boundary,
@@ -245,8 +248,26 @@ run_cmd do
     `Urex.Receipt.Pump.refused_continues, `Urex.Receipt.Pump.fault_leaves_turn,
     `Urex.Receipt.Pump.post_decode_stop, `Urex.Receipt.Pump.send_after_recv_pressure,
     `Urex.Receipt.Pump.Admission.send_missed_iff, `Urex.Receipt.Pump.Admission.window_miss_iff,
+    `Urex.Receipt.Pump.Admission.observation_iff,
     `Urex.Receipt.Pump.Admission.slot_miss_iff, `Urex.Receipt.Pump.Admission.one_resident,
     `Urex.Receipt.Service.full_target, `Urex.Receipt.Service.short_target, `Urex.Receipt.Service.window_iff,
+    `Urex.Receipt.Service.guaranteed_iff,
+    `Urex.Receipt.Pump.Rotation.cyclic, `Urex.Receipt.Pump.Rotation.restart_optimal,
+    `Urex.Receipt.Pump.Rotation.fold_scan,
+    `Urex.Receipt.Pump.Rotation.fold_first, `Urex.Receipt.Pump.Rotation.possible_iff,
+    `Urex.Receipt.Pump.Rotation.writer_cut, `Urex.Receipt.Pump.Rotation.guaranteed_iff,
+    `Urex.Receipt.Pump.Rotation.Reader.missed_iff, `Urex.Receipt.Pump.Rotation.Reader.reads_only,
+    `Urex.Receipt.Pump.Rotation.Reader.window_iff, `Urex.Receipt.Pump.Rotation.Reader.pinned,
+    `Urex.Receipt.Pump.Rotation.Reader.mixed_step, `Urex.Receipt.Pump.Rotation.Reader.mixed_iff,
+    `Urex.Receipt.Pump.Rotation.Reader.constant_iff,
+    `Urex.Receipt.Pump.Cycle.positions, `Urex.Receipt.Pump.Cycle.covers,
+    `Urex.Receipt.Pump.Cycle.separate_position, `Urex.Receipt.Pump.Cycle.project_valid,
+    `Urex.Receipt.Pump.Cycle.project_scan, `Urex.Receipt.Pump.Cycle.project_sweep,
+    `Urex.Receipt.Pump.Cycle.segment_eq, `Urex.Receipt.Pump.Cycle.pair,
+    `Urex.Receipt.Pump.Cycle.pair_record, `Urex.Receipt.Pump.Cycle.window_iff,
+    `Urex.Receipt.Pump.Cycle.grants_iff, `Urex.Receipt.Pump.Cycle.Input.mixed_iff,
+    `Urex.Receipt.Pump.Cycle.Input.cumulative,
+    `Urex.Receipt.Pump.Cycle.Input.fits_iff, `Urex.Receipt.Pump.Cycle.Input.any_start_iff,
     `Urex.Receipt.Execution.entry_stable, `Urex.Receipt.Execution.every_prefix,
     `Urex.Receipt.Execution.gates_close, `Urex.Receipt.Execution.pending_receipt,
     `Urex.Receipt.Execution.eligible_receipt, `Urex.Receipt.Execution.stale_receipt,
@@ -272,6 +293,13 @@ run_cmd do
     `Urex.SendQueue.Raw.retire, `Urex.SendQueue.Raw.stable_iff,
     `Urex.SendQueue.Raw.contiguous_iff, `Urex.SendQueue.Raw.short_write,
     `Urex.SendQueue.Raw.split_eq,
+    `Urex.SendQueue.Raw.Retry.bound, `Urex.SendQueue.Raw.Retry.exact_wait,
+    `Urex.SendQueue.Raw.Retry.withdrawal_iff, `Urex.SendQueue.Raw.Retry.order_iff,
+    `Urex.SendQueue.Raw.Retry.swap_cut,
+    `Urex.SendQueue.Raw.Service.reserved_reads_iff,
+    `Urex.SendQueue.Raw.Service.reads_iff, `Urex.SendQueue.Raw.Service.one_read_iff,
+    `Urex.SendQueue.Raw.Service.capacity, `Urex.SendQueue.Raw.Service.progress_iff,
+    `Urex.SendQueue.Raw.Service.balance, `Urex.SendQueue.Raw.Service.event_bound,
     `Urex.SendQueue.free_order, `Urex.SendQueue.release_order_iff, `Urex.Retirement.drain_with_frame,
     `Urex.HostQueue.stop_cut, `Urex.HostQueue.repeat_has_no_notices, `Urex.HostQueue.settle_cut,
     `Urex.HostQueue.return_cuts, `Urex.HostQueue.history_cuts, `Urex.SendQueue.Witness.admissions,

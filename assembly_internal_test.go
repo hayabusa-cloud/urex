@@ -26,7 +26,7 @@ func feedAssembly(t testing.TB, f *Framed, e Endpoint, data []byte, fragment int
 		}
 		n := min(len(data), len(buf), fragment)
 		copy(buf, data[:n])
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, n)
 		f.receive(context.Background(), c, &uring.CQEView{Res: int32(n)})
 		f.decode(c)
@@ -314,7 +314,7 @@ func TestAssemblyFirstAndReusedAllocations(t *testing.T) {
 		}
 		// A fixed empty frame exercises reservation, publication and return.
 		buf[0] = 0
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, 1)
 		f.decode(c)
 		m, err := q.Take()

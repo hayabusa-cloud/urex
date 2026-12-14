@@ -18,7 +18,7 @@ Keep admission, progress, completion and release separate. Interpret errors unde
 |-------------|-----------------|
 | Backend Submit / StreamBackend Subscribe error | No accepted token/route; retain operands and follow retry/failure policy. |
 | Runtime.Send returns nil | Copied send accepted; completion is asynchronous. |
-| Runtime.Send returns SQ-pressure `iox.ErrWouldBlock` | Copy accepted. Drive Runtime; never replay the logical send. |
+| Runtime.Send returns `iox.ErrWouldBlock` under submission pressure | Copy accepted. Drive Runtime. Never replay the logical send. |
 | Runtime.Send returns `ErrSendQueueFull` | Rejected before copying. A payload within the byte limit can be retried after HandleWritten. A larger payload can never fit. |
 | `Framed.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. Retry the borrow when capacity permits. |
 | `Framed.TrySend` succeeds | The runtime owns the record and retries kernel submission as needed. Return the receipt once `Done` and `Released` are both true. |

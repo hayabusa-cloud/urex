@@ -56,6 +56,28 @@ theorem queued_receipt_window {n : Nat} (legal : n ≤ 16384) {bytes : List UInt
     Service.window_iff _ Receipt.Source.pump_body_correct legal
       (Nat.zero_le ((header n).length+n)) rounds
 
+/-- Competing demand is arbitrary. Start every window at the given rank
+    and dispatch each full successful slice before the following sweep. -/
+theorem queued_receipt_rotation {n : Nat} (legal : n ≤ 16384) {bytes : List UInt8}
+    (encoded : compact n = some bytes) {last d : Nat} (size : last%%2 = 1) (bound : d ≤ last)
+    (ss : List Pump.Admission.Supply) :
+    (∀ x b rs, x ≤ last → x%%2 = 1 → b ≤ last → Pump.Rotation.rank last b x = d →
+      Pump.Cycle.Window Receipt.Source.pumpCode last x b ss rs →
+      Service.serve Receipt.Source.pumpCode bytes.length n 0 rs = bytes.length+n) ↔
+      1 + blocks n ≤ Pump.Cycle.grants last d ss := by
+  simp only [queued_receipt_window legal encoded]
+  exact Pump.Cycle.grants_iff _ Receipt.Source.pump_body_correct size bound ss (1 + blocks n)
+
+/-- At a fresh head the payload block count is exactly one less than
+    the number of successful slices required by the committed header. -/
+theorem queued_receipt_guarantee {n : Nat} (legal : n ≤ 16384) {bytes : List UInt8}
+    (encoded : compact n = some bytes) (rounds : List Pump.Admission.Round) (budget : Nat) :
+    (∀ as, Pump.Admission.Schedule rounds as → Pump.Admission.cost Receipt.Source.pumpCode as ≤ budget →
+      Service.serve Receipt.Source.pumpCode bytes.length n 0 as = bytes.length+n) ↔
+      ∃ t, t ≤ budget + 1 ∧ budget + blocks n * t < Service.value t rounds := by
+  simp only [queued_receipt_window legal encoded, Nat.add_comm 1 (blocks n)]
+  exact Service.guaranteed_iff _ Receipt.Source.pump_body_correct rounds budget (blocks n)
+
 /-- Commit can write each encoded byte. Returning an owned draft, record
     or released receipt can clear its entire row, including that header. -/
 theorem commit_write (p : OutputMemory.Arrays o recordShape) (s : State) (row : i < o.records)
@@ -103,6 +125,8 @@ theorem selected_prefix (ok : Accounted o s) (fifo : SendQueue.History o.records
 
 #print axioms committed_header
 #print axioms queued_receipt_window
+#print axioms queued_receipt_rotation
+#print axioms queued_receipt_guarantee
 #print axioms metadata_write
 #print axioms commit_write
 #print axioms return_write

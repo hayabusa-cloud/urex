@@ -28,7 +28,7 @@ func TestLifetimeCancellationCorrespondence(t *testing.T) {
 				r := f.runtime
 				const target, cancel = takt.Token(1001), takt.Token(1002)
 				r.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4)
-				r.reading = map[Conn]struct{}{7: {}}
+				r.sends[7].receiving = inputInFlight
 				r.closing = make(map[Conn]struct{})
 				r.rememberRoute(target, runtimeRouteRecv, 7)
 				route, _ := r.routes.Load(target)
@@ -176,7 +176,7 @@ func TestLifetimeIndependentObligationOrders(t *testing.T) {
 					}
 					const target, cancel = takt.Token(1001), takt.Token(1002)
 					r.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4)
-					r.reading = map[Conn]struct{}{7: {}}
+					r.sends[7].receiving = inputInFlight
 					r.closing = map[Conn]struct{}{7: {}}
 					r.rememberRoute(target, runtimeRouteRecv, 7)
 					route, _ := r.routes.Load(target)

@@ -368,7 +368,19 @@ func TestReceiptReturnsItsBookedReservation(t *testing.T) {
 	}
 }
 
-func newReceiptRuntime(t *testing.T, residents int) (*Runtime, *Framed, *Policy[int]) {
+func newReceiptRuntime(t testing.TB, residents int) (*Runtime, *Framed, *Policy[int]) {
+	t.Helper()
+	f, err := NewFramed(FramedOptions{Residents: residents, Blocks: 1, Records: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultRuntimeOptions()
+	opts.Framed = f
+	rt, p := newReceiptOwner(t, residents, opts)
+	return rt, f, p
+}
+
+func newReceiptOwner(t testing.TB, residents int, opts RuntimeOptions) (*Runtime, *Policy[int]) {
 	t.Helper()
 	p, err := NewPolicy(PolicyOptions[int]{
 		Residents: residents, Inbound: residents, Outbound: residents,
@@ -380,12 +392,7 @@ func newReceiptRuntime(t *testing.T, residents int) (*Runtime, *Framed, *Policy[
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := NewFramed(FramedOptions{Residents: residents, Blocks: 1, Records: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := DefaultRuntimeOptions()
-	opts.Policy, opts.Framed = p, f
+	opts.Policy = p
 	opts.Options = []func(*uring.Options){func(o *uring.Options) {
 		o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18
 	}}
@@ -401,10 +408,16 @@ func newReceiptRuntime(t *testing.T, residents int) (*Runtime, *Framed, *Policy[
 	if err := rt.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return rt, f, p
+	return rt, p
 }
 
 func acceptReceiptPeer(t *testing.T, rt *Runtime) Endpoint {
+	t.Helper()
+	e, _ := acceptReceiptSocket(t, rt)
+	return e
+}
+
+func acceptReceiptSocket(t testing.TB, rt *Runtime) (Endpoint, *sock.NetSocket) {
 	t.Helper()
 	pair, err := sock.UnixSocketPair()
 	if err != nil {
@@ -417,7 +430,7 @@ func acceptReceiptPeer(t *testing.T, rt *Runtime) Endpoint {
 	if !ok {
 		t.Fatal("accepted connection has no policy endpoint")
 	}
-	return e
+	return e, pair[1]
 }
 
 func TestPostedReceiptSharesPolicyLedger(t *testing.T) {

@@ -18,19 +18,71 @@ type pendingSend struct {
 	receipt sendReceipt
 }
 
-// connSendState owns two circular intervals in FIFO order. Each interval's
-// head and occupancy determine its next insertion point. A partial write
-// keeps the entire payload interval until the record completes.
+// connSendState tracks both directions for one admission. Its raw send
+// queue owns two circular intervals in FIFO order. A partial write keeps
+// the entire payload interval until the record completes.
 type connSendState struct {
-	endpoint Endpoint
-	retired  bool // Logical close can precede the last I/O completion.
-	records  []pendingSend
-	arena    []byte
-	head     int // First live record.
-	items    int
-	read     int // First byte of that record, including any written prefix.
-	bytes    int
-	off      int // Written prefix of the first record.
+	endpoint  Endpoint
+	retired   bool // Logical close can precede the last I/O completion.
+	receiving inputPhase
+	waiting   [rawDirections]bool
+	links     [rawDirections]retryLink
+	records   []pendingSend
+	arena     []byte
+	head      int // First live record.
+	items     int
+	read      int // First byte of that record, including any written prefix.
+	bytes     int
+	off       int // Written prefix of the first record.
+}
+
+type rawDirection uint8
+
+const (
+	rawSend rawDirection = iota
+	rawRecv
+	rawDirections
+)
+
+type retryLink struct{ prev, next Conn }
+
+// An admission can wait once in each direction. Keeping its links on the
+// admission lets close withdraw both in O(1), even on descriptor zero.
+type retryQueue struct {
+	first, last Conn
+	count       int
+}
+
+// Only a newly eligible front joins. Appending behind it takes no turn.
+func (r *Runtime) queueRaw(dir rawDirection, conn Conn, s *connSendState) {
+	q := &r.pending[dir]
+	if q.count == 0 {
+		q.first = conn
+	} else {
+		r.sends[q.last].links[dir].next = conn
+	}
+	s.links[dir].prev = q.last
+	s.waiting[dir] = true
+	q.last = conn
+	q.count++
+}
+
+// removeRaw requires membership and runs before callbacks or fd reuse.
+func (r *Runtime) removeRaw(dir rawDirection, conn Conn, s *connSendState) {
+	q := &r.pending[dir]
+	link := s.links[dir]
+	if q.first == conn {
+		q.first = link.next
+	} else {
+		r.sends[link.prev].links[dir].next = link.next
+	}
+	if q.last == conn {
+		q.last = link.prev
+	} else {
+		r.sends[link.next].links[dir].prev = link.prev
+	}
+	s.links[dir], s.waiting[dir] = retryLink{}, false
+	q.count--
 }
 
 func newConnSendState(maxItems, maxBytes int) *connSendState {
@@ -110,7 +162,8 @@ func (s *connSendState) discardQueued() {
 	s.items = 1
 }
 
-// reset is used only when no kernel request owns this state's backing.
+// reset clears the raw send queue after its target has settled. A read
+// can still own its buffer.
 func (s *connSendState) reset() {
 	clear(s.records)
 	s.head, s.items, s.read, s.bytes, s.off = 0, 0, 0, 0, 0

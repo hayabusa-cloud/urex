@@ -102,8 +102,9 @@ type RuntimeOptions struct {
 	// reused for every send. Non-positive values use DefaultMaxPendingSends.
 	MaxPendingSends int
 
-	// Options are passed through to uring.New. Runtime also owns one cancellation
-	// context outside the ring's ordinary request pool, shared with its datagram hosts.
+	// Options are passed through to uring.New. Outside the ordinary pool,
+	// Runtime owns one context for queued stream writes and one for
+	// cancellation. Its datagram hosts share the cancellation context.
 	Options []func(*uring.Options)
 }
 
@@ -145,14 +146,12 @@ type Runtime struct {
 	routes              *tokenRouteTable[runtimeCompletionRoute]
 	connBufs            map[Conn][]byte
 	closing             map[Conn]struct{}
-	reading             map[Conn]struct{}
 	sends               map[Conn]*connSendState
 	listeners           map[Listener]struct{}
 	pendingConns        map[Conn]struct{}
 	pendingConnectAddrs map[Conn]*net.TCPAddr
 	pendingConnectRetry map[Conn]struct{}
-	pendingSubmit       map[Conn]struct{}
-	pendingRecv         map[Conn]struct{}
+	pending             [rawDirections]retryQueue
 	pendingAccept       map[Listener]struct{}
 	pendingTimer        map[int]struct{}
 	retiringTimers      map[int]struct{}
@@ -186,7 +185,9 @@ type Runtime struct {
 	// request whose bounded route drain must be retried.
 	stopComplete bool
 
-	// Owner-only cancellation context. Its stored token is zero while idle.
+	// Private contexts have a nonzero token until their last reference
+	// retires. Raw retries and native writes use the same reserve.
+	writeSQE  uring.ExtSQE
 	cancelSQE uring.ExtSQE
 }
 
@@ -283,14 +284,11 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 		routes:              newTokenRouteTable[runtimeCompletionRoute](),
 		connBufs:            make(map[Conn][]byte),
 		closing:             make(map[Conn]struct{}),
-		reading:             make(map[Conn]struct{}),
 		sends:               make(map[Conn]*connSendState),
 		listeners:           make(map[Listener]struct{}),
 		pendingConns:        make(map[Conn]struct{}),
 		pendingConnectAddrs: make(map[Conn]*net.TCPAddr),
 		pendingConnectRetry: make(map[Conn]struct{}),
-		pendingSubmit:       make(map[Conn]struct{}),
-		pendingRecv:         make(map[Conn]struct{}),
 		pendingAccept:       make(map[Listener]struct{}),
 		pendingTimer:        make(map[int]struct{}),
 		retiringTimers:      make(map[int]struct{}),
@@ -318,7 +316,6 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {
 		n := max(9, 2*len(opts.Framed.conns))
 		rt.connBufs = make(map[Conn][]byte, n)
 		rt.sends = make(map[Conn]*connSendState, n)
-		rt.reading = make(map[Conn]struct{}, n)
 		rt.closing = make(map[Conn]struct{}, n)
 	}
 
@@ -548,7 +545,8 @@ func (r *Runtime) removeTimer(id int) {
 //     MaxPendingSends. Rejection occurs before copying. A payload exceeding
 //     the byte limit can never fit. For a payload within the limit, retry
 //     after HandleWritten and check the result.
-//   - ErrWouldBlock when no submission slot or request context is available.
+//   - ErrWouldBlock when an earlier sender is waiting or no submission slot
+//     or ordinary request context is available for an idle queue's first segment.
 //     The runtime has accepted the data. Subsequent [Runtime.Poll]
 //     calls retry submission while the connection remains open. The caller
 //     must not resubmit the same logical send.
@@ -594,12 +592,12 @@ func (r *Runtime) send(conn Conn, data []byte, handler *EffHandler) (sendReceipt
 		return receipt, nil, false
 	}
 
-	if err := r.submitSend(conn); err != nil {
+	if err := r.submitSend(conn, state); err != nil {
 		if errors.Is(err, ErrWouldBlock) {
 			// Retain the accepted data for Poll to retry submission.
 			// ErrWouldBlock reports backpressure; the caller must not repeat
 			// the logical send.
-			r.markPendingSubmit(conn)
+			r.queueRaw(rawSend, conn, state)
 			return receipt, err, false
 		}
 		reported := r.stopExpiredEndpoint(conn, err)
@@ -956,14 +954,13 @@ func (r *Runtime) shutdownReady() bool {
 	return r.routes.Len() == 0 &&
 		len(r.connBufs) == 0 &&
 		len(r.closing) == 0 &&
-		len(r.reading) == 0 &&
 		len(r.sends) == 0 &&
 		len(r.listeners) == 0 &&
 		len(r.pendingConns) == 0 &&
 		len(r.pendingConnectAddrs) == 0 &&
 		len(r.pendingConnectRetry) == 0 &&
-		len(r.pendingSubmit) == 0 &&
-		len(r.pendingRecv) == 0 &&
+		r.pending[rawSend].count == 0 &&
+		r.pending[rawRecv].count == 0 &&
 		len(r.pendingAccept) == 0 &&
 		len(r.pendingTimer) == 0 &&
 		len(r.retiringTimers) == 0 &&
@@ -1120,17 +1117,20 @@ func (r *Runtime) beginClose(conn Conn) bool {
 	delete(r.pendingConns, conn)
 	delete(r.pendingConnectAddrs, conn)
 	delete(r.pendingConnectRetry, conn)
-	delete(r.pendingRecv, conn)
-	if r.readPool != nil && !r.isReading(conn) {
+	if r.readPool != nil && !state.isReading() {
 		r.readPool.Release(conn)
 	}
 	if state != nil {
+		for dir, waiting := range state.waiting {
+			if waiting {
+				r.removeRaw(rawDirection(dir), conn, state)
+			}
+		}
 		// End synchronous borrows before any close notification can reenter.
 		state.retired = true
 		state.discardQueued()
 	}
 	r.closing[conn] = struct{}{}
-	delete(r.pendingSubmit, conn)
 	if r.opts.Framed != nil {
 		r.opts.Framed.stop(&r.opts.Framed.conns[state.endpoint.slot])
 	}
@@ -1147,7 +1147,6 @@ func (r *Runtime) submitClose(ctx context.Context, conn Conn) error {
 	admission := r.sends[conn]
 	errno := zcall.Close(uintptr(int32(conn)))
 	delete(r.closing, conn)
-	delete(r.reading, conn)
 	delete(r.sends, conn)
 	if r.readPool != nil {
 		r.readPool.Release(conn)
@@ -1223,13 +1222,18 @@ func (r *Runtime) requestCancel(tok takt.Token, target runtimeCompletionRoute) (
 // One cancellation can always obtain a context, even with every ordinary
 // context in use. Further cancellations can use the pool concurrently.
 func (r *Runtime) submitCancel(target takt.Token) (takt.Token, error) {
-	op := CancelOp{Target: target}
-	ext := &r.cancelSQE
+	return submitReserved(r, &r.cancelSQE, CancelOp{Target: target})
+}
+
+// Spend the matching private context first. A busy one leaves the pool
+// available for concurrent posts. SQ pressure applies to both sources.
+func submitReserved[C submissionContext, O backendOp[C]](r *Runtime, ext *uring.ExtSQE, op O) (takt.Token, error) {
 	if loadToken(ext) != 0 {
 		return submitBackendOpConcrete(r.backend, op)
 	}
 	ctx := uring.PackExtended(ext)
-	if err := op.submit(r.ring, controlContext(ctx)); err != nil {
+	if err := op.submit(r.ring, C(ctx)); err != nil {
+		*ext = uring.ExtSQE{}
 		return 0, err
 	}
 	tok := tokenFromContext(ctx)
@@ -1527,14 +1531,6 @@ func (r *Runtime) poll() error {
 	return r.finishPoll(nil)
 }
 
-func (r *Runtime) flushPendingWork(ctx context.Context) bool {
-	progress := r.flushPendingSubmits(ctx)
-	if !r.stopRequested && r.flushPendingRouteArms(ctx) {
-		progress = true
-	}
-	return progress
-}
-
 func (r *Runtime) finishDispatch(dispatchErr error) error {
 	return r.endDispatch(dispatchErr, true)
 }
@@ -1557,213 +1553,122 @@ func (r *Runtime) endDispatch(dispatchErr error, wait bool) error {
 	return dispatchErr
 }
 
-// flushPendingSubmits retries connection sends that previously failed with
-// ErrWouldBlock because the SQ was full. It is best-effort: any conn that
-// still cannot reserve an SQ slot remains in the set for the next call.
-// Other submission errors are treated as terminal for the connection. The
-// return value reports whether an entry left the pending set.
-func (r *Runtime) flushPendingSubmits(ctx context.Context) bool {
-	if len(r.pendingSubmit) == 0 {
+// Deferred posts share SQ space and ordinary request contexts. Only
+// queued sends can also use a private context, so try them first. Once
+// a post would block, leave the rest pending until the next pass.
+func (r *Runtime) flushPendingWork(ctx context.Context) bool {
+	if r.isStopping() {
 		return false
 	}
 	progress := false
-	for conn := range r.pendingSubmit {
-		if r.isStopping() {
+	if r.pending[rawSend].count != 0 {
+		advanced, refused := r.flushRaw(ctx, rawSend)
+		if refused || r.isStopping() {
+			return advanced
+		}
+		progress = advanced
+	}
+	if len(r.pendingConnectRetry) != 0 {
+		for conn := range r.pendingConnectRetry {
+			var err error
+			_, open := r.connBufs[conn]
+			_, pending := r.pendingConns[conn]
+			if open && pending && !r.isClosing(conn) {
+				err = r.submitConnect(conn)
+				if err != nil && errors.Is(err, ErrWouldBlock) {
+					return progress
+				}
+			}
+			delete(r.pendingConnectRetry, conn)
+			progress = true
+			if err != nil {
+				r.failConnect(ctx, conn, err)
+				if r.isStopping() {
+					return true
+				}
+			}
+		}
+	}
+	// A terminal callback may have queued another write.
+	if r.pending[rawRecv].count != 0 && r.pending[rawSend].count == 0 {
+		advanced, refused := r.flushRaw(ctx, rawRecv)
+		progress = progress || advanced
+		if refused || r.isStopping() {
 			return progress
 		}
-		if r.isClosing(conn) {
-			delete(r.pendingSubmit, conn)
+	}
+	if len(r.pendingAccept) != 0 {
+		for listener := range r.pendingAccept {
+			var err error
+			if _, live := r.listeners[listener]; live {
+				err = r.startAccept(listener)
+				if err != nil && errors.Is(err, ErrWouldBlock) {
+					return progress
+				}
+			}
+			delete(r.pendingAccept, listener)
 			progress = true
-			continue
+			if err != nil {
+				r.handleAcceptArmError(ctx, listener, err)
+				if r.isStopping() {
+					return true
+				}
+			}
 		}
+	}
+	if len(r.pendingTimer) != 0 && r.timers != nil {
+		for id := range r.pendingTimer {
+			var err error
+			entry := r.timers.timers[id]
+			if entry != nil {
+				err = r.submitTimerRead(entry)
+				if err != nil && errors.Is(err, ErrWouldBlock) {
+					return progress
+				}
+			}
+			delete(r.pendingTimer, id)
+			progress = true
+			if err != nil {
+				r.handleTimerReadArmError(ctx, entry, err)
+				if r.isStopping() {
+					return true
+				}
+			}
+		}
+	}
+	return progress
+}
+
+// A silent read can keep its context indefinitely. Give waiting writes
+// first use of returned contexts, then let reads take any spare capacity.
+// Each direction stops at the first shared refusal or terminal callback.
+func (r *Runtime) flushRaw(ctx context.Context, dir rawDirection) (progress, refused bool) {
+	q := &r.pending[dir]
+	for q.count != 0 {
+		conn := q.first
 		state := r.sends[conn]
-		if state == nil || state.items == 0 {
-			delete(r.pendingSubmit, conn)
-			progress = true
-			continue
+		var err error
+		if dir == rawSend {
+			err = r.submitSend(conn, state)
+		} else if err = r.policyEligibility(conn); err == nil {
+			err = r.submitRecv(conn, state)
 		}
-		err := r.submitSend(conn)
-		if err == nil {
-			delete(r.pendingSubmit, conn)
-			progress = true
-			continue
+		if err != nil && errors.Is(err, ErrWouldBlock) {
+			return progress, true
 		}
-		if errors.Is(err, ErrWouldBlock) {
-			continue
-		}
-		delete(r.pendingSubmit, conn)
+		// Expiry and error callbacks can close and reuse this descriptor.
+		r.removeRaw(dir, conn, state)
 		progress = true
-		r.failSend(ctx, conn, err)
+		if err != nil {
+			if dir == rawSend {
+				r.failSend(ctx, conn, err)
+			} else if !r.stopExpiredEndpoint(conn, err) {
+				r.finishConnIO(ctx, conn, state, err)
+			}
+			break
+		}
 	}
-	return progress
-}
-
-// flushPendingRouteArms retries connect, receive, accept, and timer read arms that
-// previously reached an SQ-full no-progress frontier. Ownership stays with
-// the runtime while ErrWouldBlock persists; other errors are terminal. The
-// return value reports whether an entry left any pending set.
-func (r *Runtime) flushPendingRouteArms(ctx context.Context) bool {
-	progress := r.flushPendingConnectArms(ctx)
-	if r.isStopping() {
-		return progress
-	}
-	if r.flushPendingRecvArms(ctx) {
-		progress = true
-	}
-	if r.isStopping() {
-		return progress
-	}
-	if r.flushPendingAcceptArms(ctx) {
-		progress = true
-	}
-	if r.isStopping() {
-		return progress
-	}
-	if r.flushPendingTimerReadArms(ctx) {
-		progress = true
-	}
-	return progress
-}
-
-func (r *Runtime) flushPendingConnectArms(ctx context.Context) bool {
-	if len(r.pendingConnectRetry) == 0 {
-		return false
-	}
-	progress := false
-	for conn := range r.pendingConnectRetry {
-		if r.isStopping() {
-			return progress
-		}
-		if r.isClosing(conn) {
-			delete(r.pendingConnectRetry, conn)
-			progress = true
-			continue
-		}
-		if _, ok := r.connBufs[conn]; !ok {
-			delete(r.pendingConnectRetry, conn)
-			progress = true
-			continue
-		}
-		if _, ok := r.pendingConns[conn]; !ok {
-			delete(r.pendingConnectRetry, conn)
-			progress = true
-			continue
-		}
-		err := r.submitConnect(conn)
-		if err == nil {
-			delete(r.pendingConnectRetry, conn)
-			progress = true
-			continue
-		}
-		if errors.Is(err, ErrWouldBlock) {
-			continue
-		}
-		delete(r.pendingConnectRetry, conn)
-		progress = true
-		r.failConnect(ctx, conn, err)
-	}
-	return progress
-}
-
-func (r *Runtime) flushPendingRecvArms(ctx context.Context) bool {
-	if len(r.pendingRecv) == 0 {
-		return false
-	}
-	progress := false
-	for conn := range r.pendingRecv {
-		if r.isStopping() {
-			return progress
-		}
-		if r.isClosing(conn) {
-			delete(r.pendingRecv, conn)
-			progress = true
-			continue
-		}
-		if _, ok := r.connBufs[conn]; !ok {
-			delete(r.pendingRecv, conn)
-			progress = true
-			continue
-		}
-		if r.isReading(conn) {
-			delete(r.pendingRecv, conn)
-			progress = true
-			continue
-		}
-		err := r.startRecv(conn)
-		if err == nil {
-			delete(r.pendingRecv, conn)
-			progress = true
-			continue
-		}
-		if errors.Is(err, ErrWouldBlock) {
-			continue
-		}
-		delete(r.pendingRecv, conn)
-		progress = true
-		r.handleRecvArmError(ctx, conn, err)
-	}
-	return progress
-}
-
-func (r *Runtime) flushPendingAcceptArms(ctx context.Context) bool {
-	if len(r.pendingAccept) == 0 {
-		return false
-	}
-	progress := false
-	for listener := range r.pendingAccept {
-		if r.isStopping() {
-			return progress
-		}
-		if _, ok := r.listeners[listener]; !ok {
-			delete(r.pendingAccept, listener)
-			progress = true
-			continue
-		}
-		err := r.startAccept(listener)
-		if err == nil {
-			delete(r.pendingAccept, listener)
-			progress = true
-			continue
-		}
-		if errors.Is(err, ErrWouldBlock) {
-			continue
-		}
-		delete(r.pendingAccept, listener)
-		progress = true
-		r.handleAcceptArmError(ctx, listener, err)
-	}
-	return progress
-}
-
-func (r *Runtime) flushPendingTimerReadArms(ctx context.Context) bool {
-	if len(r.pendingTimer) == 0 || r.timers == nil {
-		return false
-	}
-	progress := false
-	for id := range r.pendingTimer {
-		if r.isStopping() {
-			return progress
-		}
-		entry := r.timers.timers[id]
-		if entry == nil {
-			delete(r.pendingTimer, id)
-			progress = true
-			continue
-		}
-		err := r.submitTimerRead(entry)
-		if err == nil {
-			delete(r.pendingTimer, id)
-			progress = true
-			continue
-		}
-		if errors.Is(err, ErrWouldBlock) {
-			continue
-		}
-		delete(r.pendingTimer, id)
-		progress = true
-		r.handleTimerReadArmError(ctx, entry, err)
-	}
-	return progress
+	return progress, false
 }
 
 func (r *Runtime) handleExtCQE(ctx context.Context, cqe *uring.ExtCQE) {
@@ -1879,6 +1784,11 @@ func (r *Runtime) recycleCompletionExt(cqe *uring.ExtCQE) {
 	if cqe == nil || cqe.Ext == nil || cqe.HasMore() || r.ring == nil {
 		return
 	}
+	// A target held by a live cancel also returns through this path.
+	if cqe.Ext == &r.writeSQE {
+		*cqe.Ext = uring.ExtSQE{}
+		return
+	}
 	r.ring.PutExtSQE(cqe.Ext)
 }
 
@@ -1962,7 +1872,7 @@ func (r *Runtime) onAccept(ctx context.Context, cqe *uring.CQEView, listenerFD i
 		r.handleRecvArmError(ctx, conn, err)
 		return
 	}
-	if err := r.startRecv(conn); err != nil {
+	if err := r.startRecv(conn, state); err != nil {
 		r.handleRecvArmError(ctx, conn, err)
 		return
 	}
@@ -1972,9 +1882,10 @@ func (r *Runtime) onRecv(ctx context.Context, cqe *uring.CQEView, fd int32) {
 	conn := Conn(fd)
 	// Admission identity survives callbacks that close and reuse the same fd.
 	state := r.sends[conn]
-	delete(r.reading, conn)
 	if f := r.opts.Framed; f != nil && state != nil {
 		f.inputComplete(&f.conns[state.endpoint.slot], max(0, int(cqe.Res)))
+	} else if state != nil {
+		state.receiving = inputIdle
 	}
 	if _, ok := r.connBufs[conn]; !ok {
 		if r.readPool != nil {
@@ -2001,15 +1912,14 @@ func (r *Runtime) onRecv(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		}
 		r.handler.HandleData(ctx, conn, r.connBufs[conn][:cqe.Res:cqe.Res])
 		if _, ok := r.connBufs[conn]; !ok || r.sends[conn] != state {
-			// HandleData may have closed the connection via Close/beginClose.
-			// The pooled read slot is released there after the in-flight read bit
-			// was cleared above, so this branch only needs to stop rearming.
+			// Closing in HandleData can release the read slot immediately.
+			// Never rearm a replacement admission on the same descriptor.
 			return
 		}
 		if r.isStopping() {
 			return
 		}
-		if err := r.startRecv(conn); err != nil {
+		if err := r.startRecv(conn, state); err != nil {
 			r.handleRecvArmError(ctx, conn, err)
 		}
 		return
@@ -2043,7 +1953,8 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 			if r.isClosing(conn) {
 				return
 			}
-			r.markPendingSubmit(conn)
+			// Even EAGAIN consumed a submission turn.
+			r.queueRaw(rawSend, conn, state)
 			return
 		}
 		r.failSend(ctx, conn, err)
@@ -2057,43 +1968,33 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		r.failSend(ctx, conn, nil)
 		return
 	}
-	if !state.advance(int(cqe.Res)) {
-		if r.isStopping() {
+	if state.advance(int(cqe.Res)) {
+		completed := state.finishCurrent()
+		written := completed.size
+		hasNext := state.items != 0
+		if completed.handler == nil {
+			r.handler.HandleWritten(ctx, conn, written)
+		} else {
+			r.deliverEffectWrite(ctx, conn, effectWrite{
+				handler: completed.handler, receipt: completed.receipt,
+				admission: state, written: written,
+			})
+		}
+		// If the queue emptied, a reentrant Send owns its own first attempt.
+		if !hasNext || r.isClosing(conn) || r.sends[conn] != state {
 			return
 		}
-		if err := r.submitSend(conn); err != nil {
-			if errors.Is(err, ErrWouldBlock) {
-				r.markPendingSubmit(conn)
-				return
-			}
-			r.failSend(ctx, conn, err)
-		}
+	}
+	if r.isStopping() {
 		return
 	}
-
-	completed := state.finishCurrent()
-	written := completed.size
-	hasNext := state.items != 0
-
-	if completed.handler == nil {
-		r.handler.HandleWritten(ctx, conn, written)
-	} else {
-		r.deliverEffectWrite(ctx, conn, effectWrite{
-			handler: completed.handler, receipt: completed.receipt,
-			admission: state, written: written,
-		})
-	}
-	if r.isClosing(conn) || r.isStopping() || r.sends[conn] != state {
-		return
-	}
-	if hasNext {
-		if err := r.submitSend(conn); err != nil {
-			if errors.Is(err, ErrWouldBlock) {
-				r.markPendingSubmit(conn)
-				return
-			}
-			r.failSend(ctx, conn, err)
+	// A suffix and a queued successor both need another turn.
+	if err := r.submitSend(conn, state); err != nil {
+		if errors.Is(err, ErrWouldBlock) {
+			r.queueRaw(rawSend, conn, state)
+			return
 		}
+		r.failSend(ctx, conn, err)
 	}
 }
 
@@ -2137,13 +2038,6 @@ func (r *Runtime) attachEndpoint(conn Conn, endpoint Endpoint) {
 	endpoint.owner.slots[endpoint.slot].admission.Conn = conn
 }
 
-func (r *Runtime) markPendingSubmit(conn Conn) {
-	if r.pendingSubmit == nil {
-		r.pendingSubmit = make(map[Conn]struct{})
-	}
-	r.pendingSubmit[conn] = struct{}{}
-}
-
 func (r *Runtime) onConnect(ctx context.Context, cqe *uring.CQEView, fd int32) {
 	conn := Conn(fd)
 	if r.isClosing(conn) {
@@ -2180,7 +2074,7 @@ func (r *Runtime) onConnect(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		r.handleRecvArmError(ctx, conn, err)
 		return
 	}
-	if err := r.startRecv(conn); err != nil {
+	if err := r.startRecv(conn, state); err != nil {
 		r.handleRecvArmError(ctx, conn, err)
 		return
 	}
@@ -2266,10 +2160,7 @@ func (r *Runtime) handleRecvArmError(ctx context.Context, conn Conn, err error) 
 		if r.opts.Framed != nil {
 			return // The framed pump retries while the input direction is open.
 		}
-		if r.pendingRecv == nil {
-			r.pendingRecv = make(map[Conn]struct{})
-		}
-		r.pendingRecv[conn] = struct{}{}
+		r.queueRaw(rawRecv, conn, r.sends[conn])
 		return
 	}
 	r.finishConnIO(ctx, conn, r.sends[conn], err)
@@ -2347,21 +2238,27 @@ func (r *Runtime) checkRecv(conn Conn) error {
 	return err
 }
 
-func (r *Runtime) startRecv(conn Conn) error {
+func (r *Runtime) startRecv(conn Conn, state *connSendState) error {
 	if err := r.checkRecv(conn); err != nil {
 		return err
 	}
 	if f := r.opts.Framed; f != nil {
-		c := &f.conns[r.sends[conn].endpoint.slot]
-		if r.isReading(conn) {
+		if state.isReading() {
 			return nil
 		}
+		c := &f.conns[state.endpoint.slot]
 		buf, err := f.inputBuffer(c)
 		if err != nil {
 			return err
 		}
 		r.connBufs[conn] = buf
+	} else if r.pending[rawSend].count != 0 || r.pending[rawRecv].count != 0 {
+		return ErrWouldBlock
 	}
+	return r.submitRecv(conn, state)
+}
+
+func (r *Runtime) submitRecv(conn Conn, state *connSendState) error {
 	if r.recvStarter != nil {
 		return r.recvStarter(conn)
 	}
@@ -2385,10 +2282,7 @@ func (r *Runtime) startRecv(conn Conn) error {
 		return err
 	}
 	r.rememberRoute(tok, runtimeRouteRecv, int32(conn))
-	r.reading[conn] = struct{}{}
-	if f := r.opts.Framed; f != nil {
-		f.conns[r.sends[conn].endpoint.slot].receiving.phase = inputInFlight
-	}
+	state.receiving = inputInFlight
 	return nil
 }
 
@@ -2437,21 +2331,29 @@ func (r *Runtime) disconnectConn(ctx context.Context, conn Conn) error {
 	return err
 }
 
-func (r *Runtime) submitSend(conn Conn) error {
+func (r *Runtime) submitSend(conn Conn, state *connSendState) error {
 	if err := r.policyEligibility(conn); err != nil {
 		return err
 	}
-	state := r.sends[conn]
-	if state == nil || state.items == 0 {
+	if state.items == 0 {
 		return nil
+	}
+	if r.pending[rawSend].count != 0 && r.pending[rawSend].first != conn {
+		return ErrWouldBlock
 	}
 	if r.sendStarter != nil {
 		return r.sendStarter(conn)
 	}
-	tok, err := submitBackendOpConcrete(r.backend, SendOp{
-		FD:  int32(conn),
-		Buf: state.remaining(),
-	})
+	op := SendOp{FD: int32(conn), Buf: state.remaining()}
+	var tok takt.Token
+	var err error
+	// Silent reads can hold the entire pool before the first Send.
+	// Only a queued head may use the owner's retry context.
+	if state.waiting[rawSend] {
+		tok, err = submitReserved(r, &r.writeSQE, op)
+	} else {
+		tok, err = submitBackendOpConcrete(r.backend, op)
+	}
 	if err != nil {
 		return err
 	}
@@ -2465,9 +2367,8 @@ func (r *Runtime) rearmAccept(ctx context.Context, listener Listener) {
 	}
 }
 
-func (r *Runtime) isReading(conn Conn) bool {
-	_, ok := r.reading[conn]
-	return ok
+func (s *connSendState) isReading() bool {
+	return s != nil && s.receiving == inputInFlight
 }
 
 // ListenAndServe is a convenience that creates a Runtime, listens on the

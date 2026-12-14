@@ -224,7 +224,7 @@ func TestSimpleHandlersInternalKeepAcceptedWouldBlockQuiet(t *testing.T) {
 	if got := len(recorder.errs); got != 0 {
 		t.Fatalf("recorded errors = %d, want 0", got)
 	}
-	if _, ok := rt.pendingSubmit[conn]; !ok {
+	if !rt.sends[conn].waiting[rawSend] {
 		t.Fatal("pending submit missing after accepted ErrWouldBlock")
 	}
 	state := rt.sends[conn]

@@ -56,7 +56,7 @@ func receiptDeclarations(nodes map[string]ast.Node, file *ast.File) error {
 				switch s := item.(type) {
 				case *ast.TypeSpec:
 					switch s.Name.Name {
-					case "Framed", "Runtime", "RuntimeOptions", "Policy", "framedConn", "frameRecord", "messageRecord", "policyState", "policySlot":
+					case "Framed", "Runtime", "RuntimeOptions", "Policy", "framedConn", "connSendState", "frameRecord", "messageRecord", "policyState", "policySlot":
 						if fields, ok := s.Type.(*ast.StructType); ok && !s.Assign.IsValid() {
 							for _, field := range fields.Fields.List {
 								for _, name := range field.Names {
@@ -298,6 +298,7 @@ func (p receiptProgram) lean() string {
 	return fmt.Sprintf(`import Urex.RecordPool
 import Urex.Receive
 import Urex.ReceiptService
+import Urex.PumpCycle
 import Urex.DecoderEndpoints
 import Urex.DecoderMetadata
 import Urex.ChunkLoans

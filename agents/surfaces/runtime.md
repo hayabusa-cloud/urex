@@ -26,6 +26,14 @@ Choose the UDP send mode at setup. `TrySend` accepts a packet into the host queu
 
 On the raw handler path, `Runtime.Send` copies an accepted nonempty payload. Both success and submission-pressure `iox.ErrWouldBlock` leave that copy with the runtime. Let the owner poll it. `ErrSendQueueFull` rejects before copying. [Send admission](../core.md#admission-and-outcomes)
 
+Raw writers waiting for submission capacity take turns in FIFO order. A short write, a submitted request that returns `EAGAIN` and a queued successor all yield to existing waiters. With `k` connections ahead, a continuously eligible writer gets a turn within `k + 1` successful raw SEND submissions. [Service assumptions](../../spec/service.md#waiting-raw-sends)
+
+Each runtime reserves one request context for queued writes. Raw FIFO retries and the native stream pump use it first. Direct raw `Send` attempts use ordinary contexts. Silent reads can fill the ordinary pool and still leave a queued write able to post if it gets a submission queue entry. The reserve stays busy until the write and any cancellation naming it settle. The native pump resumes at the first refused prepared read or write. When a front read waits while a write posts and another waits, only the writer order advances. The pump checks each direction separately while the orders differ. Decode once per resident on its output visit. With no refusal both orders reset to slot zero. [Writes](../../spec/service.md#native-send-admission) · [Reads](../../spec/service.md#native-receive-admission)
+
+Raw reads also wait in FIFO order. They can post as soon as the last waiting writer posts. This keeps a silent read from taking a returned context needed by a pending reply. A sustained write backlog can delay reads. [Raw receive admission](../../spec/service.md#raw-receive-admission)
+
+Deferred retries share a submission pass. The first capacity refusal leaves that request and later work pending. Continue polling even if the pass made no progress. Completions, native streams, datagrams and drivers have their own service opportunities. [Retry order and assumptions](../../spec/service.md#deferred-submissions)
+
 ## Observations
 
 When the ring wait succeeds, Poll returns nil even with zero reaped CQEs if it advances a closing connection or timer, admits or retires deferred pending work, expires a policy deadline, advances native stream or datagram work, steps a ready or due driver, or accepts a callback stop request whose initial drain round has no error. A send that expires at submission can make its receipt returnable on that turn. A pending cancellation or a retry refused for lack of capacity alone leaves the poll idle. Poll returns `ErrWouldBlock` on an idle turn or on reentry after Start.
