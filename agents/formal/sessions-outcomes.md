@@ -47,4 +47,6 @@ The product keeps progress or acceptance evidence separate from control. Thus `R
 
 `SessionMiddleware` advances an endpoint pair. `SessionHandler` advances its workflow at runtime events. The application maps `sess.Send` and `sess.Recv` to any required wire exchange. Preserve all outer runtime control cases and the payload/control pair. The session transport itself admits success and `wouldBlock`.
 
+Initial stepping and successful resumption can run application code. A fresh suspension requires the original live admission before guard evaluation and again after approval. A blocked attempt retains the same suspension and context until retry or discard.
+
 The caller or a protocol tool supplies duality evidence. Both recursive protocols must satisfy `wf_rec`, and taking the dual twice must return the original up to renaming bound variables and unfolding guarded recursion.

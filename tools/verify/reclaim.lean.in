@@ -7,10 +7,20 @@ def savedTarget : Bool := %s && %s
 def settleOnEntry : Bool := %t
 def usePrivate (idle : Bool) : Bool := if %s then idle else !idle
 def toPrivate (reserve name : Nat) : Bool := if %s then name == reserve else name != reserve
+def toWriter (reserve name : Nat) : Bool := if %s then name == reserve else name != reserve
+def retry (waiting : Bool) : Bool := if %s then waiting else !waiting
 
 theorem selects_private_when_idle : usePrivate = id := by funext b; cases b <;> rfl
 theorem keeps_private_name (r : Nat) : toPrivate r r = true := by simp [toPrivate]
-theorem pooled_names (r x : Nat) : (!toPrivate r x) = (x != r) := by rfl
+theorem keeps_writer_name (w : Nat) : toWriter w w = true := by simp [toWriter]
+theorem queued_only (waiting : Bool) : retry waiting = waiting := by cases waiting <;> rfl
+
+def pooled (control writer x : Nat) : Bool :=
+  !toPrivate control x && !toWriter writer x
+
+theorem pooled_names (c w x : Nat) :
+    pooled c w x = true ↔ x ≠ c ∧ x ≠ w := by
+  simp [pooled, toPrivate, toWriter]
 
 /-- Exact request-context admission before another completion, assuming each
     SQ publication succeeds and no other admission limit intervenes. -/
@@ -19,6 +29,27 @@ theorem mixed_admission (xs : List Urex.CancelCapacity.Request) (ordinary : Nat)
       Urex.CancelCapacity.Allocates xs ordinary idle := by
   rw [selects_private_when_idle]
   exact Urex.CancelCapacity.optimal xs ordinary idle
+
+open Urex.CancelCapacity.Reserve in
+/-- Direct raw attempts use ordinary contexts. Only the queued head retries. -/
+theorem raw_admission (waiting : Bool) (xs : List Post) (n : Nat) (c w : Bool) :
+    admit usePrivate ((if retry waiting then .retry else .ordinary) :: xs) n c w = true ↔
+      Fits ((if waiting then .retry else .ordinary) :: xs) n c w := by
+  rw [queued_only, selects_private_when_idle]
+  exact optimal _ n c w
+
+/-- A native queue head always takes the reserved path. The private
+    attempt and pooled fallback both roll back on SQ refusal. -/
+def nativeSend (s : Pump.Admission.Supply) : Pump.Admission.Supply :=
+  if usePrivate s.idle then
+    if s.slots = 0 then s else {s with idle := false, slots := s.slots - 1}
+  else if s.free = 0 ∨ s.slots = 0 then s
+  else {s with free := s.free - 1, slots := s.slots - 1}
+
+theorem native_admission (s : Pump.Admission.Supply) : nativeSend s = s.send := by
+  rw [nativeSend, selects_private_when_idle]
+  rcases s with ⟨f, w, q⟩
+  cases w <;> cases f <;> cases q <;> rfl
 
 theorem nil_completion : recycles true none conditions = some [] := by decide
 theorem returns_success : recycles true (some ⟨some 7,false,0⟩) conditions = some [7] := by decide
@@ -71,18 +102,19 @@ private theorem codes_after_returns (extra : List Nat) (prior : Nat) (program : 
   | nil => simp
   | cons x xs => simp [Callback.same_codes _ _ _ (Nat.zero_lt_succ _)]
 
-/-- An ordinary callback can use the returned pooled names. The private
-    cancellation name stays available to its own issuer. -/
+/-- An ordinary callback can use the returned pooled names. Private
+    cancellation and writer identities stay with their own issuers. -/
 theorem ordinary_callback_codes {a : Table} (wf : Coherent a) {t e} (hit : a t = some e)
     (domain available : List Nat) (distinctDomain : domain.Nodup) (distinctOffer : available.Nodup)
     (offers : ∀ x, x ∈ available ↔ x ∈ domain ∧ Free a x)
-    (managed : ∀ x k, Blocks a x k → x ∈ domain) (reserve : Nat) (program : Callback.Program) :
-    let eligible := fun x => !toPrivate reserve x
+    (managed : ∀ x k, Blocks a x k → x ∈ domain) (reserve writer : Nat)
+    (program : Callback.Program) :
+    let eligible := pooled reserve writer
     let done := dispatch exactPeer a t t
     let prior := (available.filter eligible).length
     Callback.run prior program = Callback.run ((freeNames domain done.table).filter eligible).length program ↔
       done.recycle.filter eligible = [] ∨ Callback.peak (Callback.nominal program) ≤ prior := by
-  let eligible := fun x => !toPrivate reserve x
+  let eligible := pooled reserve writer
   let done := dispatch exactPeer a t t
   have inventory : (available.filter eligible ++ done.recycle.filter eligible).Perm
       ((freeNames domain done.table).filter eligible) := by
@@ -113,4 +145,7 @@ theorem all_pool_returns {events a ready} (h : ObservedRun conditions savedTarge
 #print axioms physical_callback_codes
 #print axioms ordinary_callback_codes
 #print axioms mixed_admission
+#print axioms raw_admission
+#print axioms native_admission
+#print axioms pooled_names
 end Urex.Receipt.Reclaim.Source

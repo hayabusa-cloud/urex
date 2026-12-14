@@ -98,7 +98,7 @@ func sendReportSource(decls map[string]ast.Node) (string, error) {
 		return "", err
 	}
 	var relay []string
-	for _, init := range []string{"err := r.opts.Policy.check(state.endpoint, SendFrontier, time.Now())", "err := r.submitSend(conn)"} {
+	for _, init := range []string{"err := r.opts.Policy.check(state.endpoint, SendFrontier, time.Now())", "err := r.submitSend(conn, state)"} {
 		branch, err := receiveSite(send, func(g *ast.IfStmt) bool {
 			return g.Init != nil && syntax(g.Init) == init && syntax(g.Cond) == "err != nil"
 		})

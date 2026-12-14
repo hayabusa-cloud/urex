@@ -72,6 +72,12 @@ func consumeNext(inbox urex.Inbox, consume func([]byte)) error {
 
 `FramedOptions` defaults to 128 residents, eight output blocks and eight record slots per resident, and 64 decoder calls per endpoint per poll. Admission reserves the resident's input and host request capacity. A draft books output capacity for its original size, including the header. Committing fewer bytes or releasing physical blocks at completion keeps that charge in place until the record or receipt is returned.
 
+The runtime keeps one request context for queued writes across all endpoints. A quiet read on every endpoint can fill the ordinary pool and still leave this context available. A write needs a submission queue entry too. Until the write and any cancellation naming it settle, another writer needs an ordinary context or must wait. The reserve adds no per-resident charge.
+
+The pump starts the next sweep with the first refused prepared read or write. If a front read waits while one write posts and another waits, the writer order advances and the read order stays put. A locally completed empty record does not advance writers. With no refusal, both orders reset to slot zero. Each resident gets one decode quantum. When the orders differ, a read visited before its buffered input drains may rearm on the next sweep.
+
+With `N` residents and one shared post available per sweep, a continuously eligible read or write gets a turn within `2N` sweeps. Two shared posts per sweep reduce that bound to `N`. With only the writer reserve and an SQ entry, writers still get a turn within `N` sweeps. A reader keeps its place through those sweeps. The shared capacity that guarantees its turn can accumulate across them. These [submission bounds](../spec/service.md#native-send-admission) assume continued polling and stable eligibility. An in-flight read can hold its context indefinitely. [Mixed traffic](../spec/service.md#reads-under-unrestricted-write-contention)
+
 Let `N` be residents, `I` input blocks per resident, `B` output blocks per resident and `Q` output record slots per resident. In chunk mode, zero `InputBlocks` selects `I = 1`. One draft can borrow at most `L = min(B, ceil(MaxMessage / 8192))` blocks. Sending and retaining receipts one at a time can charge `K = Q * L` block units per resident even as physical output blocks return to use.
 
 | Policy option | Capacity for all residents and output checkouts |

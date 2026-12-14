@@ -24,17 +24,15 @@ func MaxConnectionsMiddleware(limit int, rt *Runtime) Middleware {
 	}
 	return func(next Handler) Handler {
 		return &maxConnHandler{
-			delegatingHandler: delegatingHandler{next: next},
-			rt:                newRuntimeRef(rt),
-			limit:             limit,
-			conns:             make(map[Conn]struct{}),
+			connMiddleware: newConnMiddleware(next, rt),
+			limit:          limit,
+			conns:          make(map[Conn]struct{}),
 		}
 	}
 }
 
 type maxConnHandler struct {
-	delegatingHandler
-	rt    *runtimeRef
+	connMiddleware
 	limit int
 	conns map[Conn]struct{}
 }
@@ -65,19 +63,20 @@ func (h *maxConnHandler) admit(ctx context.Context, conn Conn) bool {
 	return true
 }
 
-func (h *maxConnHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *maxConnHandler) boundRuntime() *Runtime  { return h.rt.get() }
-
 func (h *maxConnHandler) FinalizeConn(conn Conn) {
 	delete(h.conns, conn)
 }
 
 func (h *maxConnHandler) HandleDisconnect(ctx context.Context, conn Conn) {
-	h.FinalizeConn(conn)
+	if !h.registered {
+		h.FinalizeConn(conn)
+	}
 	h.next.HandleDisconnect(ctx, conn)
 }
 
 func (h *maxConnHandler) HandleClose(ctx context.Context, fd int32) {
-	h.FinalizeConn(Conn(fd))
+	if !h.registered {
+		h.FinalizeConn(Conn(fd))
+	}
 	h.next.HandleClose(ctx, fd)
 }

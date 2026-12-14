@@ -11,8 +11,8 @@ import (
 	"strings"
 )
 
-// The projected heap contains block ends, the host binding and the decoder
-// cursor. Go locals keep their values across subsequent field assignments.
+// The active block and its initialized end determine the host binding.
+// Go locals keep their values across subsequent field assignments.
 type receiveReader struct{ err error }
 
 func (r *receiveReader) reject(n ast.Node) string {
@@ -23,15 +23,14 @@ func (r *receiveReader) reject(n ast.Node) string {
 }
 
 var receiveTerms = map[string]string{
-	"c.receiving": "s.binding", "binding.block": "binding.block", "binding.offset": "binding.offset",
 	"c.active": "s.active", "c.cursor": "s.cursor", "c.length": "s.length", "b.end": "(s.ends block)",
 	"inputPrepared": ".prepared", "inputIdle": ".idle", "inputInFlight": ".inFlight",
 	"s.block": "span.block", "s.start": "span.first", "s.end": "span.stop",
 	"start": "start", "end": "stop", "n": "n", "count": "count", "consumed": "consumed", "0": "0",
 	"len(chunk.Data)": "size", "len(b.data)": "_capacity", "int(cqe.Res)": "res",
 	"count <= 0": "(count ≤ 0)", "max(0, int(cqe.Res))": "(max 0 res)",
-	"binding.offset + count": "(binding.offset + count)", "consumed - len(chunk.Data)": "(consumed - size)",
-	"start + len(chunk.Data)": "(start + size)", "&c.inputs[c.active]": "s.active", "&c.inputs[binding.block]": "binding.block",
+	"start + count": "(start + count)", "consumed - len(chunk.Data)": "(consumed - size)",
+	"start + len(chunk.Data)": "(start + size)", "&c.inputs[c.active]": "s.active",
 }
 
 // Signed byte offsets and natural slot indices occupy different Lean types.
@@ -54,15 +53,15 @@ func (r *receiveReader) update(a *ast.AssignStmt) string {
 	name, value := syntax(a.Lhs[0]), r.term(a.Rhs[0])
 	if a.Tok == token.DEFINE {
 		switch name {
-		case "binding":
-			return "let binding := " + value
+		case "start":
+			return "let start := " + value
 		case "b":
 			return "let block := " + value
 		}
 	}
 	if a.Tok == token.ASSIGN {
 		switch name {
-		case "c.receiving.phase":
+		case "c.state.receiving":
 			return "s := {s with phase := " + value + "}"
 		case "b.end":
 			return "s := s.setEnd block " + value
@@ -124,6 +123,65 @@ func receiveAdd(fn *ast.FuncDecl, name string) (*ast.AssignStmt, error) {
 	})
 }
 
+// The first guard excludes an outstanding target. Only the idle path
+// selects storage. Both successful paths return the same suffix expression.
+func receiveOffer(input, reading, submit *ast.FuncDecl) (string, error) {
+	ret, err := receiveSite(reading, func(*ast.ReturnStmt) bool { return true })
+	if err != nil || len(ret.Results) != 1 {
+		return "", fmt.Errorf("missing receive ownership test")
+	}
+	held, err := callbackOperand(&ret.Results[0],
+		"s != nil && s.receiving == inputInFlight", "present && phase == .inFlight",
+		"s != nil && s.receiving != inputIdle", "present && phase != .idle")
+	if err != nil {
+		return "", err
+	}
+	prepare, err := receiveSite(input, func(g *ast.IfStmt) bool {
+		return len(g.Body.List) > 0 && syntax(g.Body.List[len(g.Body.List)-1]) == "c.state.receiving = inputPrepared"
+	})
+	if err != nil {
+		return "", err
+	}
+	fresh, err := callbackOperand(&prepare.Cond, "c.state.receiving == inputIdle", "s.phase == .idle",
+		"c.state.receiving != inputInFlight", "s.phase != .inFlight")
+	if err != nil {
+		return "", err
+	}
+	view, err := receiveSite(input, func(s *ast.SliceExpr) bool { return syntax(s.X) == "b.data" })
+	if err != nil || view.Low == nil || view.High != nil || view.Max != nil {
+		return "", fmt.Errorf("missing writable suffix")
+	}
+	low, err := callbackOperand(&view.Low, "b.end", "s.ends s.active", "0", "0")
+	if err != nil {
+		return "", err
+	}
+	post, err := receiveSite(submit, func(a *ast.AssignStmt) bool {
+		return a.Tok == token.ASSIGN && len(a.Lhs) == 1 && len(a.Rhs) == 1 && syntax(a.Lhs[0]) == "state.receiving"
+	})
+	if err != nil {
+		return "", err
+	}
+	phase, err := callbackOperand(&post.Rhs[0], "inputInFlight", ".inFlight", "inputPrepared", ".prepared")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`
+def reading (present : Bool) (phase : Phase) : Bool := %s
+def writable (s : State) : Binding := ⟨s.active, %s⟩
+def offer (s : State) (fresh : Option Binding) :=
+  if reading true s.phase then none else if %s then fresh else some (writable s)
+def posted (s : State) := {s with phase := %s}
+
+theorem writable_suffix (s : State) : writable s = s.binding := by rfl
+theorem offer_exact (s : State) (fresh : Option Binding) : offer s fresh = s.offer fresh := by
+  rcases s with ⟨phase, _⟩
+  cases phase <;> rfl
+theorem target_held (s : State) :
+    reading true (posted s).phase = true ∧ (posted s).loan = some (writable s) := by
+  exact ⟨rfl, rfl⟩
+`, held, low, fresh, phase), nil
+}
+
 func receiveSource(decls map[string]ast.Node) (string, error) {
 	var r receiveReader
 	get := func(name string) *ast.FuncDecl {
@@ -136,8 +194,13 @@ func receiveSource(decls map[string]ast.Node) (string, error) {
 	complete, bytes := get("*Framed.inputComplete"), get("*inputBlock.bytes")
 	decode, raw, message := get("*Framed.decode"), get("*ByteStream.deliver"), get("Message.Bytes")
 	assemble, recv := get("*Framed.assemble"), get("*Runtime.onRecv")
+	input, reading, submit := get("*Framed.inputBuffer"), get("*connSendState.isReading"), get("*Runtime.submitRecv")
 	if r.err != nil {
 		return "", r.err
+	}
+	offer, err := receiveOffer(input, reading, submit)
+	if err != nil {
+		return "", err
 	}
 	body := r.statements(complete.Body.List, "  ")
 	if len(bytes.Body.List) != 1 {
@@ -234,6 +297,7 @@ func receiveSource(decls map[string]ast.Node) (string, error) {
 	update.Rhs[0] = ast.NewIdent("end")
 	defs := fmt.Sprintf(`
 namespace Urex.Receive.Source
+%s
 def received (initial : State) (count : Int) : State := Id.run do
   let mut s := initial
 %s  return s
@@ -250,7 +314,7 @@ def stored (s : State) (consumed size : Int) : Span :=
   ⟨%s,%s,%s⟩
 def merged (prior piece : Span) : Span :=
   {prior with stop := %s}
-`, body, result, r.term(view.Low), r.term(view.High), limit, consumers[0], consumers[1], consumers[2],
+`, offer, body, result, r.term(view.Low), r.term(view.High), limit, consumers[0], consumers[1], consumers[2],
 		step, r.term(base.Rhs[0]), skip, r.term(end.Rhs[0]), span[0], span[1], span[2],
 		mergedEnd)
 	if r.err != nil {
@@ -262,13 +326,21 @@ def merged (prior piece : Span) : Span :=
 
 const receiveTheorems = `
 theorem receive_fields (s : State) (count : Int) : received s count = complete s count := by
-  by_cases nonpos : count ≤ 0 <;> simp [received,complete,State.setEnd,nonpos]
+  by_cases nonpos : count ≤ 0 <;> simp [received,complete,State.binding,State.setEnd,nonpos] <;> rfl
 
 theorem matched_fields (s : State) (res : Int) : matched s res = complete s res := by
   rw [matched,receive_fields]
   by_cases nonpos : res ≤ 0
   · simp [Int.max_eq_left nonpos,complete,nonpos]
   · rw [Int.max_eq_right (by omega : 0 ≤ res)]
+
+theorem completed_suffix {initial s : State} (pending : Pending initial s)
+    (held : s.phase = .inFlight) (res : Int) (positive : 0 < res) :
+    s.loan = some (writable initial) ∧
+    (matched s res).unread =
+      ⟨initial.binding.block, initial.binding.offset, initial.binding.offset + res⟩ := by
+  rw [matched_fields, writable_suffix]
+  exact pending.completed held res positive
 
 theorem receive_capacity (capacity : Int) (block : Nat) (start stop : Int) :
     byteView capacity block start stop = (⟨block,start,stop⟩ : Span).view := by rfl
@@ -319,6 +391,9 @@ theorem matched_payload (s : State) (capacity res n size : Int) (ns : List Nat)
   dsimp only
   rw [message_interval,matched_fields,advance_prefix decodeStep decode_advance]
   simp [complete,Int.not_le.mpr positive,payload,Span.view] <;> omega
+#print axioms offer_exact
+#print axioms target_held
+#print axioms completed_suffix
 #print axioms matched_fields
 #print axioms receive_prefix
 #print axioms matched_payload

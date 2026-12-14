@@ -135,6 +135,249 @@ func TestNewRuntimeBindsRuntimeAwareMiddlewareChain(t *testing.T) {
 	}
 }
 
+func TestSharedConnContextDelivery(t *testing.T) {
+	for _, mode := range []string{"forward", "suppress"} {
+		t.Run(mode, func(t *testing.T) {
+			const conn = Conn(7)
+			m := NewConnContextMap()
+			var original *ConnContext
+			var seen string
+			observe := func(stage string) {
+				if original == nil || m.Lookup(conn) != original || m.Len() != 1 {
+					t.Errorf("%s lost the original context", stage)
+				}
+				seen += stage
+			}
+			first := new(ServeMux)
+			first.OnAccept(func(context.Context, Conn, Listener) { original = m.Lookup(conn) })
+			first.OnDisconnect(func(context.Context, Conn) { observe("first ") })
+			outer := DisconnectMiddleware(func(next Handler) func(context.Context, Conn) {
+				return func(ctx context.Context, c Conn) {
+					if mode == "forward" {
+						next.HandleDisconnect(ctx, c)
+					}
+					observe("outer ")
+				}
+			})
+			root := new(ServeMux)
+			root.Handle(outer(WithConnContext(m)(first)))
+			rt := newDispatchRuntimeForTest(root, conn)
+			rt.closeStarter = func(Conn) error {
+				if m.Lookup(conn) != nil || m.Len() != 0 {
+					t.Error("metadata still present at physical close")
+				}
+				seen += "close"
+				return nil
+			}
+
+			// Register another path to the same map after the graph is bound.
+			second := new(ServeMux)
+			second.OnAccept(func(ctx context.Context, _ Conn, _ Listener) {
+				observe("accept ")
+				if cc, ok := ConnContextFrom(ctx); !ok || original == nil || cc != *original {
+					t.Error("accept context differs from the shared entry")
+				}
+			})
+			second.OnDisconnect(func(context.Context, Conn) { observe("second ") })
+			root.Handle(WithConnContext(m)(second))
+			if n := len(rt.disconnectFinalizers); n != 1 {
+				t.Errorf("shared map registered %d finalizers, want one", n)
+			}
+			root.HandleAccept(t.Context(), conn, 3)
+			if err := rt.Close(conn); err != nil {
+				t.Fatal(err)
+			}
+			want := "accept outer second close"
+			if mode == "forward" {
+				want = "accept first outer second close"
+			}
+			if seen != want {
+				t.Fatalf("callbacks %q, want %q", seen, want)
+			}
+		})
+	}
+}
+
+func TestSharedConnContextOwner(t *testing.T) {
+	m := NewConnContextMap()
+	wrap := WithConnContext(m)
+	rt := newDispatchRuntimeForTest(wrap(NoopHandler{}), 1)
+	other := wrap(NoopHandler{})
+	if err := validateAnyRuntime(other, rt, make(map[runtimeNodeID]struct{})); err != nil {
+		t.Fatalf("same runtime rejected a second wrapper: %v", err)
+	}
+	if err := validateRuntimeGraph(other); !errors.Is(err, ErrHandlerBound) {
+		t.Fatalf("new runtime with the same map: got %v, want ErrHandlerBound", err)
+	}
+	if err := validateAnyRuntime(other, new(Runtime), make(map[runtimeNodeID]struct{})); !errors.Is(err, ErrHandlerBound) {
+		t.Fatalf("late registration in another runtime: got %v, want ErrHandlerBound", err)
+	}
+}
+
+func TestConnContextReaderBeforePublisher(t *testing.T) {
+	const conn = Conn(1)
+	ctx := t.Context()
+	m := NewConnContextMap()
+	root := new(ServeMux)
+	root.Handle(GuardExprMiddleware(nil, m, RequireConnExpr("live", IsAliveExpr()))(NoopHandler{}))
+	rt := newDispatchRuntimeForTest(root, conn)
+	if n := len(rt.disconnectFinalizers); n != 0 {
+		t.Fatalf("reader installed %d cleanup hooks", n)
+	}
+
+	// Binding a reader must not take cleanup away from an unregistered wrapper.
+	wrap := WithConnContext(m)
+	publisher := wrap(NoopHandler{})
+	publisher.HandleAccept(ctx, conn, 1)
+	publisher.HandleDisconnect(ctx, conn)
+	if m.Len() != 0 {
+		t.Fatal("standalone disconnect left an entry")
+	}
+
+	root.Handle(publisher)
+	root.Handle(wrap(NoopHandler{}))
+	if n := len(rt.disconnectFinalizers); n != 1 {
+		t.Fatalf("two publishers installed %d cleanup hooks, want one", n)
+	}
+	root.HandleAccept(ctx, conn, 2)
+	if cc := m.Lookup(conn); cc == nil || cc.Listener != 2 {
+		t.Fatalf("published entry = %+v", cc)
+	}
+	rt.notifyDisconnect(ctx, conn)
+	if m.Len() != 0 {
+		t.Fatal("runtime disconnect left an entry")
+	}
+}
+
+func TestSharedConnContextAllocs(t *testing.T) {
+	const conn = Conn(1)
+	m := NewConnContextMap()
+	wrap := WithConnContext(m)
+	h := CombineHandlers(wrap(NoopHandler{}), wrap(NoopHandler{}))
+	rt := newDispatchRuntimeForTest(h, conn)
+	ctx := t.Context()
+	h.HandleAccept(ctx, conn, 0)
+	data := []byte("x")
+	deliver := func() { h.HandleData(ctx, conn, data) }
+	if n := FirstUseAllocs(deliver); n != 0 {
+		t.Fatalf("first data delivery allocated %v times", n)
+	}
+	if n := testing.AllocsPerRun(100, deliver); n != 0 {
+		t.Fatalf("data delivery allocated %v times per call", n)
+	}
+	if n := FirstUseAllocs(func() { rt.notifyDisconnect(ctx, conn) }); n != 0 || m.Len() != 0 {
+		t.Fatalf("disconnect allocated %v times and left %d entries", n, m.Len())
+	}
+}
+
+func TestTrackingSharedAccept(t *testing.T) {
+	const conn, other = Conn(0), Conn(1)
+	var starts, calls int
+	track, ps := ConnectionTrackingMiddleware(func(Conn) int {
+		starts++
+		return starts
+	})
+	root, app := new(ServeMux), new(ServeMux)
+	shared := track(app)
+	root.Handle(shared)
+	rt := protocolReuseRuntime(root, conn)
+	// Both an alias and a fresh installation join the bound graph.
+	root.Handle(shared)
+	root.Handle(track(app))
+	independent, second := ConnectionTrackingMiddleware(func(Conn) int { return 7 })
+	root.Handle(independent(NoopHandler{}))
+	app.OnAccept(func(_ context.Context, c Conn, l Listener) {
+		calls++
+		if l == 1 && calls == 1 {
+			if p, ok := ps.Remove(c); !ok || p.Userdata() != 1 {
+				t.Fatal("missing first participant")
+			}
+			if err := rt.Close(other); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	rt.openConn(other)
+	rt.handler.HandleAccept(t.Context(), conn, 1)
+	if starts != 1 || calls != 3 || ps.Len() != 0 || second.Len() != 1 {
+		t.Fatalf("starts=%d calls=%d membership=(%d,%d)", starts, calls, ps.Len(), second.Len())
+	}
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	if second.Len() != 0 {
+		t.Fatal("suppressed disconnect left a participant")
+	}
+	rt.openConn(conn)
+	rt.handler.HandleAccept(t.Context(), conn, 2)
+	if p, ok := ps.Get(conn); !ok || p.Userdata() != 2 || starts != 2 || calls != 6 || second.Len() != 1 {
+		t.Fatalf("reuse starts=%d calls=%d participant=%v second=%d", starts, calls, p, second.Len())
+	}
+}
+
+func TestTrackingIndependentRuntimeVisits(t *testing.T) {
+	var starts, calls int
+	track, ps := ConnectionTrackingMiddleware(func(c Conn) Conn {
+		starts++
+		return c
+	})
+	// One runtime can make progress inside another runtime's callback.
+	inner := protocolReuseRuntime(track(NoopHandler{}), 2)
+	app := new(ServeMux)
+	app.OnAccept(func(ctx context.Context, _ Conn, _ Listener) {
+		calls++
+		if calls == 1 {
+			inner.handler.HandleAccept(ctx, 2, 0)
+			if ps.Len() != 2 {
+				t.Fatal("missing participant from one runtime")
+			}
+			if err := inner.Close(2); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	outer := protocolReuseRuntime(CombineHandlers(track(app), track(app)), 1)
+	outer.handler.HandleAccept(t.Context(), 1, 0)
+	if _, ok := ps.Get(1); !ok || starts != 2 || calls != 2 || ps.Len() != 1 {
+		t.Fatalf("starts=%d calls=%d membership=%d", starts, calls, ps.Len())
+	}
+}
+
+func TestTrackingRepeatedVisitAllocs(t *testing.T) {
+	starts := 0
+	track, _ := ConnectionTrackingMiddleware(func(Conn) int {
+		starts++
+		return starts
+	})
+	first, second := track(NoopHandler{}), track(NoopHandler{})
+	newDispatchRuntimeForTest(CombineHandlers(first, second), 1)
+	ctx := t.Context()
+	first.HandleAccept(ctx, 1, 0)
+	if n := testing.AllocsPerRun(100, func() { second.HandleAccept(ctx, 1, 0) }); n != 0 || starts != 1 {
+		t.Fatalf("repeated visit allocated %v times per call, total starts=%d", n, starts)
+	}
+}
+
+func TestConnectionCleanupBeforeGraphBinding(t *testing.T) {
+	// A constructor can supply close authority before this chain belongs
+	// to the runtime's finalizer list.
+	rt := new(Runtime)
+	idle := IdleTimeoutMiddleware(time.Second, rt)(NoopHandler{}).(*idleTimeoutHandler)
+	limit := MaxConnectionsMiddleware(2, rt)(idle).(*maxConnHandler)
+	ctx := t.Context()
+	limit.HandleAccept(ctx, 1, 0)
+	limit.HandleConnect(ctx, 2)
+	if len(limit.conns) != 2 || len(idle.lastSeen) != 2 {
+		t.Fatal("standalone chain did not admit both connections")
+	}
+	limit.HandleDisconnect(ctx, 1)
+	limit.HandleClose(ctx, 2)
+	if len(limit.conns) != 0 || len(idle.lastSeen) != 0 {
+		t.Fatal("supplying a runtime disabled standalone cleanup")
+	}
+}
+
 func TestNewRuntimeBindsEffMiddlewareGraph(t *testing.T) {
 	downstream := NewEchoHandler(nil)
 	handler := EffMiddleware(nil, func(Conn, *Runtime) kont.Eff[struct{}] {
@@ -252,10 +495,11 @@ func TestNewRuntimeBindsGuardedCodeDispatcher(t *testing.T) {
 	if rt.closing == nil {
 		rt.closing = make(map[Conn]struct{})
 	}
-	rt.connBufs[conn] = nil
+	rt.openConn(conn)
 	closed := Conn(-1)
 	rt.closeStarter = func(got Conn) error {
 		closed = got
+		delete(rt.sends, got)
 		delete(rt.closing, got)
 		return nil
 	}

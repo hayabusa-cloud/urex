@@ -20,7 +20,8 @@ func TestCodecBindingArithmetic(t *testing.T) {
 		{"signed intermediate", "framer", "decoder.go", "d.read += uint8(n)\n\t\tconsumed += n",
 			"d.read += uint8(n)\n\t\tconsumed += n + (0 - 1)", "unsupported decoder arithmetic"},
 		{"signed arena", "urex", "native.go", "minimum := o.Messages * spans", "minimum := o.Messages*spans + (0-1)", "unsupported packing arithmetic"},
-		{"signed block index", "urex", "native_input.go", "b := &c.inputs[binding.block]", "b := &c.inputs[binding.block+(0-1)]", "unsupported receive source"},
+		{"signed block index", "urex", "native_input.go", "b := &c.inputs[c.active]\n\tstart := b.end",
+			"b := &c.inputs[c.active+(0-1)]\n\tstart := b.end", "unsupported receive source"},
 	})
 }
 
@@ -66,6 +67,7 @@ func TestCodecBindingClosedError(t *testing.T) {
 
 func TestCodecBindingSendPublication(t *testing.T) {
 	checkCodecBindings(t, []codecFixture{
+		{"spend cancellation reserve", "urex", "native_runtime.go", "&f.runtime.writeSQE", "&f.runtime.cancelSQE", "unsupported framed SendOp submission"},
 		{"skip first submitted byte", "urex", "operation.go", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf)", "ring.SendFD(ctx, iofd.FD(op.FD), op.Buf[1:])", "unrecognized SEND source SendOp.submit"},
 		{"exchange equal size ABI words", "uring", "entries_unix.go", "off      uint64\n\taddr     uint64", "addr     uint64\n\toff      uint64", "unsupported Linux SQE layout"},
 		{"empty retained mirror", "uring", "submit_state.go", "sqeCtx.ExtSQE().SQE = *slot.sqe", "sqeCtx.ExtSQE().SQE = ioUringSqe{}", "unrecognized SEND source *ioUring.publishSubmitSlot"},
@@ -188,7 +190,7 @@ func checkCodecBindings(t *testing.T, fixtures []codecFixture) {
 			s := string(b)
 			if test.name == "uncompiled receive body" {
 				active := strings.Replace(s, "//go:build linux", "//go:build linux && !legacyinput", 1)
-				active = strings.Replace(active, "b.end = binding.offset + count", "b.end = count", 1)
+				active = strings.Replace(active, "b.end = start + count", "b.end = count", 1)
 				if err := os.WriteFile(filepath.Join(product, "native_input_selected.go"), []byte(active), 0600); err != nil {
 					t.Fatal(err)
 				}

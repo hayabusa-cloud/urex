@@ -43,7 +43,40 @@ type HandlerTree struct {
 	middlewares   []Middleware
 	guards        []ConnReqExpr
 	resolved      Handler
-	resolvedGuard ConnReqExpr
+	resolvedGuard *handlerGuards
+}
+
+// Each guarded prefix contributes one group shared by its descendants.
+// SearchGuarded exposes the conjunction. Runtime dispatch also needs the
+// boundaries between registrations, even within a single prefix.
+type handlerGuards struct {
+	parent *handlerGuards
+	local  []ConnReqExpr
+	all    ConnReqExpr
+}
+
+func (g *handlerGuards) extend(local []ConnReqExpr) *handlerGuards {
+	if len(local) == 0 {
+		return g
+	}
+	all := cove.ExprAll(local...)
+	if g != nil {
+		all = cove.ExprAll(g.all, all)
+	}
+	return &handlerGuards{parent: g, local: local, all: all}
+}
+
+func (g *handlerGuards) check(ctx context.Context, event *guardedEvent) bool {
+	// At most 17 prefix lengths, independent of the number of guards.
+	if g.parent != nil && !g.parent.check(ctx, event) {
+		return false
+	}
+	for _, req := range g.local {
+		if !event.check(ctx, ConnRuleExpr{Name: "dispatch guard", Check: req}) {
+			return false
+		}
+	}
+	return true
 }
 
 // Register adds a handler at the node corresponding to the full 16-bit code.
@@ -74,7 +107,8 @@ func (t *HandlerTree) Use(code EventCode, bits uint8, m Middleware) {
 //
 // At dispatch time, the accumulated guard is checked against the
 // connection's [ConnContext] before the handler is invoked. If the
-// guard fails, the event is suppressed (see [CodeDispatcher]).
+// guard fails, the event is suppressed (see [CodeDispatcher]). A runtime-bound
+// dispatcher stops between registrations if a guard closes the connection.
 func (t *HandlerTree) UseGuard(code EventCode, bits uint8, req ConnReqExpr) {
 	node := t.peekOrCreate(code, bits)
 	node.guards = append(node.guards, req)
@@ -85,10 +119,10 @@ func (t *HandlerTree) UseGuard(code EventCode, bits uint8, req ConnReqExpr) {
 // dispatcher to a Runtime.
 // After Build, Search returns the cached handler without allocation.
 func (t *HandlerTree) Build() {
-	t.build(nil, ConnReqExpr{})
+	t.build(nil, nil)
 }
 
-func (t *HandlerTree) build(inherited Middleware, inheritedGuard ConnReqExpr) {
+func (t *HandlerTree) build(inherited Middleware, inheritedGuard *handlerGuards) {
 	mw := inherited
 	for _, m := range t.middlewares {
 		if mw == nil {
@@ -98,10 +132,7 @@ func (t *HandlerTree) build(inherited Middleware, inheritedGuard ConnReqExpr) {
 		}
 	}
 
-	guard := inheritedGuard
-	for _, g := range t.guards {
-		guard = cove.ExprAll(guard, g)
-	}
+	guard := inheritedGuard.extend(t.guards)
 
 	if len(t.handlers) > 0 {
 		h := CombineHandlers(t.handlers...)
@@ -144,7 +175,20 @@ func (t *HandlerTree) Search(code EventCode) Handler {
 // the deepest pre-resolved handler together with its accumulated
 // [ConnReqExpr] guard. The zero-value guard (ExprTrue) means no guard
 // is registered; [cove.NeedExpr] on a zero guard always returns true.
+// The returned expression checks the supplied context. [CodeDispatcher]
+// additionally tracks connection lifetime between registered guards.
 func (t *HandlerTree) SearchGuarded(code EventCode) (Handler, ConnReqExpr) {
+	best := t.match(code)
+	if best == nil {
+		return nil, ConnReqExpr{}
+	}
+	if best.resolvedGuard == nil {
+		return best.resolved, ConnReqExpr{}
+	}
+	return best.resolved, best.resolvedGuard.all
+}
+
+func (t *HandlerTree) match(code EventCode) *HandlerTree {
 	node := t
 	var best *HandlerTree
 	for node != nil {
@@ -157,10 +201,7 @@ func (t *HandlerTree) SearchGuarded(code EventCode) (Handler, ConnReqExpr) {
 		child := (code >> (15 - node.depth)) & 1
 		node = node.children[child]
 	}
-	if best == nil {
-		return nil, ConnReqExpr{}
-	}
-	return best.resolved, best.resolvedGuard
+	return best
 }
 
 // peekOrCreate navigates to the node at the given prefix depth, creating
@@ -240,43 +281,36 @@ func (d *CodeDispatcher) boundRuntime() *Runtime  { return d.rt }
 // handler's accumulated guard fails, the event is suppressed and the
 // connection is closed.
 func (d *CodeDispatcher) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(d.rt, conn)
+	admission := borrowAdmission(d.rt, conn)
 	code := d.codeFunc(data)
-	if !connDispatchContinues(d.rt, conn, admission) {
+	if !admission.live() {
 		return
 	}
-	h, guard := d.tree.SearchGuarded(code)
-	if h == nil {
+	node := d.tree.match(code)
+	if node == nil {
 		d.next.HandleData(ctx, conn, data)
 		return
 	}
-	if d.connCtxMap != nil {
+	h := node.resolved
+	if d.connCtxMap != nil && node.resolvedGuard != nil {
 		if cc := d.connCtxMap.Lookup(conn); cc != nil {
-			if !cove.NeedExpr(*cc, guard) {
-				if d.rt != nil {
-					d.rt.handler.HandleError(ctx, &GuardViolation{
-						Conn:   conn,
-						Failed: "dispatch guard",
-					})
-					closeConnAdmission(ctx, d.rt, conn, admission)
-				}
+			event := guardedEvent{view: *cc, conn: conn, rt: d.rt, admission: admission}
+			if !node.resolvedGuard.check(ctx, &event) {
 				return
 			}
 		}
 	}
-	if connDispatchContinues(d.rt, conn, admission) {
-		h.HandleData(ctx, conn, data)
-	}
+	h.HandleData(ctx, conn, data)
 }
 
-// runtimeChildren exposes the fallback handler plus every handler reachable
-// from the underlying [HandlerTree] for uniform graph binding. The returned
-// slice is freshly allocated per call; binding runs once at startup so this
-// cost is bounded.
+// runtimeChildren exposes the fallback, the optional map binding and the
+// handlers reachable through the tree. Registration is off the data path.
 func (d *CodeDispatcher) runtimeChildren() []any {
 	out := []any{d.next}
-	out = collectTreeHandlers(d.tree, out)
-	return out
+	if d.connCtxMap != nil {
+		out = append(out, (*connContextBinding)(d.connCtxMap))
+	}
+	return collectTreeHandlers(d.tree, out)
 }
 
 // collectTreeHandlers appends every handler reachable through the tree

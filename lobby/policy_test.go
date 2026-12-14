@@ -17,6 +17,31 @@ import (
 	"code.hybscloud.com/urex/lobby"
 )
 
+func TestPolicySetupInputs(t *testing.T) {
+	pools := []lobby.Pool{{Rooms: 1, Seats: 2}}
+	var available uint32
+	check := lobby.Require(func(c lobby.Candidate) bool {
+		available = c.Available
+		return false
+	})
+	layers := []lobby.Middleware{check, nil}
+	layers[1] = func(next lobby.Policy) lobby.Policy {
+		pools[0].Seats = 1
+		layers[0] = lobby.Require(nil)
+		return next
+	}
+	l, err := lobby.NewWithPolicy(1, pools, layers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := session(0)
+	l.Claim(s, 1)
+	d, _ := l.Decide(s, lobby.Request{Sequence: 1, Op: lobby.Fill})
+	if d.Result != lobby.Ineligible || available != 2 {
+		t.Fatalf("first policy saw %d seats and returned %v", available, d.Result)
+	}
+}
+
 func TestPolicyOrder(t *testing.T) {
 	var calls string
 	track := func(next lobby.Policy) lobby.Policy {

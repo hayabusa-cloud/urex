@@ -11,6 +11,7 @@ import (
 	"errors"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,6 +19,158 @@ import (
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
 )
+
+func BenchmarkConnectionFanout(b *testing.B) {
+	const conn = Conn(11)
+	ctx := context.Background()
+	payload := make([]byte, 32)
+	for _, kind := range []string{"ServeMux", "CombineHandlers"} {
+		for _, count := range []int{1, 2, 8} {
+			b.Run(kind+"/"+strconv.Itoa(count), func(b *testing.B) {
+				rec := new(fanoutEventRecorder)
+				h := fanoutDataHandler(rec, count, kind == "CombineHandlers")
+				rt := newDispatchRuntimeForTest(h, conn)
+				b.ReportAllocs()
+				for b.Loop() {
+					rt.handler.HandleData(ctx, conn, payload)
+				}
+				if rec.data != count*b.N {
+					b.Fatalf("delivered %d calls, want %d", rec.data, count*b.N)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkCallbackAdmission(b *testing.B) {
+	const conn = Conn(11)
+	for _, n := range []int{1, 8, 32} {
+		b.Run("Guards/"+strconv.Itoa(n), func(b *testing.B) {
+			m := NewConnContextMap()
+			next := new(fanoutEventRecorder)
+			checks := 0
+			rules := make([]ConnRule, n)
+			for i := range rules {
+				rules[i] = RequireConn("listener", func(cc ConnContext) bool {
+					checks++
+					return cc.Listener == 7
+				})
+			}
+			h := WithConnContext(m)(GuardMiddleware(nil, m, rules...)(next))
+			rt := newDispatchRuntimeForTest(h, conn)
+			ctx := b.Context()
+			rt.handler.HandleAccept(ctx, conn, 7)
+			b.ReportAllocs()
+			for b.Loop() {
+				rt.handler.HandleData(ctx, conn, nil)
+			}
+			if checks != n*b.N || next.data != b.N {
+				b.Fatalf("checks=%d deliveries=%d", checks, next.data)
+			}
+		})
+		b.Run("Messages/"+strconv.Itoa(n), func(b *testing.B) {
+			payload := make([]byte, n)
+			next := new(fanoutEventRecorder)
+			h := MessageBoundaryMiddleware(func(buf []byte) int { return min(1, len(buf)) })(next)
+			rt := newDispatchRuntimeForTest(h, conn)
+			ctx := b.Context()
+			rt.handler.HandleData(ctx, conn, payload)
+			next.data = 0
+			b.ReportAllocs()
+			for b.Loop() {
+				rt.handler.HandleData(ctx, conn, payload)
+			}
+			if next.data != n*b.N {
+				b.Fatalf("delivered %d messages, want %d", next.data, n*b.N)
+			}
+		})
+	}
+}
+
+func BenchmarkRawSendQueue(b *testing.B) {
+	// Keep the record ring full. One extra byte in the arena moves the
+	// payload split by one byte per lap through the records.
+	const depth = DefaultMaxPendingSends
+	var data [32]byte
+	s := newConnSendState(depth, depth*len(data)+1)
+	for i := range depth {
+		s.enqueue(data[:], nil, sendReceipt(i+1))
+	}
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	next := sendReceipt(1)
+	for b.Loop() {
+		if !s.advance(len(s.remaining())) && !s.advance(len(s.remaining())) {
+			b.Fatal("a logical send spanned more than two segments")
+		}
+		done := s.finishCurrent()
+		if done.receipt != next || done.size != len(data) {
+			b.Fatal("completion out of order")
+		}
+		s.enqueue(data[:], nil, next+depth)
+		next++
+	}
+}
+
+func BenchmarkRawSendRetryPressure(b *testing.B) {
+	benchmarkRawRetryPressure(b, rawSend)
+}
+
+func BenchmarkRawReceiveRetryPressure(b *testing.B) {
+	benchmarkRawRetryPressure(b, rawRecv)
+}
+
+func benchmarkRawRetryPressure(b *testing.B, dir rawDirection) {
+	for _, n := range []int{1, 8, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			probes := 0
+			block := func(Conn) error {
+				probes++
+				return ErrWouldBlock
+			}
+			rt := &Runtime{opts: RuntimeOptions{MaxPendingSends: 1, MaxPendingSendBytes: 1},
+				connBufs: make(map[Conn][]byte, n), sendStarter: block, recvStarter: block}
+			ctx := b.Context()
+			for i := range n {
+				c := Conn(i)
+				rt.openConn(c)
+				if dir == rawRecv {
+					rt.handleRecvArmError(ctx, c, rt.startRecv(c, rt.sends[c]))
+				} else if err := rt.Send(c, []byte{1}); err != ErrWouldBlock {
+					b.Fatalf("Send(%d) = %v", i, err)
+				}
+			}
+			probes = 0
+			b.ReportAllocs()
+			for b.Loop() {
+				if rt.flushPendingWork(ctx) {
+					b.Fatal("refusal counted as progress")
+				}
+			}
+			b.ReportMetric(float64(probes)/float64(b.N), "attempts/op")
+		})
+	}
+}
+
+func BenchmarkRuntimeRouteRetryPressure(b *testing.B) {
+	for _, n := range []int{1, 8, 256} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			attempts := 0
+			rt := pendingRouteArms(n, func(byte, int) error {
+				attempts++
+				return ErrWouldBlock
+			})
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if rt.flushPendingWork(ctx) {
+					b.Fatal("refusal counted as progress")
+				}
+			}
+			b.ReportMetric(float64(attempts)/float64(b.N), "attempts/op")
+		})
+	}
+}
 
 func BenchmarkRuntimeSend32(b *testing.B) {
 	rt := &Runtime{

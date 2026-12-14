@@ -110,7 +110,7 @@ func framedCharge(fn *ast.FuncDecl) ([7][2]int, error) {
 	return result, fmt.Errorf("missing framed reservation")
 }
 
-var framedFiles = []string{"policy.go", "policy_state.go", "policy_deadline.go", "observe.go", "native.go", "native_input.go", "native_runtime.go", "byte_stream.go", "runtime.go", "datagram_runtime.go", "token.go", "assembly.go", "inbox.go", "route_table.go", "operation.go", "backend.go", "stream_backend.go", "loop_backend.go", "handlers.go", "effhandler.go"}
+var framedFiles = []string{"policy.go", "policy_state.go", "policy_deadline.go", "observe.go", "native.go", "native_input.go", "native_runtime.go", "byte_stream.go", "runtime.go", "sendq.go", "datagram_runtime.go", "token.go", "assembly.go", "inbox.go", "route_table.go", "operation.go", "backend.go", "stream_backend.go", "loop_backend.go", "handlers.go", "effhandler.go"}
 
 func framedSource(root string, hashes map[string]string) (framedProgram, error) {
 	var p framedProgram

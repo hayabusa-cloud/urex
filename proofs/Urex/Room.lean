@@ -45,6 +45,546 @@ theorem flatten_guards {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
   | cons gs rest ih =>
     rw [List.flatten_cons, List.allM_cons, ← ih, check_append]
 
+namespace Handoff
+
+/-- After a callback returns approval, stop, proceed, or read whether
+    the original admission is still live. -/
+inductive Decision where
+  | stop | proceed | inspect
+
+def Decision.allows (live : Bool) : Decision → Bool
+  | .stop => false
+  | .proceed => true
+  | .inspect => live
+
+variable {V : Type}
+
+/-- A visible value may include the whole public history. A refusal ends
+    the sequence of approvals. Each permitted handoff reaches one more
+    callback, including the final handler. -/
+def count (choose : V → Decision) : List (V × Bool) → Nat
+  | [] => 0
+  | (v, live) :: rest =>
+    if (choose v).allows live then count choose rest + 1 else 0
+
+/-- Only the prefix through the first retirement is observable. -/
+def reached (v : V) (live : Bool) : List (V × Bool) → Prop
+  | [] => False
+  | (w, b) :: rest => (v = w ∧ live = b) ∨ (b = true ∧ reached v live rest)
+
+private theorem count_iff (choose : V → Decision) (xs : List (V × Bool)) :
+    count choose xs = count (fun _ => .inspect) xs ↔
+    ∀ v b, reached v b xs → (choose v).allows b = b := by
+  induction xs with
+  | nil => simp [count, reached]
+  | cons head rest ih =>
+    obtain ⟨w, b⟩ := head
+    cases b <;> cases h : choose w <;>
+      simp [count, reached, Decision.allows, or_imp, and_imp, forall_and, h, ih]
+
+variable (runs : List (V × Bool) → Prop)
+
+def possible (v : V) (b : Bool) := ∃ xs, runs xs ∧ reached v b xs
+
+def Exact (choose : V → Decision) :=
+  ∀ xs, runs xs → count choose xs = count (fun _ => .inspect) xs
+
+theorem exact_iff (choose : V → Decision) :
+    Exact runs choose ↔ ∀ v b, possible runs v b → (choose v).allows b = b := by
+  constructor
+  · rintro exactRun v b ⟨xs, run, seen⟩
+    exact (count_iff choose xs).mp (exactRun xs run) v b seen
+  · intro correct xs run
+    exact (count_iff choose xs).mpr fun v b seen => correct v b ⟨xs, run, seen⟩
+
+open Classical in
+/-- This specification need not decide reachability at runtime. -/
+noncomputable def least (v : V) : Decision :=
+  if possible runs v true then
+    if possible runs v false then .inspect else .proceed
+  else .stop
+
+/-- One policy minimizes observations simultaneously on every feasible
+    history. Both lifetime results must be possible at the same visible value
+    for a read to be forced. -/
+theorem least_observation :
+    Exact runs (least runs) ∧
+    ∀ v, (least runs v = .inspect ↔ possible runs v true ∧ possible runs v false) ∧
+      (∀ choose, Exact runs choose → least runs v = .inspect → choose v = .inspect) := by
+  constructor
+  · rw [exact_iff]
+    intro v b seen
+    cases b
+    · by_cases yes : possible runs v true <;> simp [least, seen, yes, Decision.allows]
+    · by_cases no : possible runs v false <;> simp [least, seen, no, Decision.allows]
+  · intro v
+    have both : least runs v = .inspect ↔ possible runs v true ∧ possible runs v false := by
+      by_cases yes : possible runs v true <;> by_cases no : possible runs v false <;>
+        simp [least, yes, no]
+    refine ⟨both, ?_⟩
+    intro choose correct inspect
+    obtain ⟨yes, no⟩ := both.mp inspect
+    have t := (exact_iff runs choose).mp correct v true yes
+    have f := (exact_iff runs choose).mp correct v false no
+    cases h : choose v <;> simp [h, Decision.allows] at t f ⊢
+
+end Handoff
+
+namespace Fanout
+
+/-- Each gap records how many times the owner checks the original admission
+between adjacent callbacks. After k live returns the next callback retires it.
+A missed check can admit more calls, but cannot restore the old admission. -/
+def delivered : List Nat → Nat → Nat
+  | [], _ => 1
+  | n :: ns, 0 => if n = 0 then 1 + delivered ns 0 else 1
+  | _ :: ns, k + 1 => 1 + delivered ns k
+
+private theorem positive (ns : List Nat) (k : Nat) : 0 < delivered ns k := by
+  cases ns <;> cases k <;> simp [delivered] <;> (try split) <;> omega
+
+def Exact (gaps : List Nat) : Prop :=
+  ∀ k, delivered gaps k = 1 + min k gaps.length
+
+/-- Every gap is individually necessary, even if all other gaps are checked. -/
+theorem exact_iff (gaps : List Nat) : Exact gaps ↔ ∀ n ∈ gaps, 0 < n := by
+  induction gaps with
+  | nil => simp [Exact, delivered]
+  | cons n ns ih =>
+    rw [List.forall_mem_cons, ← ih]
+    constructor
+    · intro h
+      constructor
+      · have first := h 0
+        have := positive ns 0
+        cases n <;> simp [delivered] at first ⊢ <;> omega
+      · intro k
+        have step := h (k + 1)
+        simp only [delivered, List.length_cons] at step
+        omega
+    · rintro ⟨hne, rest⟩ k
+      cases k with
+      | zero => simp [delivered, Nat.ne_of_gt hne]
+      | succ k =>
+        simp only [delivered, List.length_cons, rest k]
+        omega
+
+private theorem bound (gaps : List Nat) (h : ∀ n ∈ gaps, 0 < n) :
+    gaps.length ≤ gaps.sum ∧
+    (gaps.sum = gaps.length ↔ gaps = List.replicate gaps.length 1) := by
+  induction gaps with
+  | nil => simp
+  | cons n ns ih =>
+    rw [List.forall_mem_cons] at h
+    obtain ⟨le, eq⟩ := ih h.2
+    have := h.1
+    simp only [List.length_cons, List.sum_cons, List.replicate_succ, List.cons.injEq]
+    rw [← eq]
+    omega
+
+/-- The unique cheapest exact schedule on a full traversal checks once per
+gap and never after the final callback. -/
+theorem minimum (gaps : List Nat) (trailing : Nat) (h : Exact gaps) :
+    gaps.length ≤ gaps.sum + trailing ∧
+    (gaps.sum + trailing = gaps.length ↔
+      gaps = List.replicate gaps.length 1 ∧ trailing = 0) := by
+  obtain ⟨le, eq⟩ := bound gaps ((exact_iff gaps).mp h)
+  rw [← eq]
+  omega
+
+inductive Tree where
+  | leaf
+  | join (left right : Tree)
+
+def Tree.leaves : Tree → Nat
+  | .leaf => 1
+  | .join l r => l.leaves + r.leaves
+
+def Tree.schedule : Tree → List Nat
+  | .leaf => []
+  | .join l r => l.schedule ++ 1 :: r.schedule
+
+private theorem append_ones (x y : Nat) :
+    List.replicate (x + y) 1 = List.replicate x 1 ++ List.replicate y 1 := by
+  induction x with
+  | zero => simp
+  | succ x ih => simp only [Nat.succ_add, List.replicate_succ, ih, List.cons_append]
+
+/-- Every grouping inserts exactly one check at each boundary. The leading
+one counts the first callback, which needs no check. -/
+theorem regroup (t : Tree) : 1 :: t.schedule = List.replicate t.leaves 1 := by
+  induction t with
+  | leaf => rfl
+  | join l r left right =>
+    rw [Tree.leaves, append_ones, ← left, ← right]
+    rfl
+
+end Fanout
+
+namespace Borrow
+
+variable {Token Slot Stamp : Type} (seen active : Token → Prop) (slot : Token → Slot)
+
+/-- Only admissions still visible to a caller constrain a local decision. -/
+def Represents (stamp : Token → Stamp) (current : Slot → Option Stamp) : Prop :=
+  ∀ x, seen x → (active x ↔ current (slot x) = some (stamp x))
+
+/-- A live admission determines the answer for every visible borrow of its slot.
+    This constraint suffices even when several borrows share the slot. -/
+theorem exists_iff (stamp : Token → Stamp) (exposed : ∀ x, active x → seen x) :
+    (∃ current, Represents seen active slot stamp current) ↔
+      ∀ x y, active x → seen y → slot x = slot y → (active y ↔ stamp x = stamp y) := by
+  constructor
+  · rintro ⟨current, correct⟩ x y hx hy same
+    rw [correct y hy, ← same, (correct x (exposed x hx)).mp hx, Option.some.injEq]
+  · intro agree
+    classical
+    refine ⟨fun s => if h : ∃ x, active x ∧ slot x = s then some (stamp h.choose) else none, ?_⟩
+    intro y hy
+    dsimp only
+    split
+    · rename_i h
+      rw [Option.some.injEq]
+      exact agree h.choose y h.choose_spec.1 hy h.choose_spec.2
+    · rename_i h
+      exact ⟨fun live => (h ⟨y, live, rfl⟩).elim, by simp⟩
+
+/-- A single liveness bit suffices exactly when all visible borrows of a slot
+    agree on liveness. -/
+theorem alive_iff (exposed : ∀ x, active x → seen x) :
+    (∃ current, Represents seen active slot (fun _ => ()) current) ↔
+      ∀ x y, active x → seen y → slot x = slot y → active y := by
+  rw [exists_iff seen active slot _ exposed]
+  simp
+
+end Borrow
+
+namespace Cleanup
+
+variable {S E : Type} (erase : S → S) (callback : E → S → S)
+
+/-- A callback is a present event. An absent event marks a possible
+    extra cleanup while forwarding an old notification. -/
+def run (late : S → S) (s : S) (events : List (Option E)) : S :=
+  events.foldl (fun x event => (event.elim late callback) x) s
+
+/-- The owner has already erased the entry. Every finite trace must
+    agree with forwarding the same events without further cleanup. -/
+def Transparent (late : S → S) : Prop :=
+  ∀ x events, run callback late (erase x) events = run callback id (erase x) events
+
+/-- Two short traces characterize all interleavings of repeated cleanup. -/
+theorem repeat_iff :
+    Transparent erase callback erase ↔
+      (∀ x, erase (erase x) = erase x) ∧
+      (∀ e x, erase x = x → erase (callback e x) = callback e x) := by
+  constructor
+  · intro h
+    refine ⟨fun x => h x [none], ?_⟩
+    intro e x fixed
+    simpa only [fixed] using
+      (show erase (callback e (erase x)) = callback e (erase x) from h x [some e, none])
+  · rintro ⟨idem, stable⟩ x events
+    induction events generalizing x with
+    | nil => rfl
+    | cons event rest ih =>
+      cases event with
+      | none =>
+        change run callback erase (erase (erase x)) rest = _
+        rw [idem]
+        exact ih x
+      | some e =>
+        have step := ih (callback e (erase x))
+        rw [stable e _ (idem x)] at step
+        exact step
+
+/-- If callbacks can restore every value at a key, the only transparent
+    late operation on that projection is the identity. -/
+theorem reuse_iff (restore : ∀ y, ∃ x e, callback e (erase x) = y) (late : S → S) :
+    Transparent erase callback late ↔ late = id := by
+  constructor
+  · intro h
+    funext y
+    obtain ⟨x, e, rfl⟩ := restore y
+    exact h x [some e, none]
+  · rintro rfl x events
+    rfl
+
+end Cleanup
+
+namespace Delivery
+
+variable {E V : Type} (reads : E → Bool) (view : List E → V) (keep : V → Bool)
+
+/-- Start after publication of one identity. Once released, no later
+    callback can read that identity again. Record the successful reads. -/
+def delivered (past : List E) : List E → List E
+  | [] => []
+  | e :: rest =>
+    if keep (view past) then
+      let tail := delivered (past ++ [e]) rest
+      if reads e then e :: tail else tail
+    else []
+
+private theorem trace_iff (past events : List E) :
+    delivered reads view keep past events = events.filter reads ↔
+    ∀ left right, events = left ++ right → right.filter reads ≠ [] →
+      keep (view (past ++ left)) = true := by
+  induction events generalizing past with
+  | nil => simp [delivered]
+  | cons e rest ih =>
+    constructor
+    · intro eq left right split future
+      have used : (e :: rest).filter reads ≠ [] := by
+        rw [split, List.filter_append]
+        simp [future]
+      have live : keep (view past) = true := by
+        apply Decidable.byContradiction
+        intro dead
+        rw [delivered, ite_eq_right dead] at eq
+        exact used eq.symm
+      cases left with
+      | nil => simpa using live
+      | cons x xs =>
+        obtain ⟨rfl, rfl⟩ := List.cons.inj split
+        have tail : delivered reads view keep (past ++ [e]) (xs ++ right) =
+            (xs ++ right).filter reads := by
+          cases test : reads e <;> simpa [delivered, live, test] using eq
+        simpa using (ih (past ++ [e])).mp tail xs right rfl future
+    · intro safe
+      by_cases live : keep (view past) = true
+      · have tail := (ih (past ++ [e])).mpr (by
+          intro left right split future
+          simpa using safe (e :: left) right (by simp [split]) future)
+        simp [delivered, live, tail, List.filter_cons]
+      · rw [delivered, ite_eq_right live]
+        cases h : (e :: rest).filter reads with
+        | nil => rfl
+        | cons x xs =>
+          exact False.elim (live (by simpa using safe [] _ rfl (by simp [h])))
+
+/-- A visible history forces retention exactly when some indistinguishable
+    prefix admits a future read. The policy sees only `view`, even if callback
+    order and suppression affect which extensions are feasible. -/
+theorem retention_iff (runs : List E → Prop) :
+    (∀ events, runs events →
+      delivered reads view keep [] events = events.filter reads) ↔
+    (∀ v, (∃ p q, runs (p ++ q) ∧ view p = v ∧ q.filter reads ≠ []) →
+      keep v = true) := by
+  constructor
+  · rintro ok _ ⟨p, q, run, rfl, future⟩
+    simpa using (trace_iff reads view keep [] _).mp (ok _ run) p q rfl future
+  · intro safe events run
+    apply (trace_iff reads view keep [] events).mpr
+    rintro p q rfl future
+    exact safe _ ⟨p, q, run, rfl, future⟩
+
+end Delivery
+
+namespace Registration
+
+variable {N K : Type} [DecidableEq K] (key : N → K) (asks : N → Bool)
+
+/-- Count registrations of one action. The graph walker visits only the
+    first occurrence of each key, whether or not it asks for the action. -/
+def count (seen : List K) : List N → Nat
+  | [] => 0
+  | x :: xs =>
+    if key x ∈ seen then count seen xs
+    else (if asks x then 1 else 0) + count (key x :: seen) xs
+
+def Once : Prop :=
+  ∀ xs, count key asks [] xs = if xs.any asks then 1 else 0
+
+/-- A nonempty request set must be a single whole key class. Failure
+    always has a witness with two visits, including late registrations. -/
+theorem once_iff : Once key asks ↔
+    ∀ x y, asks y = true → (key x = key y ↔ asks x = true) := by
+  constructor
+  · intro ok x y hy
+    have pair := ok [x, y]
+    by_cases same : key x = key y <;> cases hx : asks x <;>
+      simp_all [count, eq_comm (a := key y)]
+  · intro exactKey xs
+    have visit (seen : List K) (ys : List N) :
+        count key asks seen ys =
+          if ys.any (fun y => asks y && decide (key y ∉ seen)) then 1 else 0 := by
+      induction ys generalizing seen with
+      | nil => simp [count]
+      | cons x ys ih =>
+        by_cases old : key x ∈ seen
+        · simp [count, old, ih]
+        cases hx : asks x with
+        | true =>
+          have done : ys.any (fun y => asks y && decide (key y ∉ key x :: seen)) = false := by
+            apply List.any_eq_false.mpr
+            intro y _
+            cases hy : asks y with
+            | false => simp
+            | true => simp [(exactKey x y hy).mpr hx]
+          rw [count, ite_eq_right old, ih, done]
+          simp [hx, old]
+        | false =>
+          have unchanged : (fun y => asks y && decide (key y ∉ key x :: seen)) =
+              (fun y => asks y && decide (key y ∉ seen)) := by
+            funext y
+            cases hy : asks y with
+            | false => simp
+            | true =>
+              have diff : key y ≠ key x := fun same =>
+                Bool.false_ne_true (hx.symm.trans ((exactKey x y hy).mp same.symm))
+              simp [diff]
+          rw [count, ite_eq_right old, ih, unchanged]
+          simp [hx]
+    simpa using visit [] xs
+
+/-- Overlap without equality precludes any common first-visit key.
+    A reader and publisher both need binding. Only the publisher needs
+    cleanup. Their visits must expose the two actions separately. -/
+theorem overlap {bind cleanup : N → Bool} {reader publisher : N}
+    (r : bind reader = true) (p : bind publisher = true)
+    (skip : cleanup reader = false) (install : cleanup publisher = true) :
+    ¬ (Once key bind ∧ Once key cleanup) := by
+  rintro ⟨b, c⟩
+  have same := ((once_iff key bind).mp b reader publisher p).mpr r
+  have both := ((once_iff key cleanup).mp c reader publisher install).mp same
+  simp [skip] at both
+
+end Registration
+
+namespace Accept
+
+variable {C : Type} [DecidableEq C]
+
+inductive Event (C : Type) where
+  | visit (c : C)
+  | retire (c : C)
+
+/-- Histories are newest first. The full set remembers every unretired visit. -/
+def seen (c : C) : List (Event C) → Bool
+  | [] => false
+  | .visit d :: xs => if d = c then true else seen c xs
+  | .retire d :: xs => if d = c then false else seen c xs
+
+/-- The most recent visit, ignoring retirements. -/
+def latest : List (Event C) → Option C
+  | [] => none
+  | .visit c :: _ => some c
+  | .retire _ :: xs => latest xs
+
+/-- One optional descriptor. A retirement never restores an older visit. -/
+def saved : List (Event C) → Option C
+  | [] => none
+  | .visit c :: _ => some c
+  | .retire c :: xs => if saved xs = some c then none else saved xs
+
+private theorem saved_iff (xs : List (Event C)) (c : C) :
+    saved xs = some c ↔ seen c xs = true ∧ latest xs = some c := by
+  induction xs with
+  | nil => simp [saved, seen]
+  | cons e xs ih =>
+    cases e with
+    | visit d => by_cases h : d = c <;> simp [saved, seen, latest, h]
+    | retire d =>
+      by_cases h : d = c
+      · subst d
+        simp [saved, seen]
+      · by_cases hd : saved xs = some d
+        · simp [saved, seen, latest, h, hd, ← ih]
+        · simp [saved, seen, latest, hd, h, ih]
+
+/-- One answer per visit, in delivery order. True means start. -/
+def starts (known : C → List (Event C) → Bool) (past : List (Event C)) :
+    List (Event C) → List Bool
+  | [] => []
+  | .visit c :: xs => (!known c past) :: starts known (.visit c :: past) xs
+  | .retire c :: xs => starts known (.retire c :: past) xs
+
+/-- Every repeat belongs to the same uninterrupted block of visits.
+    Other descriptors may retire inside a block. -/
+def Grouped (past : List (Event C)) : List (Event C) → Prop
+  | [] => True
+  | .visit c :: xs => (seen c past = true → latest past = some c) ∧
+      Grouped (.visit c :: past) xs
+  | .retire c :: xs => Grouped (.retire c :: past) xs
+
+theorem exact_iff (past xs : List (Event C)) :
+    starts (fun c p => decide (saved p = some c)) past xs = starts seen past xs ↔
+      Grouped past xs := by
+  induction xs generalizing past with
+  | nil => simp [starts, Grouped]
+  | cons e xs ih =>
+    cases e with
+    | retire => exact ih _
+    | visit c =>
+      simp only [starts, Grouped, List.cons.injEq, ih]
+      cases h : seen c past <;> simp [saved_iff, h]
+
+/-- Already the empty history and singleton visits require a distinct
+    state for every optional descriptor. All one-visit extensions of
+    these histories are grouped. No assumption on longer runs is needed. -/
+theorem minimum {S : Type} (initial : S) (after : C → S) (start : S → C → Bool)
+    (fresh : ∀ c, start initial c = true)
+    (pair : ∀ c d, start (after c) d = decide (c ≠ d)) :
+    Function.Injective (fun k : Option C => k.elim initial after) := by
+  intro a b same
+  have test (c : C) := congrArg (fun s => start s c) same
+  cases a with
+  | none =>
+    cases b with
+    | none => rfl
+    | some d => simpa [fresh, pair] using test d
+  | some c =>
+    cases b with
+    | none => simpa [fresh, pair] using test c
+    | some d => simpa [pair] using test d
+
+variable {P S K : Type} [DecidableEq S] [DecidableEq K]
+
+/-- One initialization decision per delivered path of a single accept. -/
+def publications (key : P → S) (past : List P) : List P → List Bool
+  | [] => []
+  | p :: ps => decide (key p ∉ past.map key) :: publications key (p :: past) ps
+
+/-- After any two prefixes, equal futures require the same visited paths
+    and the same partition of the remaining paths. Suffixes of at most two visits already distinguish failures. -/
+theorem future_iff (a : P → S) (b : P → K) (xs ys : List P) :
+    (∀ ps, publications a xs ps = publications b ys ps) ↔
+      (∀ p, a p ∈ xs.map a ↔ b p ∈ ys.map b) ∧
+      (∀ p q, a p ∉ xs.map a → (a p = a q ↔ b p = b q)) := by
+  constructor
+  · intro h
+    have seenEq (p : P) : a p ∈ xs.map a ↔ b p ∈ ys.map b := by
+      simpa [publications, -List.mem_map] using h [p]
+    refine ⟨seenEq, ?_⟩
+    intro p q fresh
+    have fresh' := mt (seenEq p).mpr fresh
+    simpa [publications, fresh, fresh', seenEq q] using h [q, p]
+  · rintro ⟨visited, partition⟩ ps
+    induction ps generalizing xs ys with
+    | nil => rfl
+    | cons p ps ih =>
+      simp only [publications, List.cons.injEq]
+      refine ⟨by simp [visited p], ih _ _ ?_ ?_⟩
+      · intro q
+        by_cases h : a q ∈ xs.map a
+        · simp [h, (visited q).mp h]
+        · simp [partition q p h, visited q]
+      · intro q r h
+        exact partition q r fun old => h (by simp [old])
+
+theorem sharing_iff (store : P → S) (cell : P → K) :
+    (∀ ps, publications store [] ps = publications cell [] ps) ↔
+      ∀ p q, store p = store q ↔ cell p = cell q := by
+  simp [future_iff]
+
+theorem same_future_iff (key : P → S) (xs ys : List P) :
+    (∀ ps, publications key xs ps = publications key ys ps) ↔
+      ∀ p, key p ∈ xs.map key ↔ key p ∈ ys.map key := by
+  simp [future_iff]
+
+end Accept
+
 /-- The span at the action is the last block. Each link points to the
     end of the parent path. Continuing a block extends only its endpoint. -/
 inductive GuardPath {G : Type} : List (List G) → List G → Nat → Prop
@@ -366,6 +906,29 @@ theorem minimum_shared {G : Type} (shared : List G) (tips : List (List G))
     rw [size, cut, List.length_append, hk, Nat.succ_sub_one, Nat.succ_mul]
     omega
 
+/-- After yielding to a constructor, a builder sees only a saved value
+    and a later read. It can implement every interpretation of the pending
+    wrappers exactly when these observations distinguish their words. -/
+theorem constructor_snapshot_iff {A K B W : Type} (pending : A → List W)
+    (save : A → K) (see : A → B → Prop) :
+    (∀ (H : Type) (m : Type → Type) [Monad m] [LawfulMonad m] (wrap : W → H → m H),
+      ∃ build : K → B → H → m H, ∀ a b, see a b → ∀ h,
+        build (save a) b h = (pending a).foldrM wrap h) ↔
+    (∀ a a' b, save a = save a' → see a b → see a' b → pending a = pending a') := by
+  constructor
+  · intro all a a' b same left right
+    obtain ⟨build, correct⟩ := all (List W) Id (fun w ws => pure (w :: ws))
+    have recover (x : A) (seen : see x b) : (build (save x) b []).run = pending x := by
+      simpa using congrArg Id.run (correct x b seen [])
+    rw [← recover a left, ← recover a' right, same]
+  · intro unique H m _ _ wrap
+    classical
+    refine ⟨fun k b h => if p : ∃ x, save x = k ∧ see x b then
+      (pending p.choose).foldrM wrap h else pure h, ?_⟩
+    intro a b seen h
+    have p : ∃ x, save x = save a ∧ see x b := ⟨a, rfl, seen⟩
+    simp only [dite_eq_left p, unique _ _ b p.choose_spec.1 p.choose_spec.2 seen]
+
 /-- A head identifies its root-to-group declarations. Head zero is empty.
     Other groups may be planned between any two nodes on the branch. -/
 inductive Constructors {W : Type} : List (Nat × List W) → Nat → List W → Prop
@@ -616,6 +1179,170 @@ theorem placement_iff {required available : List Nat}
       exact (List.mem_erase_of_ne ne).mpr (covered (List.mem_cons_of_mem _ hy))
     · rw [List.length_erase_of_mem found, ← size, List.length_cons, Nat.add_sub_cancel]
 
+/-- A field of the resolved, zero-based action slot. -/
+def slotField (s w i : Nat) := (i >>> s) &&& (2^w - 1)
+
+/-- Compare each slot only with its own endpoint's representative.
+    If the field reaches k values, these comparisons also rule out
+    collisions between different endpoints and out-of-range keys. -/
+theorem guard_projection_iff {n k : Nat} (endpoint : Fin n → Fin k)
+    (pick : Fin k → Fin n) (used : ∀ e, endpoint (pick e) = e)
+    (s w : Nat) (fits : k ≤ 2^w) :
+    let key := fun i : Fin n => slotField s w i.val
+    ((∀ i, key i < k) ∧ ∀ i j, endpoint i = endpoint j ↔ key i = key j) ↔
+      (k - 1 ≤ (n - 1) >>> s ∧ ∀ i, key i = key (pick (endpoint i))) := by
+  intro key
+  let labels := (List.finRange k).map (fun e => key (pick e))
+  have size : labels.length = k := by simp [labels]
+  constructor
+  · rintro ⟨_, same⟩
+    refine ⟨?_, fun i => (same _ _).mp (used _).symm⟩
+    have unique : labels.Nodup := by
+      apply List.pairwise_map.mpr
+      apply (List.nodup_finRange k).imp
+      intro i j ne eq
+      exact ne (by simpa only [used] using (same _ _).mpr eq)
+    have sub : labels ⊆ List.range (((n - 1) >>> s) + 1) := by
+      intro x hx
+      obtain ⟨e, _, rfl⟩ := List.mem_map.mp hx
+      apply List.mem_range.mpr
+      simp only [key, slotField, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+      exact Nat.lt_succ_of_le (Nat.le_trans (Nat.mod_le _ _)
+        (Nat.div_le_div_right (by have := (pick e).isLt; omega)))
+    have h := unique.length_le_of_subset sub
+    rw [size, List.length_range] at h
+    exact Nat.sub_le_iff_le_add.mpr h
+  · rintro ⟨enough, stable⟩
+    have covers : List.range k ⊆ labels := by
+      intro j hj
+      have lt := List.mem_range.mp hj
+      have le : j * 2^s ≤ n - 1 := by
+        rw [Nat.shiftRight_eq_div_pow] at enough
+        exact (Nat.le_div_iff_mul_le (Nat.pow_pos (by decide))).mp (by omega)
+      have := (pick ⟨j, lt⟩).isLt
+      let i : Fin n := ⟨j * 2^s, by omega⟩
+      refine List.mem_map.mpr ⟨endpoint i, List.mem_finRange _, (stable i).symm.trans ?_⟩
+      change slotField s w (j * 2^s) = j
+      rw [slotField, Nat.shiftRight_eq_div_pow, Nat.and_two_pow_sub_one_eq_mod,
+        Nat.mul_div_cancel _ (Nat.pow_pos (by decide)), Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le lt fits)]
+    have perm := (placement_iff List.nodup_range covers).mp (by simp [size])
+    have read (e : Fin k) : labels[e.val]'(by simp [size]) = key (pick e) := by
+      simp [labels]
+    constructor
+    · intro i
+      apply List.mem_range.mp
+      rw [perm.mem_iff, stable i]
+      exact List.mem_map.mpr ⟨endpoint i, List.mem_finRange _, rfl⟩
+    · intro i j
+      rw [stable i, stable j, ← read, ← read, (perm.nodup List.nodup_range).getElem_inj]
+      exact Fin.ext_iff
+
+/-- The shift is forced. Bit s agrees within every endpoint, and
+    each lower bit separates two slots of the same endpoint. -/
+theorem guard_shift_forced {n k : Nat} (endpoint : Fin n → Fin k)
+    (s w : Nat) (width : 0 < w) (room : 2^s < n)
+    (same : ∀ i j, endpoint i = endpoint j ↔ slotField s w i.val = slotField s w j.val) :
+    (∀ i j, endpoint i = endpoint j → i.val.testBit s = j.val.testBit s) ∧
+    ∀ b < s, ∃ i j, endpoint i = endpoint j ∧ i.val.testBit b ≠ j.val.testBit b := by
+  constructor
+  · intro i j eq
+    have h := congrArg (fun x : Nat => x.testBit 0) ((same i j).mp eq)
+    simpa [slotField, Nat.testBit_two_pow_sub_one, width] using h
+  · intro b lt
+    have low : 2^b < 2^s := Nat.pow_lt_pow_right (by decide) lt
+    refine ⟨⟨0, Nat.lt_trans (Nat.pow_pos (by decide)) room⟩,
+      ⟨2^b, Nat.lt_trans low room⟩, (same _ _).mpr ?_, ?_⟩
+    · simp [slotField, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt low]
+    · simp [Nat.testBit_two_pow_self]
+
+private theorem row_lengths {G : Type} (w : Nat) (rows : List (List G))
+    (bounded : ∀ r ∈ rows, r.length ≤ w) :
+    rows.flatten.length ≤ rows.length * w ∧
+    (rows.flatten.length = rows.length * w ↔ ∀ r ∈ rows, r.length = w) := by
+  induction rows with
+  | nil => simp
+  | cons r rs ih =>
+    have h := bounded r List.mem_cons_self
+    obtain ⟨le, eq⟩ := ih (fun x hx => bounded x (List.mem_cons_of_mem _ hx))
+    rw [List.flatten_cons, List.length_append, List.length_cons, Nat.succ_mul,
+      List.forall_mem_cons, ← eq]
+    omega
+
+/-- Give each local declaration a distinct number. An occurrence serves at
+    least one action. The quotient reaches the width bound exactly when
+    there is neither sharing between rows nor padding within a row. -/
+theorem guard_rows_iff {cells : List Nat} {rows : List (List Nat)} {w : Nat}
+    (live : 0 < rows.length) (distinct : cells.Nodup) (used : cells ⊆ rows.flatten)
+    (bounded : ∀ r ∈ rows, r.length ≤ w) :
+    cells.length / rows.length = w ↔
+      cells.Perm rows.flatten ∧ ∀ r ∈ rows, r.length = w := by
+  have lo := distinct.length_le_of_subset used
+  obtain ⟨hi, exactRows⟩ := row_lengths w rows bounded
+  rw [← placement_iff distinct used, ← exactRows]
+  constructor
+  · intro h
+    have full := (Nat.le_div_iff_mul_le live).mp (Nat.le_of_eq h.symm)
+    rw [Nat.mul_comm w] at full
+    omega
+  · rintro ⟨a, b⟩
+    rw [a, b, Nat.mul_div_cancel_left _ live]
+
+/-- Paths list declaration identities from the leaf up. A slot can
+    store a trailing row without copying a guard used by another slot. -/
+def PrivateRows {A G : Type} (path : A → List G) (width : Nat) : Prop :=
+  ∀ a i, i < width → ∃ g, (path a)[i]? = some g ∧ ∀ b, g ∈ path b → a = b
+
+/-- Suppose a cut leaves two actions with the same prefix. Any shorter
+    row forces the prefix decoder to distinguish every action. A longer
+    row would duplicate a declaration or exceed the end of a path. -/
+theorem guard_cut_iff {A G : Type} {path : A → List G} {w : Nat}
+    (rows : PrivateRows path w)
+    (shared : ¬ Function.Injective (fun a => (path a).drop w)) (b : Nat) :
+    (PrivateRows path b ↔ b ≤ w) ∧
+    (Function.Injective (fun a => (path a).drop b) ↔ b < w) := by
+  have shorter {i j} (fits : PrivateRows path j) (lt : i < j) :
+      Function.Injective (fun a => (path a).drop i) := by
+    intro a a' eq
+    obtain ⟨g, here, only⟩ := fits a i lt
+    apply only
+    apply List.mem_of_getElem? (i := i)
+    change (path a).drop i = (path a').drop i at eq
+    rw [← List.head?_drop, ← eq, List.head?_drop, here]
+  constructor
+  · exact ⟨fun fits => Nat.le_of_not_lt (fun lt => shared (shorter fits lt)),
+      fun le a i lt => rows a i (Nat.lt_of_lt_of_le lt le)⟩
+  · refine ⟨fun inj => ?_, shorter rows⟩
+    refine Nat.lt_of_not_ge fun ge => ?_
+    apply shared
+    intro a a' eq
+    apply inj
+    have same := congrArg (List.drop (b - w)) eq
+    simpa only [List.drop_drop, Nat.add_sub_of_le ge] using same
+
+/-- The logical prefix can include indexed checks stored after all rows.
+    Only the physical base and preceding rows determine this slot's offset.
+    Reading the row preserves effects through the first refusal. -/
+theorem guard_row_read {G : Type} {m : Type → Type} [Monad m] [LawfulMonad m]
+    (check : G → m Bool) (base shared : List G) (before path : List (List G))
+    (after : List G) {w : Nat} (full : ∀ r ∈ before, r.length = w)
+    (size : path.flatten.length = w) :
+    let row := path.reverse.foldl (fun rest group => group ++ rest) []
+    let guards := (base ++ before.flatten) ++ (row ++ after)
+    (do if ← shared.allM check then
+          ((guards.drop (base.length + before.length * w)).take w).allM check
+        else pure false) = (shared :: path).allM (fun gs => gs.allM check) := by
+  have placed : ∀ blocks : List (List G),
+      blocks.reverse.foldl (fun rest group => group ++ rest) [] = blocks.flatten := by
+    intro blocks
+    rw [List.foldl_reverse]
+    induction blocks with
+    | nil => rfl
+    | cons _ _ ih => rw [List.foldr_cons, List.flatten_cons, ih]
+  have len := (row_lengths w before (fun r h => Nat.le_of_eq (full r h))).2.mpr full
+  dsimp only
+  rw [placed, ← len, ← size, ← List.length_append, List.drop_left, List.take_left,
+    ← flatten_guards, List.flatten_cons, check_append]
+
 /-- List the action of each distinct code once, by whether it addresses a
     slot directly or stores a target. With one slot per action the lower
     bound is attained exactly when every target has a direct name. Then
@@ -688,6 +1415,100 @@ theorem path_ranks_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
     intro a
     rw [covered (i+1) h, covered i (Nat.le_of_lt h), List.take_succ_eq_append_getElem h]
     simp only [List.mem_append, List.mem_singleton, or_assoc]
+
+/-- Sorted paths can address the final slots by position alone exactly
+    when the initial aliases agree with the end of the numeric slots.
+    The prefix consumes the entire alias count, forcing every later
+    path to open a slot. -/
+theorem path_suffix_iff (paths : List Nat) (base : Nat) (redirect : Nat → Bool)
+    (count : Nat → Nat) (empty : count 0 = 0)
+    (pop : ∀ i, i < paths.length → count (i + 1) = count i + (redirect i).toNat)
+    (rank : ∀ i (h : i < paths.length), if redirect i then paths[i] < base + (i - count i)
+      else paths[i] = base + (i - count i)) :
+    let extra := count paths.length
+    (∀ i (h : i < paths.length), paths[i] + extra = base + i) ↔
+    (extra ≤ base ∧ ∀ i (h : i < paths.length), i < extra → paths[i] = base - extra + i) := by
+  intro extra
+  constructor
+  · intro all
+    have fits : extra ≤ base := by
+      by_cases h : 0 < paths.length
+      · have := all 0 h
+        omega
+      · simp [extra, Nat.eq_zero_of_not_pos h, empty]
+    exact ⟨fits, fun i h _ => by have := all i h; omega⟩
+  rintro ⟨fits, early⟩
+  have bound (i j) (le : i ≤ j) (hj : j ≤ paths.length) : count i ≤ count j := by
+    induction le with
+    | refl => exact Nat.le_refl _
+    | @step j _ ih =>
+      rw [pop j hj]
+      exact Nat.le_trans (ih (by omega)) (Nat.le_add_right _ _)
+  have used (i) (h : i ≤ paths.length) : min i extra ≤ count i := by
+    induction i with
+    | zero => simp
+    | succ i ih =>
+      have := ih (Nat.le_of_lt h)
+      rw [pop i h]
+      by_cases lt : i < extra
+      · have pos := early i h lt
+        have step := rank i h
+        cases bit : redirect i <;> simp [bit] at step ⊢ <;> omega
+      · omega
+  intro i h
+  by_cases lt : i < extra
+  · have := early i h lt
+    omega
+  have prior := used i (Nat.le_of_lt h)
+  have limit : count (i + 1) ≤ extra := bound _ _ h (Nat.le_refl _)
+  rw [pop i h] at limit
+  have step := rank i h
+  cases bit : redirect i <;> simp [bit] at step limit <;> omega
+
+/-- Keep slots lo through hi and count from the nearest stored position.
+    This recovers every slot exactly when both endpoints of each
+    non-unit step are stored. Thus the first and last such steps force
+    the least interval. With no such steps one position suffices. -/
+theorem path_window_iff (slot : Nat → Nat) {n lo hi : Nat} (ordered : lo ≤ hi) (bound : hi < n) :
+    (∀ i, i < n → let k := min (max i lo) hi
+                  slot i + k = slot k + i) ↔
+    ∀ i, i + 1 < n → slot (i + 1) ≠ slot i + 1 → lo ≤ i ∧ i < hi := by
+  constructor
+  · intro read i h gap
+    have left := read i (by omega)
+    have right := read (i + 1) h
+    by_cases inside : lo ≤ i ∧ i < hi
+    · exact inside
+    have same : min (max (i + 1) lo) hi = min (max i lo) hi := by omega
+    dsimp only at left right
+    rw [same] at right
+    omega
+  intro cover i h
+  have run (a b : Nat) (ab : a ≤ b) (hb : b < n) (outside : b ≤ lo ∨ hi ≤ a) :
+      slot b + a = slot a + b := by
+    induction ab with
+    | refl => rfl
+    | @step b ab ih =>
+      have prev := ih (by omega) (by omega)
+      have next : slot (b + 1) = slot b + 1 := by
+        by_cases step : slot (b + 1) = slot b + 1
+        · exact step
+        obtain ⟨left, right⟩ := cover b hb step
+        rcases outside with early | late
+        · exact absurd early (Nat.not_lt_of_ge left)
+        · exact absurd right (Nat.not_lt_of_ge (Nat.le_trans late ab))
+      change slot (b + 1) + a = _
+      rw [next]
+      omega
+  dsimp only
+  rcases Nat.le_total i lo with before | rest
+  · rw [Nat.max_eq_right before, Nat.min_eq_left ordered]
+    exact (run i lo before (by omega) (by omega)).symm
+  rw [Nat.max_eq_left rest]
+  rcases Nat.le_total i hi with inside | after
+  · rw [Nat.min_eq_left inside]
+  rw [Nat.min_eq_right after]
+  exact run hi i after h (by omega)
 
 /-- A fork splits off the first child's subtree. The owner stays with
     its remaining children. A leaf counts the owner alone. -/

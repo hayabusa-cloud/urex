@@ -58,7 +58,6 @@ func callbackSource(decls map[string]ast.Node) (string, error) {
 		{"*ByteStream.deliver", "InputChunk", "generation", "b.generation", "generation active", "0", "0"},
 		{"InputChunk.Retain", "InputLoan", "charge", "charge", "charge",
 			"Reservation{ledger: charge.ledger, slot: charge.slot}", "{charge with generation := 0}"},
-		{"*Framed.inputBuffer", "inputBinding", "offset", "b.end", "endOf", "0", "0"},
 	} {
 		fn, ok := decls[site.method].(*ast.FuncDecl)
 		if !ok {
@@ -73,21 +72,6 @@ func callbackSource(decls map[string]ast.Node) (string, error) {
 			return "", err
 		}
 		operands = append(operands, v)
-	}
-	input := decls["*Framed.inputBuffer"].(*ast.FuncDecl)
-	for _, site := range []struct{ array, low, term string }{
-		{"b.data", "b.end", "endOf"},
-		{"c.inputs[c.receiving.block].data", "c.receiving.offset", "binding.offset"},
-	} {
-		slice, err := receiveSite(input, func(s *ast.SliceExpr) bool { return syntax(s.X) == site.array })
-		if err != nil || slice.Low == nil || slice.High != nil || slice.Max != nil {
-			return "", fmt.Errorf("missing writable suffix of %s", site.array)
-		}
-		low, err := callbackOperand(&slice.Low, site.low, site.term, "0", "0")
-		if err != nil {
-			return "", err
-		}
-		operands = append(operands, low)
 	}
 	stop, ok := decls["*Runtime.isStopping"].(*ast.FuncDecl)
 	shutdown, found := decls["*Runtime.Shutdown"].(*ast.FuncDecl)

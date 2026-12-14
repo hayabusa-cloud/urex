@@ -95,42 +95,42 @@ func (m *ServeMux) HandleAny(h any) {
 // --- Dispatch methods (Handler interface) ---
 
 func (m *ServeMux) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	admission := connAdmission(m.rt, conn)
-	for _, fn := range m.onAccept {
-		fn(ctx, conn, listener)
-		if !connDispatchContinues(m.rt, conn, admission) {
+	admission := startFanout(m.rt, conn, len(m.onAccept))
+	for i, fn := range m.onAccept {
+		if !admission.allows(i) {
 			return
 		}
+		fn(ctx, conn, listener)
 	}
 }
 
 func (m *ServeMux) HandleConnect(ctx context.Context, conn Conn) {
-	admission := connAdmission(m.rt, conn)
-	for _, fn := range m.onConnect {
-		fn(ctx, conn)
-		if !connDispatchContinues(m.rt, conn, admission) {
+	admission := startFanout(m.rt, conn, len(m.onConnect))
+	for i, fn := range m.onConnect {
+		if !admission.allows(i) {
 			return
 		}
+		fn(ctx, conn)
 	}
 }
 
 func (m *ServeMux) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(m.rt, conn)
-	for _, fn := range m.onData {
-		fn(ctx, conn, data)
-		if !connDispatchContinues(m.rt, conn, admission) {
+	admission := startFanout(m.rt, conn, len(m.onData))
+	for i, fn := range m.onData {
+		if !admission.allows(i) {
 			return
 		}
+		fn(ctx, conn, data)
 	}
 }
 
 func (m *ServeMux) HandleWritten(ctx context.Context, conn Conn, n int) {
-	admission := connAdmission(m.rt, conn)
-	for _, fn := range m.onWritten {
-		fn(ctx, conn, n)
-		if !connDispatchContinues(m.rt, conn, admission) {
+	admission := startFanout(m.rt, conn, len(m.onWritten))
+	for i, fn := range m.onWritten {
+		if !admission.allows(i) {
 			return
 		}
+		fn(ctx, conn, n)
 	}
 }
 

@@ -28,12 +28,21 @@ func TestLifetimeCancellationCorrespondence(t *testing.T) {
 				r := f.runtime
 				const target, cancel = takt.Token(1001), takt.Token(1002)
 				r.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4)
-				r.reading = map[Conn]struct{}{7: {}}
-				r.closing = map[Conn]struct{}{7: {}}
+				r.sends[7].receiving = inputInFlight
+				r.closing = make(map[Conn]struct{})
 				r.rememberRoute(target, runtimeRouteRecv, 7)
 				route, _ := r.routes.Load(target)
-				p.state.stop(e)
-				f.stop(&f.conns[e.slot])
+				if !r.beginClose(7) {
+					t.Fatal("failed to close the reading admission")
+				}
+				checkReading := func(want bool) {
+					t.Helper()
+					w := r.snapshotWorld()
+					if hasConn(w.ReadingConns, 7) != want || !RuntimeWorldValid(w) {
+						t.Fatalf("want reading=%t, got world %+v", want, w)
+					}
+				}
+				checkReading(true)
 				before := p.Stats()
 				r.cancelStarter = func(takt.Token) (takt.Token, error) { return 0, ErrWouldBlock }
 				if submitted, err := r.requestCancel(target, route); submitted || err != ErrWouldBlock || r.routes.Len() != 1 || p.Stats() != before {
@@ -60,6 +69,7 @@ func TestLifetimeCancellationCorrespondence(t *testing.T) {
 					r.handleExtCQE(context.Background(), tokenExtCQE(tok, res, 0))
 				}
 				completion(first)
+				checkReading(cancelFirst)
 				if advanced, err := r.progressConnClose(context.Background(), 7); advanced || err != nil {
 					t.Fatalf("waiting for second CQE: close progress = %t, err = %v", advanced, err)
 				}
@@ -67,6 +77,7 @@ func TestLifetimeCancellationCorrespondence(t *testing.T) {
 					t.Fatal("first CQE released the other request or its storage")
 				}
 				completion(second)
+				checkReading(false)
 				if closed == 0 {
 					if advanced, err := r.progressConnClose(context.Background(), 7); !advanced || err != nil {
 						t.Fatalf("retiring after second CQE: close progress = %t, err = %v", advanced, err)
@@ -165,7 +176,7 @@ func TestLifetimeIndependentObligationOrders(t *testing.T) {
 					}
 					const target, cancel = takt.Token(1001), takt.Token(1002)
 					r.routes = newBoundedTokenRouteTable[runtimeCompletionRoute](4)
-					r.reading = map[Conn]struct{}{7: {}}
+					r.sends[7].receiving = inputInFlight
 					r.closing = map[Conn]struct{}{7: {}}
 					r.rememberRoute(target, runtimeRouteRecv, 7)
 					route, _ := r.routes.Load(target)

@@ -24,7 +24,7 @@ func runtimeWithFinalizedRead(finalized chan<- struct{}) *Runtime {
 		handler:  NoopHandler{},
 		connBufs: map[Conn][]byte{-1: backing[:]},
 		closing:  make(map[Conn]struct{}),
-		reading:  map[Conn]struct{}{-1: {}},
+		sends:    map[Conn]*connSendState{-1: {receiving: inputInFlight}},
 		cancelStarter: func(takt.Token) (takt.Token, error) {
 			return 124, nil
 		},

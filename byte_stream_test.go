@@ -62,7 +62,7 @@ func streamPolicyFixture(t *testing.T, o urex.ByteStreamOptions, h urex.Handler)
 }
 
 func TestByteStreamQuietReadCapacity(t *testing.T) {
-	for _, capacity := range []int{3, 4, 5} {
+	for _, capacity := range []int{2, 3, 4, 5} {
 		t.Run(strconv.Itoa(capacity)+"-contexts", func(t *testing.T) {
 			var peers [4]net.Conn
 			var endpoints []urex.Endpoint
@@ -124,10 +124,10 @@ func TestByteStreamQuietReadCapacity(t *testing.T) {
 			}
 			held = held[free:]
 
-			poll := func(want error) {
+			poll := func() {
 				t.Helper()
-				if err := rt.Poll(); err != want {
-					t.Fatalf("Poll = %v, want %v", err, want)
+				if err := rt.Poll(); err != nil {
+					t.Fatal(err)
 				}
 			}
 			check := func(r urex.Receipt, want urex.SendResult) {
@@ -137,36 +137,41 @@ func TestByteStreamQuietReadCapacity(t *testing.T) {
 				}
 			}
 			one := urex.SendResult{Done: true, Released: true, Written: 1}
-			poll(nil)
-			// Reap all opening SENDs together on the empty record's visit.
-			waitForQueuedCQEs(t, ring, min(free, 2))
-			poll(nil)
+			poll()
+			// The sweep resumes at the first waiting read. The reserve
+			// serves one writer. A second needs an ordinary context left
+			// after the quiet reads have taken their turns.
+			firstBatch := 1
+			if capacity > len(peers) {
+				firstBatch++
+			}
+			waitForQueuedCQEs(t, ring, firstBatch)
+			poll()
 			check(first, one)
 			check(empty, urex.SendResult{Done: true, Released: true})
 			check(tail, urex.SendResult{})
-			if capacity == 3 {
+			if firstBatch == 1 {
 				// The second peer posted its SEND on the empty record's visit.
 				check(other, urex.SendResult{})
 				waitForQueuedCQEs(t, ring, 1)
-			}
-			if capacity == 4 {
-				// Both free contexts went to quiet reads. Another owner turn
-				// leaves the byte queued until a reader gives up its context.
-				poll(urex.ErrWouldBlock)
-				poll(urex.ErrWouldBlock)
-				check(tail, urex.SendResult{})
-				if err := peers[3].(*net.TCPConn).CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
 			} else {
-				poll(nil)
+				check(other, one)
 			}
+			// Even if all four reads are now pending, the tail can post
+			// without any peer writing or half-closing its input.
+			poll()
 			check(other, one)
 			pollLifetimeUntil(t, rt, func() bool {
 				result, _ := tail.Observe()
 				return result.Released
 			})
 			check(tail, one)
+			if capacity <= len(peers) {
+				if spare := ring.ExtSQE(); spare != nil {
+					ring.PutExtSQE(spare)
+					t.Fatal("expected quiet reads to hold the entire ordinary pool")
+				}
+			}
 			for _, r := range []urex.Receipt{first, empty, tail, other} {
 				if err := r.Return(); err != nil {
 					t.Fatal(err)

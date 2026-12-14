@@ -2,6 +2,10 @@
 
 `urex` middleware is an ordered host endomorphism algebra over runtime event handlers. Its affine, no-escape subset admits a shallow-handler correspondence only when every zero-call branch supplies a terminal continuation-discharge proof.
 
+## Construction
+
+`Apply(h, a, b)` evaluates `b(h)` before `a` wraps the result. The constructor values are fixed before the first call. `Chain` takes those values at declaration and repeats construction for each installation. State captured by a constructor or predicate stays live. This rule concerns serial setup. Event delegation and discharge have separate obligations.
+
 ## Carrier
 
 ```text
@@ -51,6 +55,14 @@ multi_call_source_projection requires
 
 Both framing middlewares may emit several downstream data events from one raw data event. They are valid host middleware, but the exported behavior does not by itself establish source shallow-handler correspondence.
 
+## Effect write delivery
+
+The runtime offers one completed logical send to the whole callback graph. For a connection-scoped effect, project that delivery onto ordered opportunities to resolve the original wait. A matching visit claims the receipt before evaluating the guard. Disconnect can also retire the wait. A branch that passes it over leaves it available to later branches. Root return discharges a remaining wait without resuming it.
+
+[Written.exactly_one](../../proofs/Urex/SendReport.lean) counts one resolution across all visits and the final discharge. `same_future_iff` identifies the two distinguishable histories for a fixed receipt. Even with no visits left, a pending receipt and a spent one need different decisions. `cut_iff` permits ignoring later paths on a given branch observation exactly when every feasible history with that observation has already resolved the wait or has no subsequent match. An arbitrary fan-out can append a matching path after any number of misses.
+
+The proof concerns the projected decisions. In [Go](../../runtime.go) the completed record supplies the owner, receipt and byte count before its storage can be reused. The [handler](../../effhandler.go) claims that result only during the synchronous callback for its connection. Discarding the original wait must preserve any successor installed by a callback. [Delivery tests](../../effhandler_internal_test.go)
+
 ## Lobby placement
 
 [`RequireEffects` and `PreferEffects`](../../lobby/policy.go) start with all their clauses on each evaluation. `kont.HandleExpr` drives the expression. The handler advances past a clause before forwarding the operation or returning its answer. If clauses run out, `kont` discards the continuation. This denies a requirement or contributes the maximum price to a preference. At each operation the continuation must be free of resource and session obligations.
@@ -61,13 +73,21 @@ For coherent replies, [`shallow_test_iff`](../../proofs/Urex/Placement.lean) cha
 
 The `cove.View` for `Policy.Cost` keeps the candidate fixed. A contribution below the ceiling passes the difference downstream. Reaching the ceiling ends that chain. [`limited_ranked`](../../proofs/Urex/Placement.lean) preserves the winner and saturated price. A first grant with no remaining competitor needs only its identity.
 
+## Guard order and connection lifetime
+
+At a fixed context snapshot, each registered guard has three outcomes. Refusal ends the path with its diagnostic. Approval after retirement ends it silently. Only approval on the original live admission permits the next guard or handler. Grouping preserves this order when the check includes the return to the runtime. A stand-alone `SearchGuarded` expression supplies the Boolean conjunction.
+
+[Handoff.least_observation](../../proofs/Urex/Room.lean) characterizes which successful returns require a lifetime observation. [TestGuardReturnStopsAtClose](../../handler_internal_test.go) compares separate layers, a rule list and an inherited guard path.
+
 ## Layer Invariants
 
 Keep outcome classification with `iox`, suspension with `kont`, contextual meaning with `cove` and submission and polling with the runner. A middleware wrapper borrows runtime data for one call. Bound any per-connection copies, require positive admission capacity, limit the delegated slice’s capacity to the message length, and expose runtime-aware children for binding.
 
 Classify the wrapper by how it uses `next`. The shallow correspondence requires at most one call, no escape and discharge of the continuation on each zero-call branch. A wrapper that invokes `next` more than once needs a separate proof that its authority can be duplicated.
 
-`ServeMux` and `CombineHandlers` are product/fan-out surfaces over handlers, not wrapper composition.
+`ServeMux` and `CombineHandlers` deliver an ordered list of callbacks. A live event authorizes the first callback. For accept, connect, data and written events, each further callback requires the original admission to remain live. On a serialized owner this takes one decision per gap, including across nested groups. [Fanout.minimum and Fanout.regroup](../../proofs/Urex/Room.lean) characterize the minimum and its composition. Runtime work following the event, such as receive rearming, has its own preconditions.
+
+Synchronous guards, code extraction and message delivery can borrow the send state once. At a callback return, retirement or a changed endpoint generation ends the borrow. This also governs closing after a diagnostic and publishing a buffered suffix. [Borrow.exists_iff and Borrow.alive_iff](../../proofs/Urex/Room.lean) characterize when a slot can answer these checks and when its liveness bit alone suffices. A retained suspension or receipt has its own identity checks across turns.
 
 When message and suffix bytes share backing storage, downstream delegation must satisfy `len(message_view) = cap(message_view)` so host writes during the call cannot alter undispatched input.
 
@@ -83,6 +103,7 @@ bind(h,r) -> lifetime_owner(h)=r
 beginClose(r,c,a)
   -> invoke_each_reachable_ConnFinalizer_once(c)
   -> optional_disconnect_delivery(c)
+  -> post_disconnect_cleanup(c)
   -> settle_inflight_targets(c)
   -> close_fd(c)
   -> permit_admission(c,b)
@@ -90,5 +111,15 @@ beginClose(r,c,a)
 retired_copied_state(c,a) cannot_contribute_to observations(c,b)
 finalize_copied_state != release_kernel_request_backing
 ```
+
+Let `D` remove the retired entry. Repeating `D` anywhere among callbacks preserves every finite trace's final state exactly when `D` is idempotent and each callback maps fixed points of `D` to fixed points. For a descriptor key, this means each callback must leave an absent entry absent. If callbacks can restore any value there, only the identity is safe as a later operation on that key. [Cleanup proofs](../../proofs/Urex/Room.lean)
+
+For a single accept, two histories give identical future initialization decisions iff they agree on visited paths and on which unvisited paths share a collection. A one- or two-visit suffix distinguishes any failure. [`Accept.future_iff` and `Accept.sharing_iff`](../../proofs/Urex/Room.lean) apply to arbitrary visit sequences. [Tracking](../../tracking.go) keys visits by collection at graph binding and keeps the decision local to each runtime. One installation retires the shared visit and membership. A handler may remove a row between visits, so row presence cannot recover the decision. [Shared paths and independent owners](../../runtime_bind_internal_test.go)
+
+An earlier `OnClose` observer can [publish a new participant](../../middleware_lifecycle_test.go) on the same descriptor. Registration transfers cleanup to the runtime. The built-in tracking, limit, idle and framing layers forward subsequent notifications without repeating the deletion. A constructor argument alone grants runtime access and leaves standalone cleanup in place.
+
+An entry can be removed after publication only when no possible continuation of the observed history still reads it. [`Delivery.retention_iff`](../../proofs/Urex/Room.lean) gives the exact condition for preserving all reads when removal is irreversible. At a wrapper return, an enclosing observer or a later branch can still read the entry. The runtime sees the end of the entire delivery. It registers the [shared map](../../connctx.go) once and removes the entry there. Each wrapper uses the entry published by the first delivered accept in that admission.
+
+The first visit to a typed pointer processes its registrations. For any one action, all visits requesting it must share a key and no other visit may have that key. A guard and a context wrapper share the binding of their explicit map. Only the wrapper requests cleanup. The graph therefore exposes two types at the map address, one for binding and one for retirement. [Registration proofs](../../proofs/Urex/Room.lean) · [Both registration orders](../../composition_ownership_test.go)
 
 `RuntimeBinder.BoundRuntime` exposes the owner before graph mutation; `BindRuntime` records it after validation. A bound instance is not reusable in another runtime after shutdown. Graph registration retains a typed-pointer set and a finalizer slice; no reflection or new allocation is added to data dispatch. Finalizers own only their state and preserve active callback borrows. Both framers participate. Other protocols still require their declared events: finalization does not synthesize accept, written, or tick delivery through `CodeDispatcher`.

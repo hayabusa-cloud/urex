@@ -11,6 +11,7 @@ package lobby
 import (
 	"errors"
 	"math"
+	"slices"
 	"unsafe"
 
 	"code.hybscloud.com/urex/lobby/internal/vacancy"
@@ -161,9 +162,10 @@ func New(sessions int, pools []Pool, eligible Eligible) (*Lobby, error) {
 	}))
 }
 
-// NewWithPolicy provisions all slots and installs each middleware once,
-// first outermost. Middleware functions must be non-nil. Without middleware
-// it behaves like New with a nil predicate.
+// NewWithPolicy provisions all slots before installing each middleware once,
+// first outermost. Constructors may reuse the input slices without changing
+// the configured pools or middleware order. Middleware functions must be
+// non-nil. Without middleware it behaves like New with a nil predicate.
 // The caller must provide enough memory for the configured capacities.
 func NewWithPolicy(sessions int, pools []Pool, middleware ...Middleware) (*Lobby, error) {
 	if sessions < 1 || sessions > math.MaxUint32 || len(pools) == 0 || len(pools) > math.MaxUint32 {
@@ -187,9 +189,6 @@ func NewWithPolicy(sessions int, pools []Pool, middleware ...Middleware) (*Lobby
 		nwords += p.Rooms * words
 	}
 	l := &Lobby{claims: make([]claim, sessions), pools: make([]pool, len(pools))}
-	for i := len(middleware) - 1; i >= 0; i-- {
-		l.policy = middleware[i](l.policy)
-	}
 	rooms, seats := make([]room, nrooms), make([]uint64, nwords)
 	for i, config := range pools {
 		p := &l.pools[i]
@@ -199,6 +198,15 @@ func NewWithPolicy(sessions int, pools []Pool, middleware ...Middleware) (*Lobby
 		p.seats, seats = seats[:m:m], seats[m:]
 		p.capacity, p.layout = uint32(config.Seats), vacancy.New(words)
 		p.first, p.root = 1, p.initial(0, n)
+	}
+	if len(middleware) > 0 {
+		last := len(middleware) - 1
+		outer := make([]Middleware, last)
+		copy(outer, middleware)
+		l.policy = middleware[last](Policy{})
+		for _, layer := range slices.Backward(outer) {
+			l.policy = layer(l.policy)
+		}
 	}
 	return l, nil
 }

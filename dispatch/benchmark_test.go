@@ -41,6 +41,34 @@ func BenchmarkBuild(b *testing.B) {
 	}
 }
 
+// Each action has a path. The first half also have codes. Exchange the
+// last two codes to break the correspondence at the end of the prefix.
+func BenchmarkBuildPaths(b *testing.B) {
+	for _, layout := range []string{"ordered", "swapped"} {
+		b.Run(layout, func(b *testing.B) {
+			r := program()
+			for i := range 1024 {
+				path := dispatch.Path("/match/" + strconv.Itoa(1000+i))
+				if i >= 512 {
+					r.Action(body, path)
+					continue
+				}
+				code := uint16(i)
+				if layout == "swapped" && i >= 510 {
+					code ^= 1
+				}
+				r.Action(body, path, dispatch.Code(code))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := r.Build(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // Hold action count, depth and constructor work fixed. Codes avoid path sorting.
 func BenchmarkBuildGroups(b *testing.B) {
 	const actions = 1024
@@ -96,8 +124,10 @@ func BenchmarkBuildDepth(b *testing.B) {
 	}
 }
 
-// Hold the group tree, actions and checks fixed. Only the declaration
-// sites change. Equal callbacks on different children remain distinct.
+var inheritanceSites = [...]string{"root", "split", "paired", "blocked", "swapped", "branches", "children"}
+
+// Keep the tree and checks fixed. Vary where checks are declared and,
+// for paired checks, how the two branches occupy the code space.
 func inheritedRoutes(site string) *routes {
 	r := dispatch.New[bool, int, int](dispatch.Limits{})
 	grant := cove.ExprAtom(func(granted bool) bool { return granted })
@@ -111,11 +141,12 @@ func inheritedRoutes(site string) *routes {
 		r.RequireView(positive)
 	}
 	branches := [2]*routes{r.Group(), r.Group()}
-	if site == "branches" || site == "paired" {
+	paired := site == "paired" || site == "blocked" || site == "swapped"
+	if site == "branches" || paired {
 		for _, branch := range branches {
 			branch.Require(grant)
 			branch.Use(wrap)
-			if site == "paired" {
+			if paired {
 				branch.RequireView(positive)
 			}
 		}
@@ -126,16 +157,25 @@ func inheritedRoutes(site string) *routes {
 			g.Require(grant)
 			g.Use(wrap)
 		}
-		if site != "root" && site != "paired" {
+		if site != "root" && !paired {
 			g.RequireView(positive)
 		}
-		g.Action(body, dispatch.Code(uint16(i)))
+		code := i
+		switch site {
+		case "blocked":
+			code = i/2 + 512*(i%2)
+		case "swapped":
+			if i < 2 {
+				code = 1 - i
+			}
+		}
+		g.Action(body, dispatch.Code(uint16(code)))
 	}
 	return r
 }
 
 func BenchmarkBuildInheritance(b *testing.B) {
-	for _, site := range []string{"root", "split", "paired", "branches", "children"} {
+	for _, site := range inheritanceSites {
 		b.Run(site, func(b *testing.B) {
 			r := inheritedRoutes(site)
 			b.ReportAllocs()
@@ -149,7 +189,7 @@ func BenchmarkBuildInheritance(b *testing.B) {
 }
 
 func BenchmarkGuards(b *testing.B) {
-	for _, site := range []string{"root", "split", "paired", "branches", "children"} {
+	for _, site := range inheritanceSites {
 		table, err := inheritedRoutes(site).Build()
 		if err != nil {
 			b.Fatal(err)

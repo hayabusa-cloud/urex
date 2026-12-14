@@ -8,6 +8,38 @@ With `Policy` enabled, an uninterrupted `Runtime.Poll` advances closing connecti
 
 Even on a turn with no completion, advancing a closing connection or timer, admitting or retiring deferred pending work, expiring a policy deadline, advancing native stream or datagram work, stepping an eligible driver, or accepting a callback stop request whose initial drain round has no error counts as progress. A refused retry stays pending. After accept or connect, the runtime attempts the first receive. While native input is open, the pump retries the same writable suffix and block generation after refusal or a retryable completion with no bytes. An accepted receive keeps that suffix until its target completes. Ending input in the opening callback leaves output usable. [Native stream pump](../native_runtime.go)
 
+### Deferred submissions
+
+One pass retries raw sends, connects, raw reads, accepts and timer reads in that order. Only queued sends can use a private context here. An admission refusal for lack of a context or submission slot ends this pass. It preserves earlier progress and leaves the refused request and unvisited work pending. The next pass checks eligibility and available capacity again. A completion reporting `EAGAIN` describes an earlier post and carries no information about current submission capacity.
+
+With fixed capacity, every remaining valid post in this order would also fail. If the kernel frees a slot during the pass, the owner can use it on a later attempt. Other parts of `Poll` still run, including the native pump where a queued write may have its own context. The order within each pending map is unspecified. [Refusal criterion](../proofs/Urex/CancelCapacity.lean) · [Mixed backlog](../runtime_internal_test.go)
+
+### Waiting raw sends
+
+Suppose one ordinary request context is available to two raw writers. If every short write immediately reuses the returned context, the other writer can wait through arbitrarily many successful submissions. Give the next attempt to the oldest waiting connection. A refusal for lack of a request context or SQ slot leaves it first and ends the send pass. A posted SEND consumes a turn even if its completion later reports `EAGAIN`. A new send, a short-write suffix and a queued successor all respect earlier waiters. Other records on the same connection need no separate place.
+
+With `k` predecessors, a continuously eligible waiting segment gets its turn by the next `k + 1` successful raw SEND submissions. Each earlier submission removes one predecessor. A withdrawal can only shorten the wait. Counting polls would require an additional premise that the owner actually obtains submission capacity for these writes. A grant covers one submission, and the peer and kernel still determine byte progress.
+
+A raw runtime reserves one request context for queued SENDs. Direct `Send` attempts use ordinary contexts. If the first attempt reports `ErrWouldBlock`, the owner already holds the bytes. On retry the head uses its private context first, falling back to the pool if the private context is busy. A refusal for lack of SQ space leaves the head in place and consumes no context.
+
+Even if every ordinary context belongs to a silent read, one queued SEND can now post. If that write needs cancelling, the owner can still use the separate cancellation context. Whichever completion arrives first, the writer identity stays busy until both have settled. Further progress requires continued polling, SQ service and eventual settlement of earlier holders. A peer that stalls a posted write can still delay other writers when the pool is full. [Exact capacity](../proofs/README.md#servicing-cancellation)
+
+The owner unlinks a connection before descriptor reuse. On a terminal submission error it removes the head before invoking callbacks and ends the pass. A callback can close another waiter or introduce fresh work. Each pass therefore tries only the successful prefix of the original queue and at most one more head. [Runtime](../runtime.go) · [Retry links](../sendq.go) · [Service proofs](../proofs/Urex/SendQueue.lean)
+
+For example, let A and B wait ahead of X. After one post, close B and allow one more post. In order A, B, X the second post goes to X. In order B, A, X the second post goes to A. X can distinguish the orders from its own service alone. [What one waiter can observe](../proofs/README.md#raw-send-storage)
+
+### Raw receive admission
+
+A peer sends a request and waits for its reply. The writer reserve is busy, the request's read holds the last ordinary context and a raw SEND is waiting. Immediately rearming the read on completion can delay the reply until the unrelated holder releases the reserve.
+
+The owner serves waiting raw SENDs before posting raw reads. Once every waiting writer has posted, reads can use spare capacity immediately, even while those SENDs are in flight. First reads and rearms share a second FIFO. A connection can wait once in each direction. Each pass stops at the first refusal or terminal error. Closing a connection withdraws both entries before reuse.
+
+Let `w` writers wait, `f` ordinary contexts be free and `s` be one if the writer reserve is idle, zero otherwise. The waiting writers need `max(0, w − s)` ordinary contexts. Up to `max(0, f − max(0, w − s))` reads can post without reducing the number of writers that can run together. Serving writers first also protects their place in the shared SQ.
+
+For an isolated batch of `B` remaining bytes, let `c` initially count free ordinary contexts, the idle writer credit and posted SENDs. At every subsequent submission boundary at least `min(c, w + p)` writers can hold contexts together. When `c > 0` and work remains, some SEND is outstanding or has room to post. With `p₀` initial posts and `a` target `EAGAIN` returns, at most `2(B + a) − p₀` further SEND posts and target returns are needed. A positive completion of `k` bytes saves `2(k − 1)` events versus one-byte completions.
+
+Drain assumes continued owner and submission service, eventual target completions, finitely many retries and no new writes, terminal errors, closes, expiry or competing claims on this supply. Already posted reads can stay silent. A continuous backlog of new writes can delay reads indefinitely. [Core proofs](../proofs/README.md#raw-send-storage)
+
 ### Work per turn
 
 For the fixed native stream profile, let `N` be the resident capacity, `R` the number of physical completion-route slots and `C` the maximum batch of completion queue entries (CQEs). Each resident has a decode quantum `Q`, input block count `I`, message capacity `M` and output record count `O`. The estimates count visits, probes and primitive attempts on the serialized owner.
@@ -17,22 +49,82 @@ For the fixed native stream profile, let `N` be the resident capacity, `R` the n
 | Closing connections | The initial close sweep visits at most `N × R` route slots. The close check at the end of target dispatch can add up to `C × R` slot visits per batch. Each new cancel also requires submission and route-table updates. |
 | CQE observation and dispatch | Each pass visits at most `C` entries. Dispatch recycles eligible terminal contexts before callbacks. A pending cancel retains its target context. The handoff checks the recorded peer token and target identity. |
 | Deadline expiry | At most `MaxExpired` due entries per pass. The heap holds at most `3N` entries. Removing an entry takes logarithmic heap depth, and stopping an endpoint disarms at most three deadlines. |
-| Pending work and native pump | Each retry pass visits the current pending entries. The pump visits all `N` slots. An eligible framed resident gets at most `Q` decoder calls and one attempt each to receive, send the head record and finish output. Receive rotation can search `I` blocks. |
+| Pending work and native pump | Deferred retries make at most one refused submission per pass. Successful posts, stale entries and terminal failures can still require a full traversal. The pump makes `N` visits with aligned orders, plus a trailing read if a send leads. With a nonzero read offset it makes `2N` visits. An eligible framed resident gets at most `Q` decoder calls and one attempt each to receive, send the head record and finish output. Receive rotation can search `I` blocks. |
 | Stop and retirement | Discard walks up to `M` message slots and `O` output records per resident. Callers keep their taken messages and accepted receipts. At dispatch exit the policy can visit up to `N` queued residents and finalize those with zero claims. |
 
 A buffered neighbor can use its full decode quantum, and a refused receive can remain pending, while later residents still get a visit. Admission to a contended submission queue (SQ) requires a slot to become available to that request. Count table probes, nested close scans, guard-triggered aborts, timers and application callbacks wherever they run. The visit bounds follow the Go loops. The lifetime model takes owner service as a premise. [Service regression](../service_internal_test.go) · [Route lookup and deletion](../proofs/README.md#completion-routes-at-close)
 
-The stream pump visits resident slots in increasing order and tries each receive before the queued send. Consider an uninterrupted sweep with a queue head that stays eligible and needs a nonempty SEND. Assume ordinary request contexts are the only limit and only the pump's receives and sends draw from that pool during the sweep. The send is posted exactly when the free contexts at the start outnumber the eligible requests ahead of it. Count eligible receives and nonempty wire sends at earlier slots, plus the target's own eligible receive. For zero-based slot `i`, `2(i + 1)` free contexts suffice for every readiness pattern. When every slot through `i` needs both a receive and a nonempty SEND, all those contexts are needed. [Admission proof](../proofs/Urex/PumpAdmission.lean)
+### Native send admission
 
-Even one resident can keep rearming its receive while its send stays queued if each sweep has just one free context. With two free contexts and no competing resident, both directions can submit in the same sweep. [Native regression](../service_internal_test.go)
+The `Framed` and `ByteStream` pump alternates reads and writes over `L = 2N` positions. It stores a start `b` and a read offset `h`, both initially zero. Position `2i` reads from slot `(i − h) mod N`. Position `2i + 1` writes from slot `i`. Neither number identifies an endpoint. The owner checks the current occupant at every visit.
+
+With aligned orders (`h = 0`), one visit decodes, attempts a read and serves output. If a write leads, that slot's read comes last. With different orders, each direction has its own visit. Decoding and output shutdown stay with the write visit. A read that comes before its slot has drained buffered input can rearm on the next sweep. The owner continues after `ErrWouldBlock` unless shutdown intervenes.
+
+A refusal of a prepared read or nonempty SEND sets the next start to the first such position. With no refusal, reset both numbers to zero. One case needs independent progress. If the first position is a refused read, a write posts and another write waits, advance `b` by two modulo `L` and `h` by one modulo `N`. The next writer moves up one turn. The read start `(b − 2h) mod L` stays fixed. A locally completed empty record does not count as a post.
+
+The first eligible nonempty SEND uses the runtime's idle writer context. Other SENDs can use ordinary contexts. Reads can use only ordinary contexts. An SQ refusal leaves the record, offset and context available for retry.
+
+In one uninterrupted sweep, let `f` be free ordinary contexts, `w` be one if the writer is idle and zero otherwise, and `q` be free SQ entries. Assume stable eligibility, available input backing and no other submissions or returns during the sweep. Two counts determine whether a tagged nonempty SEND can post.
+
+- `c = min(q, f + w)` counts possible posts including the writer.
+- `a = min(q, f)` counts possible posts by reads alone.
+
+Let `R` and `S` count eligible reads and nonempty sends strictly before the tagged position. Include the same slot’s read only when it comes first. A SEND misses exactly when `R + S ≥ c` and either `a = c` or `S > 0`. An idle writer can therefore serve the first send even when all ordinary contexts are occupied, provided an SQ entry remains. [Admission proof](../proofs/Urex/PumpAdmission.lean)
+
+One free ordinary context and one free SQ entry illustrate the distinction. A receive can use both, leaving an idle writer with no SQ entry. A second SQ entry lets both directions post. An earlier writer or a cancellation that still names it can also keep the reserve busy. [Admission and cancellation tests](../service_internal_test.go)
+
+For slot `i` the distance `d` is `(2i + 2h − b) mod L` for a read and `(2i + 1 − b) mod L` for a write. The front is at distance zero. Keep the tagged direction continuously eligible. Allow supplies to vary between complete sweeps and other offers to vary independently. All bounds below concern admission. They require service of prior completions separately.
+
+**Shared capacity.** If each sweep has `a > 0` or `c = 0`, either direction can miss the whole window exactly when the sum of `c` is at most its initial `d`. Alternation protects the first `c` positions. They contain at most `⌈c / 2⌉ ≤ a` reads. Any miss advances the start at least that far, and offering every direction attains the bound. Even one shared post per sweep therefore suffices within `2N` sweeps. Saving only the slot could let its read take that post on every turn. [Direction order and window proof](../proofs/Urex/PumpCycle.lean)
+
+**Counting writes.** In a sweep with only the reserve usable (`a = 0`, `c = 1`), the first send can post. That protects one position from a send start and two from a read start. For a tagged writer set `k = 1 + (d mod 2)` on those sweeps and `k = c` on all others.
+
+- If `k ≤ d`, subtract `k` from `d`.
+- Otherwise count one grant and reset `d` to `L − 1`.
+
+This counts the exact minimum grants over all placements at the initial distance and all competing offers. A refused writer never moves farther back. An earlier grant can cost at most one later grant. A writer in the last physical position attains the minimum. With just the reserve and an SQ entry on each sweep, every continuously eligible writer gets a turn within `N` sweeps. [Grant proof](../proofs/Urex/PumpCycle.lean)
 
 For a queued Framed record, count the sweeps in which its head can post a SEND. If the host completes each posted slice in full and the owner dispatches that completion before the next sweep, a fresh head needs one opportunity for the header and one per committed 8 KiB payload block. An empty frame needs one. A payload of 8,192 bytes needs two, and 8,193 bytes needs three. The final dispatch settles the local receipt. A short positive completion leaves the rest of its slice for another opportunity. [Receipt service proof](../proofs/Urex/ReceiptService.lean)
 
 An empty `ByteStream` record settles on its next eligible visit, even with zero free request contexts. Its successor first becomes eligible for service on a later visit. If a byte follows the empty record, a context available only on the first visit leaves the byte queued. A context available on the second visit lets the pump submit it. [Stream pump](../native_runtime.go) · [Receipt tests](../service_internal_test.go)
 
-For a finite batch of accepted writes on `N` open byte streams with quiet inputs, `N + 1` ordinary request contexts available to those streams suffice to settle every receipt. Each stream can hold one pending read. The bound assumes continued polling, available SQ entries, eligible writes and eventual positive progress on each submitted SEND. If all `N` contexts already hold quiet reads, even one queued byte can wait indefinitely.
+For a finite batch on quiet streams, pending reads alone cannot strand output. Whenever the writer is idle and an SQ entry reaches the first eligible nonempty SEND, at least one write can post. Each successful positive completion reduces the bytes left, and each empty record needs only its own visit. This argument assumes continued polling, eventual SQ service for writes, eventual settlement of previous holders and successful host progress.
 
-Below that bound, a larger pool can change which write gets through. In the four-peer test, three contexts let the second stream's SEND return a context just as the first stream reaches its final byte. Four contexts let the owner reap both opening SENDs together. On that visit it retires the first stream's empty record and posts two quiet reads. Its final byte then waits until a peer half-closes. Five contexts leave room for that byte while all four reads are pending. [Four-peer regression](../byte_stream_test.go)
+The [four-peer regression](../byte_stream_test.go) queues `"a"`, an empty record and `"b"` on one stream and `"c"` on another. With four ordinary contexts, all four peers can have quiet reads pending when the pump reaches `"b"`. The writer reserve lets the tail post without waiting for a peer to send or half-close. The same byte order holds with two, three and five ordinary contexts.
+
+### Native receive admission
+
+A read needs a writable buffer before it can use a request context. A local wait for input storage leaves the next start available to another reader. A refused submission keeps the prepared suffix. Only a posted read appears in `RuntimeWorld.ReadingConns`. It stays there through logical close until its target completes.
+
+Only fresh preparation can rotate the active block. Its initialized end stays fixed through refusal, submission and any retry with no bytes. A positive completion appends at that end even when stop has cleared the decoder cursor. This lets the owner recover the exact suffix from the admission throughout the wait. [Receive phases](../proofs/Urex/Receive.lean)
+
+Under the [same assumptions](#native-send-admission), a prepared read misses exactly when `R ≥ a` or `R + S ≥ c`. Reads alone can exhaust ordinary capacity. Sends use the writer reserve first and can help exhaust total capacity. With only reads competing, one ordinary context and one SQ entry per sweep suffice for every continuously eligible reader within `N` sweeps. [Service tests](../service_internal_test.go)
+
+### Reads under unrestricted write contention
+
+A reserve-only sweep (`a = 0`, `c = 1`) can advance writers without taking a turn away from any prepared reader. In particular, a total width of `2N` across sweeps with `a > 0` guarantees submission for every continuously eligible read. Those sweeps can be arbitrarily far apart.
+
+For an exact test, let `d` be the distance to the read at the start of the window. Scan the supplies backwards, starting with `t = 0`.
+
+- On a reserve-only sweep, round `t` up to the next even number, leaving even values unchanged.
+- On every other sweep, add `c` to `t`. A sweep with no capacity adds zero.
+
+The reader is guaranteed a post exactly when `t > d`. With an unknown start, the condition is `t ≥ 2N`. Below the threshold there is a pattern of competing offers that keeps the reader waiting. These claims use the [same service assumptions](#native-send-admission).
+
+To see the rounding rule, run the calculation forward. On a shared sweep a miss costs at least `c` positions. On a reserve-only sweep a leading send can post, so the largest possible remaining distance is `d − (d mod 2)`. A front read stays at zero. Offering every direction attains both limits. A suffix that requires distance `t` to miss therefore requires at least the smallest even distance at or above `t` before a reserve-only sweep. [Exact mixed window](../proofs/Urex/PumpCycle.lean)
+
+For example, let both slots offer both directions. Repeat a reserve-only sweep, a sweep with one ordinary context and no reserve, and another reserve-only sweep. Each has one SQ entry.
+
+| Sweep | Slots in read order | Slots in write order | Posts |
+| --- | --- | --- | --- |
+| Reserve | 0, 1 | 0, 1 | Send 0 |
+| Shared | 0, 1 | 1, 0 | Read 0 |
+| Reserve, send first | 1, 0 | 1, 0 | Send 1 |
+| Reserve | 1, 0 | 0, 1 | Send 0 |
+| Shared | 1, 0 | 1, 0 | Read 1 |
+| Reserve, send first | 0, 1 | 1, 0 | Send 1 |
+
+Both reads post in the first two periods. The backward test gives `t = 4` even though there are only two shared credits. [Interleaved supply regression](../service_internal_test.go)
 
 ### Datagram hosts and protocol drivers
 

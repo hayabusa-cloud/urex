@@ -180,12 +180,13 @@ func publishedSend(owner, ring *checkedPackage, sizes types.Sizes) (string, erro
 	if err != nil {
 		return "", err
 	}
-	call, err := receiveCall(send, "submitBackendOpConcrete", 2)
-	if err != nil || syntax(call.Args[1]) != "SendOp{FD: int32(conn), Buf: data}" {
+	call, err := receiveCall(send, "submitReserved", 3)
+	if err != nil || syntax(call.Args[0]) != "f.runtime" || syntax(call.Args[1]) != "&f.runtime.writeSQE" ||
+		syntax(call.Args[2]) != "SendOp{FD: int32(conn), Buf: data}" {
 		return "", fmt.Errorf("unsupported framed SendOp submission")
 	}
 	callee, ok := call.Fun.(*ast.Ident)
-	if !ok || !named(owner.info.Uses[callee], urexPath, "submitBackendOpConcrete") {
+	if !ok || !named(owner.info.Uses[callee], urexPath, "submitReserved") {
 		return "", fmt.Errorf("unexpected framed SEND helper")
 	}
 	args := owner.info.Instances[callee].TypeArgs
@@ -197,12 +198,40 @@ func publishedSend(owner, ring *checkedPackage, sizes types.Sizes) (string, erro
 	if !ctxOK || !named(ctx.Obj(), uringPath, "SQEContext") || !opOK || !named(op.Obj(), urexPath, "SendOp") {
 		return "", fmt.Errorf("unexpected framed SEND specialization [%s, %s]", args.At(0), args.At(1))
 	}
-	ast.Inspect(call.Args[1], func(n ast.Node) bool {
+	ast.Inspect(call.Args[2], func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok {
 			if id.Name == "SendOp" && !named(owner.info.Uses[id], urexPath, "SendOp") ||
 				id.Name == "int32" && owner.info.Uses[id] != types.Universe.Lookup("int32") {
 				err = fmt.Errorf("unexpected framed submission binding %s", id.Name)
 			}
+		}
+		return err == nil
+	})
+	if err != nil {
+		return "", err
+	}
+	// The reviewed body fixes both branches and the token store order.
+	// Resolve the private publication and its pooled fallback in this build.
+	reserved, err := owner.declaration("runtime.go", urexPath+".submitReserved")
+	if err != nil {
+		return "", err
+	}
+	ast.Inspect(reserved.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		var pkg string
+		switch id.Name {
+		case "loadToken", "tokenFromContext", "storeToken", "submitBackendOpConcrete":
+			pkg = urexPath
+		case "PackExtended", "ExtSQE":
+			pkg = uringPath
+		default:
+			return true
+		}
+		if !named(owner.info.Uses[id], pkg, id.Name) {
+			err = fmt.Errorf("unexpected reserved submission binding %s", id.Name)
 		}
 		return err == nil
 	})

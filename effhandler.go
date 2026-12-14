@@ -11,6 +11,7 @@ package urex
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/kont"
@@ -33,6 +34,8 @@ const DefaultEffPendingDataLimit = 1 << 20
 // the descriptor.
 // Runtime releases suspended state even when Disconnect or Close delivery is
 // suppressed. A suppressed Close discards its waiter without resuming the tail.
+// If no path delivers a completed effect write, Runtime discards the wait
+// and closes its original connection after the root written callback returns.
 // The bridge is connection-scoped: it rejects cross-connection acquisition
 // effects such as [AcceptConnOp] and [DialOp] because re-binding a live
 // continuation onto a different fd would violate the ambient [ConnContext] and
@@ -64,7 +67,7 @@ const DefaultEffPendingDataLimit = 1 << 20
 //	handler := urex.NewEffHandler(nil, protocol)
 type EffHandler struct {
 	NoopHandler
-	rt                  *runtimeRef
+	rt                  *protocolRuntime
 	protocol            func(Conn, *Runtime) kont.Eff[struct{}]
 	conns               map[Conn]*connCont
 	guard               ConnReqExpr
@@ -133,14 +136,12 @@ func WithEffPendingDataLimit(maxBytes int) EffOption {
 // final handler graph is installed.
 func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) *EffHandler {
 	h := &EffHandler{
-		rt:                  newRuntimeRef(rt),
+		rt:                  &protocolRuntime{rt: rt},
 		protocol:            protocol,
 		conns:               make(map[Conn]*connCont),
 		maxPendingDataBytes: DefaultEffPendingDataLimit,
 	}
-	for _, opt := range opts {
-		opt(h)
-	}
+	applyOptions(opts, func(opt EffOption) { opt(h) })
 	return h
 }
 
@@ -149,24 +150,33 @@ func (h *EffHandler) boundRuntime() *Runtime  { return h.rt.get() }
 
 func (h *EffHandler) runtime() *Runtime { return h.rt.get() }
 
-// HandleAccept starts or resumes a protocol on connection acceptance.
+// HandleAccept starts one protocol per accepted connection even when several
+// paths in the runtime graph reach this handler. Standalone callers should
+// deliver each accept once. A repeated call preserves a suspended protocol.
+// With a bound runtime, closing conn in the factory prevents the returned
+// computation from running, even if the descriptor has already been reused.
 // When a guard is set, the initial suspension is gated via
 // [cove.CheckSuspensionExpr]. If the guard fails, the computation is
 // discarded and the connection closed before entering the effect loop.
 func (h *EffHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
+	if !firstProtocolAccept(h.rt, conn, h.conns) {
+		return
+	}
 	rt := h.runtime()
 	admission := connAdmission(rt, conn)
 	eff := h.protocol(conn, rt)
-	connCtx := NewConnContext(conn, listener)
-	_, susp := kont.StepExpr(kont.Reify(eff))
+	// Reify runs application code up to the first operation or return.
 	if !connDispatchContinues(rt, conn, admission) {
-		if susp != nil {
-			susp.Discard()
-		}
 		return
 	}
+	connCtx := NewConnContext(conn, listener)
+	_, susp := kont.StepExpr(kont.Reify(eff))
 	if susp == nil {
 		closeConnAdmission(ctx, rt, conn, admission)
+		return
+	}
+	if !connDispatchContinues(rt, conn, admission) {
+		susp.Discard()
 		return
 	}
 	sv, ok := cove.CheckSuspensionExpr(connCtx, susp, h.guard)
@@ -219,6 +229,7 @@ func (h *EffHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 }
 
 func (h *EffHandler) finalizeDisconnect(conn Conn) {
+	h.rt.retireAccept(conn)
 	cc := h.conns[conn]
 	if cc == nil || cc.sv.Suspension == nil {
 		return
@@ -266,7 +277,39 @@ func (h *EffHandler) HandleStop(ctx context.Context) {
 	clear(h.conns)
 }
 
-// HandleWritten resumes a protocol waiting for write completion on conn.
+// An effect write is offered to the entire handler graph. Its queue slot
+// can already hold another send when the first handler sees the offer.
+type effectWrite struct {
+	handler   *EffHandler
+	receipt   sendReceipt
+	admission *connSendState
+	written   int
+}
+
+func (w *effectWrite) matches(h *EffHandler, cc *connCont) bool {
+	return w.handler == h && w.receipt == cc.waitReceipt && w.admission == cc.admission
+}
+
+func (r *Runtime) deliverEffectWrite(ctx context.Context, conn Conn, result effectWrite) {
+	// Poll excludes nested completions. Keep the offer live across siblings.
+	r.writtenCompletion = result
+	r.handler.HandleWritten(ctx, conn, result.written)
+	claimed := r.writtenCompletion.receipt == 0
+	r.writtenCompletion = effectWrite{}
+	if claimed {
+		return
+	}
+	// No later completion can satisfy this wait. Disconnect may already
+	// have removed it, or the descriptor may have a new admission.
+	h := result.handler
+	if cc := h.conns[conn]; cc != nil && result.matches(h, cc) {
+		h.discard(cc)
+		closeConnAdmission(ctx, r, conn, result.admission)
+	}
+}
+
+// HandleWritten resumes the matching effect once, using the logical send's
+// byte count even if an upstream wrapper changed its callback argument.
 func (h *EffHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
 	cc := h.conns[conn]
 	if cc == nil || cc.sv.Suspension == nil || cc.waitKind != waitWritten {
@@ -274,9 +317,12 @@ func (h *EffHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
 	}
 	if cc.waitReceipt != 0 {
 		rt := h.runtime()
-		if rt == nil || rt.writtenCompletion.handler != h || rt.writtenCompletion.receipt != cc.waitReceipt {
+		if rt == nil || !rt.writtenCompletion.matches(h, cc) {
 			return
 		}
+		// Consume the offer before a guard or continuation can run.
+		n = rt.writtenCompletion.written
+		rt.writtenCompletion.receipt = 0
 	}
 	if h.resumeAndDrain(ctx, cc, n) {
 		closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
@@ -589,13 +635,25 @@ func (h *EffHandler) rejectCrossConnectionAcquisition(ctx context.Context, cc *c
 
 // EffMiddleware creates a [Middleware] that runs a kont.Eff protocol for each
 // accepted connection, intercepting data and written events while forwarding
-// other events to the next handler. If rt is nil during setup, [NewRuntime]
-// binds the middleware automatically when the final handler graph is installed.
+// other events to the next handler. A shared instance starts once per runtime
+// admission and forwards each live accept visit to the next handler.
+// Suppressing an effect write completion on every path ends the protocol
+// and closes the original connection after written delivery.
+// If rt is nil during setup, [NewRuntime] binds the middleware automatically
+// when the final handler graph is installed.
+// If the factory closes the connection in a bound runtime, the middleware
+// skips both the returned computation and the next handler's accept callback.
+// The option list is copied now and applied to each fresh handler.
 func EffMiddleware(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) Middleware {
+	opts = slices.Clone(opts)
 	return func(next Handler) Handler {
+		eff := NewEffHandler(rt, protocol)
+		for _, opt := range opts {
+			opt(eff)
+		}
 		return &effMiddlewareHandler{
 			delegatingHandler: delegatingHandler{next: next},
-			eff:               NewEffHandler(rt, protocol, opts...),
+			eff:               eff,
 		}
 	}
 }
@@ -606,36 +664,36 @@ type effMiddlewareHandler struct {
 }
 
 func (h *effMiddlewareHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	admission := connAdmission(h.eff.runtime(), conn)
+	admission := borrowAdmission(h.eff.runtime(), conn)
 	h.eff.HandleAccept(ctx, conn, listener)
-	if !connDispatchContinues(h.eff.runtime(), conn, admission) {
+	if !admission.live() {
 		return
 	}
 	h.next.HandleAccept(ctx, conn, listener)
 }
 
 func (h *effMiddlewareHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(h.eff.runtime(), conn)
+	admission := borrowAdmission(h.eff.runtime(), conn)
 	h.eff.HandleData(ctx, conn, data)
-	if !connDispatchContinues(h.eff.runtime(), conn, admission) {
+	if !admission.live() {
 		return
 	}
 	h.next.HandleData(ctx, conn, data)
 }
 
 func (h *effMiddlewareHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
-	admission := connAdmission(h.eff.runtime(), conn)
+	admission := borrowAdmission(h.eff.runtime(), conn)
 	h.eff.HandleWritten(ctx, conn, n)
-	if !connDispatchContinues(h.eff.runtime(), conn, admission) {
+	if !admission.live() {
 		return
 	}
 	h.next.HandleWritten(ctx, conn, n)
 }
 
 func (h *effMiddlewareHandler) HandleConnect(ctx context.Context, conn Conn) {
-	admission := connAdmission(h.eff.runtime(), conn)
+	admission := borrowAdmission(h.eff.runtime(), conn)
 	h.eff.HandleConnect(ctx, conn)
-	if !connDispatchContinues(h.eff.runtime(), conn, admission) {
+	if !admission.live() {
 		return
 	}
 	h.next.HandleConnect(ctx, conn)

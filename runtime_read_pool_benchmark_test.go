@@ -197,7 +197,7 @@ func (h *poolObserver) record(s *poolReaderState, delivered int64) error {
 func (h *poolObserver) HandleClose(_ context.Context, fd int32) {
 	c := Conn(fd)
 	s := h.active[c]
-	if s == nil || s.id < 0 || s.fill != 0 || h.rt.isReading(c) ||
+	if s == nil || s.id < 0 || s.fill != 0 || h.rt.sends[c].isReading() ||
 		(h.rt.readPool != nil && h.rt.readPool.Buffer(c) != nil) {
 		h.fail(fmt.Errorf("incomplete retirement of descriptor %d", fd))
 		return
@@ -433,7 +433,7 @@ func TestTCPReadPoolReturnAfterTarget(t *testing.T) {
 			runtime.Gosched()
 		}
 	}
-	pollUntil(func() bool { return h.conn >= 0 && rt.isReading(h.conn) })
+	pollUntil(func() bool { return h.conn >= 0 && rt.sends[h.conn].isReading() })
 	slot, held := rt.readPool.inFlight[h.conn]
 	if !held {
 		t.Fatal("accepted read has no pooled buffer")
@@ -442,11 +442,11 @@ func TestTCPReadPoolReturnAfterTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	const other = Conn(-1)
-	if h.closed || !rt.isReading(h.conn) || rt.readPool.Buffer(h.conn) == nil || rt.readPool.Acquire(other) >= 0 {
+	if h.closed || !rt.sends[h.conn].isReading() || rt.readPool.Buffer(h.conn) == nil || rt.readPool.Acquire(other) >= 0 {
 		t.Fatal("closing an armed read made its slot reusable before target settlement")
 	}
 	pollUntil(func() bool { return h.closed })
-	if rt.isReading(h.conn) || rt.readPool.Buffer(h.conn) != nil || rt.readPool.Acquire(other) != slot {
+	if rt.sends[h.conn].isReading() || rt.readPool.Buffer(h.conn) != nil || rt.readPool.Acquire(other) != slot {
 		t.Fatal("settling the target did not return its original slot")
 	}
 	rt.readPool.Release(other)

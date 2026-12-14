@@ -239,10 +239,10 @@ func (r *Runtime) snapshotWorld() RuntimeWorld {
 	w := RuntimeWorld{
 		OpenConns:         make(map[Conn]struct{}, len(r.connBufs)),
 		ClosingConns:      make(map[Conn]struct{}, len(r.closing)),
-		ReadingConns:      make(map[Conn]struct{}, len(r.reading)),
+		ReadingConns:      make(map[Conn]struct{}, len(r.sends)),
 		PendingConns:      make(map[Conn]struct{}, len(r.pendingConns)),
-		PendingSubmit:     make(map[Conn]struct{}, len(r.pendingSubmit)),
-		PendingRecv:       make(map[Conn]struct{}, len(r.pendingRecv)),
+		PendingSubmit:     make(map[Conn]struct{}, r.pending[rawSend].count),
+		PendingRecv:       make(map[Conn]struct{}, r.pending[rawRecv].count),
 		SendConns:         make(map[Conn]struct{}, len(r.sends)),
 		ConnHasReadBuffer: make(map[Conn]struct{}),
 		Listeners:         make(map[Listener]struct{}, len(r.listeners)),
@@ -273,23 +273,23 @@ func (r *Runtime) snapshotWorld() RuntimeWorld {
 	for conn := range r.closing {
 		w.ClosingConns[conn] = struct{}{}
 	}
-	for conn := range r.reading {
-		w.ReadingConns[conn] = struct{}{}
-	}
 	for conn := range r.pendingConns {
 		w.PendingConns[conn] = struct{}{}
-	}
-	for conn := range r.pendingSubmit {
-		w.PendingSubmit[conn] = struct{}{}
-	}
-	for conn := range r.pendingRecv {
-		w.PendingRecv[conn] = struct{}{}
 	}
 	for conn, state := range r.sends {
 		if state == nil {
 			continue
 		}
-		sending := state.current != nil
+		if state.isReading() {
+			w.ReadingConns[conn] = struct{}{}
+		}
+		if state.waiting[rawRecv] {
+			w.PendingRecv[conn] = struct{}{}
+		}
+		if state.waiting[rawSend] {
+			w.PendingSubmit[conn] = struct{}{}
+		}
+		sending := state.items != 0
 		if f := r.opts.Framed; f != nil && !sending {
 			c := f.lookup(state.endpoint)
 			sending = c != nil && c.head >= 0 && c.records[c.head].host

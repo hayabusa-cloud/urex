@@ -29,17 +29,15 @@ func IdleTimeoutMiddleware(maxIdle time.Duration, rt *Runtime) Middleware {
 	}
 	return func(next Handler) Handler {
 		return &idleTimeoutHandler{
-			delegatingHandler: delegatingHandler{next: next},
-			rt:                newRuntimeRef(rt),
-			maxIdle:           maxIdle,
-			lastSeen:          make(map[Conn]time.Time),
+			connMiddleware: newConnMiddleware(next, rt),
+			maxIdle:        maxIdle,
+			lastSeen:       make(map[Conn]time.Time),
 		}
 	}
 }
 
 type idleTimeoutHandler struct {
-	delegatingHandler
-	rt       *runtimeRef
+	connMiddleware
 	maxIdle  time.Duration
 	lastSeen map[Conn]time.Time
 }
@@ -73,12 +71,16 @@ func (h *idleTimeoutHandler) FinalizeConn(conn Conn) {
 }
 
 func (h *idleTimeoutHandler) HandleDisconnect(ctx context.Context, conn Conn) {
-	h.FinalizeConn(conn)
+	if !h.registered {
+		h.FinalizeConn(conn)
+	}
 	h.next.HandleDisconnect(ctx, conn)
 }
 
 func (h *idleTimeoutHandler) HandleClose(ctx context.Context, fd int32) {
-	h.FinalizeConn(Conn(fd))
+	if !h.registered {
+		h.FinalizeConn(Conn(fd))
+	}
 	h.next.HandleClose(ctx, fd)
 }
 
@@ -86,12 +88,11 @@ func (h *idleTimeoutHandler) HandleTicked(ctx context.Context, id int, at time.T
 	deadline := at.Add(-h.maxIdle)
 	for conn, last := range h.lastSeen {
 		if last.Before(deadline) {
-			h.FinalizeConn(conn)
+			if !h.registered {
+				h.FinalizeConn(conn)
+			}
 			closeConn(ctx, h.rt.get(), conn)
 		}
 	}
 	return h.next.HandleTicked(ctx, id, at)
 }
-
-func (h *idleTimeoutHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *idleTimeoutHandler) boundRuntime() *Runtime  { return h.rt.get() }

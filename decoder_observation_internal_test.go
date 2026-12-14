@@ -86,7 +86,7 @@ func TestFramedBoundaryObservations(t *testing.T) {
 					t.Fatalf("receive at %d: %v", at, err)
 				}
 				copy(buf, wire[at:cut])
-				conn.receiving.phase = inputInFlight
+				conn.state.receiving = inputInFlight
 				f.inputComplete(conn, cut-at)
 				for at < cut {
 					stop := min(cut, ends[frame])
@@ -166,7 +166,7 @@ func TestFramedThreeByteLengthAlphabet(t *testing.T) {
 			t.Fatal(err)
 		}
 		copy(buf, input)
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, n)
 		cursor := c.cursor
 		calls = 0

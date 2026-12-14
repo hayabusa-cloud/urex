@@ -165,6 +165,56 @@ func BenchmarkNativeFramedRoundTrip32(b *testing.B) {
 	}
 }
 
+// Hold both kinds of context busy throughout each run. The paired
+// cases differ only in whether a read and a write share a visit.
+func BenchmarkNativePumpPressure(b *testing.B) {
+	for _, tc := range []struct {
+		name                  string
+		residents, start, lag int
+	}{
+		{"ReadFirst", 1, 0, 0},
+		{"SendFirst", 1, 1, 0},
+		{"AlignedPair", 2, 0, 0},
+		{"OffsetPair", 2, 0, 1},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			rt, f, _ := newReceiptRuntime(b, tc.residents)
+			acceptPumpReaders(b, rt)
+			receipts := make([]Receipt, tc.residents)
+			for i := range receipts {
+				receipts[i] = queueNativeByte(b, f, f.conns[i].endpoint)
+			}
+			f.pumpStart, f.readLag = tc.start, tc.lag
+			withPumpSupply(b, rt, 0, false, func() {
+				b.ReportAllocs()
+				for b.Loop() {
+					if f.pump(rt.ctx) {
+						b.Fatal("unexpected progress without request contexts")
+					}
+				}
+				if f.pumpStart != tc.start || f.readLag != tc.lag {
+					b.Fatal("pressure changed the order")
+				}
+				for i := range f.conns {
+					c := &f.conns[i]
+					if c.state.receiving != inputPrepared || c.head < 0 || c.records[c.head].host {
+						b.Fatal("pressure changed the pending requests")
+					}
+				}
+			})
+			for _, receipt := range receipts {
+				pollNativeUntil(b, rt, func() bool {
+					got, ok := receipt.Observe()
+					return ok && got.Released
+				})
+				if err := receipt.Return(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestNativeFramedFreshIOAllocations(t *testing.T) {
 	h := newNativeWireHarness(t, false)
 	if n := FirstUseAllocs(h.cycle); n != 0 {

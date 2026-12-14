@@ -58,18 +58,19 @@ type FramedOptions struct {
 // record. Ordinary kernel socket copies remain; payloads are not copied between
 // the provider, codec and host operations.
 type Framed struct {
-	options FramedOptions
-	runtime *Runtime
-	conns   []framedConn
-	stream  *ByteStream
+	options   FramedOptions
+	runtime   *Runtime
+	conns     []framedConn
+	stream    *ByteStream
+	pumpStart int // 2*i for a read position, 2*i+1 for writer i
+	readLag   int // read position i visits resident (i-readLag) mod len(conns)
 }
 
 type framedConn struct {
 	endpoint                                 Endpoint
-	send                                     connSendState
+	state                                    connSendState
 	inputs                                   []inputBlock
 	active                                   int
-	receiving                                inputBinding
 	messages                                 []messageRecord
 	messageFree, assembling, outstanding     int
 	inbox                                    []int
@@ -191,7 +192,7 @@ func (f *Framed) prepare(e Endpoint) error {
 	}
 	c := &f.conns[e.slot]
 	c.endpoint = e
-	c.send = connSendState{endpoint: e}
+	c.state = connSendState{endpoint: e}
 	c.record, c.head, c.tail = 0, -1, -1
 	c.freeN = len(c.free)
 	for i := range c.free {
@@ -205,7 +206,7 @@ func (f *Framed) prepare(e Endpoint) error {
 	c.records[len(c.records)-1].next = -1
 	c.decoder, _ = framer.NewDecoder(nil, uint64(f.options.MaxMessage))
 	c.cursor, c.length, c.loans = 0, 0, 0
-	c.active, c.receiving = 0, inputBinding{}
+	c.active = 0
 	c.outstanding, c.inboxHead, c.inboxLength = 0, 0, 0
 	c.messageFree, c.assembling = 0, -1
 	c.inputErr, c.inputNoticed = nil, false

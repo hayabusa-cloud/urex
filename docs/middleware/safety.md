@@ -10,15 +10,29 @@
 
 | When | What the runtime-bound handler can rely on |
 |---|---|
+| An accept, connect, data or written event reaches `ServeMux` or `CombineHandlers` | Callbacks run in order. Closing this connection skips the remaining callbacks for the event, even if a new connection reuses its descriptor. Closing another connection or requesting stop alone preserves delivery. Disconnect and close notifications still reach every registered path. |
+| An effect write completes | The first delivery to the waiting `EffHandler` consumes the receipt. `PerformSend` gets the original byte count even if middleware changes `n`. If every path skips the waiter, the runtime discards the wait and closes the original connection when the outer written callback returns. Suppressing a public `Runtime.Send` notification leaves the connection open. |
 | Closing begins | Runtime invokes reachable `ConnFinalizer` instances before disconnect delivery and fd reuse. The built-in framers discard buffered input, the connection limit returns its slot, and tracking removes idle timestamps and participant membership. A participant already borrowed by an active callback stays valid through its return. |
-| Disconnect is delivered | `WithConnContext` keeps the entry visible to the downstream disconnect handler. The runtime removes any remaining entry after the outer callback returns, even if delivery was suppressed. It also discards remaining session and effect state, except an effect waiting for physical close. |
+| Disconnect is delivered | All `WithConnContext` wrappers sharing a map in one runtime see the same entry through the outer disconnect callback. The runtime removes it once that callback returns, even if delivery was suppressed. It also discards remaining session and effect state, except an effect waiting for physical close. |
 | The descriptor closes | A close waiter can resume on the delivered close event. If that event is suppressed, the runtime discards the original waiter. |
+
+If you install the same tracking middleware on two paths in one runtime, `newState` runs once for each accept that reaches either path. Both handlers receive the accept while the connection stays live. If the first handler removes the participant, the second path leaves it removed. Call `ConnectionTrackingMiddleware` separately for independent collections. When calling a standalone handler, deliver each accept once.
+
+An earlier `OnClose` callback can open a connection on the same descriptor and add its participant. Once registered, `ConnectionTrackingMiddleware` forwards the old close without removing the new participant. Let the runtime handle cleanup when closing begins. Passing a runtime to a middleware constructor alone leaves cleanup with the standalone handler until registration.
 
 A custom `ConnFinalizer` must tolerate an absent entry, release only its own state, and preserve active borrows. The hook cannot call runtime methods or forward handler events. In-flight kernel requests retain their backing until target completion. Standalone handler chains are responsible for delivering lifecycle events and cleaning up their state. [Finalizer contract](../../runtime_bind.go)
 
 ## Ordering
 
 A runtime-bound mux stops forwarding the current accept, connect, data, or written event when an earlier callback closes that connection. Its disconnect and close callbacks still fan out. A runtime-bound decoder also stops delivering later messages from the same read after a downstream close. [Composition examples](patterns.md)
+
+`GuardMiddleware`, `GuardExprMiddleware` and `NewGuardedCodeDispatcher` give the registered guards one snapshot of the connection metadata for the event. If a guard closes the connection and returns true, the runtime stops before the next guard. This also applies between guards inherited from different tree prefixes. Each `cove` expression controls its own operands. Register predicates separately when they need a lifetime check between them.
+
+When two paths in a runtime graph reach the same effect or session handler, the first accept visit starts its protocol. This also applies to middleware, even if a session finishes immediately or its guard rejects it. Each path still forwards the accept while the connection stays live. Install separate instances for independent protocols. Route data to each protocol once per intended input. Two data deliveries remain two inputs.
+
+Effect and session handlers and their middleware start a protocol in two steps. The factory returns a computation, then `kont.Reify` runs it to the first operation or return. If the factory closes the connection, a runtime-bound handler skips the computation. If the computation closes it, the handler discards any yielded operation before calling its guard.
+
+The handler checks the original connection again after a successful guard, before advancing or storing the operation. Reusing the descriptor during any of these callbacks cannot transfer the old protocol to the new connection.
 
 ## Error outcomes
 

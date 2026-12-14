@@ -13,6 +13,74 @@ import (
 	"time"
 )
 
+func TestGuardReturnStopsAtClose(t *testing.T) {
+	for _, mode := range []string{"separate", "fused", "tree"} {
+		t.Run(mode, func(t *testing.T) {
+			const conn = Conn(17)
+			ctx := t.Context()
+			rt := &Runtime{
+				connBufs:     make(map[Conn][]byte),
+				closing:      make(map[Conn]struct{}),
+				closeStarter: func(Conn) error { return nil },
+			}
+			rt.openConn(conn)
+			m := NewConnContextMap()
+			retire := false
+			checks, calls := 0, 0
+			first := RequireConn("first", func(cc ConnContext) bool {
+				checks++
+				if retire {
+					if err := rt.Close(cc.Conn); err != nil {
+						t.Fatal(err)
+					}
+				} else if mode != "separate" {
+					m.Lookup(conn).Listener = 9
+				}
+				return true
+			})
+			second := RequireConn("second", func(cc ConnContext) bool {
+				checks++
+				if cc.Listener != 7 {
+					t.Error("guard list read its context twice")
+				}
+				return true
+			})
+			next := new(ServeMux)
+			next.OnData(func(context.Context, Conn, []byte) { calls++ })
+			next.OnError(func(_ context.Context, err error) { t.Error(err) })
+			var h Handler
+			switch mode {
+			case "separate":
+				h = Apply(next, GuardMiddleware(rt, m, first), GuardMiddleware(rt, m, second))
+			case "fused":
+				h = GuardMiddleware(rt, m, first, second)(next)
+			case "tree":
+				tree := new(HandlerTree)
+				tree.UseGuard(1, 0, reifyConnRequirement(first.Check))
+				tree.UseGuard(1, 16, reifyConnRequirement(second.Check))
+				tree.Register(1, next)
+				tree.Build()
+				h = NewGuardedCodeDispatcher(tree, next, func([]byte) EventCode { return 1 }, m, rt)
+			}
+			rt.handler = WithConnContext(m)(h)
+			rt.handler.HandleAccept(ctx, conn, 7)
+			if n := testing.AllocsPerRun(100, func() {
+				checks, calls = 0, 0
+				m.Lookup(conn).Listener = 7
+				rt.handler.HandleData(ctx, conn, nil)
+			}); n != 0 || checks != 2 || calls != 1 {
+				t.Fatalf("live: allocations=%g checks=%d calls=%d", n, checks, calls)
+			}
+			retire, checks, calls = true, 0, 0
+			m.Lookup(conn).Listener = 7
+			rt.handler.HandleData(ctx, conn, nil)
+			if !rt.isClosing(conn) || checks != 1 || calls != 0 {
+				t.Fatalf("closing=%t checks=%d calls=%d", rt.isClosing(conn), checks, calls)
+			}
+		})
+	}
+}
+
 func TestNoopHandlerMethodsInternal(t *testing.T) {
 	h := NoopHandler{}
 	ctx := context.Background()
@@ -156,14 +224,14 @@ func TestSimpleHandlersInternalKeepAcceptedWouldBlockQuiet(t *testing.T) {
 	if got := len(recorder.errs); got != 0 {
 		t.Fatalf("recorded errors = %d, want 0", got)
 	}
-	if _, ok := rt.pendingSubmit[conn]; !ok {
+	if !rt.sends[conn].waiting[rawSend] {
 		t.Fatal("pending submit missing after accepted ErrWouldBlock")
 	}
 	state := rt.sends[conn]
-	if state == nil || state.current == nil {
+	if state == nil || state.items == 0 {
 		t.Fatal("current send missing after accepted ErrWouldBlock")
 	}
-	if got := string(state.current.remaining()); got != "accepted-would-block" {
+	if got := string(state.remaining()); got != "accepted-would-block" {
 		t.Fatalf("current send payload = %q, want %q", got, "accepted-would-block")
 	}
 }
@@ -192,13 +260,17 @@ func assertQueuedSend(t *testing.T, state *connSendState, want string) {
 	if state == nil {
 		t.Fatal("send state is nil")
 	}
-	if state.current == nil {
-		t.Fatal("current send is nil")
+	if state.items != 2 {
+		t.Fatalf("pending sends = %d, want 2", state.items)
 	}
-	if got := max(0, state.items-1); got != 1 {
-		t.Fatalf("queue length = %d, want 1", got)
+	next := state.records[(state.head+1)%len(state.records)]
+	if next.size != len(want) {
+		t.Fatalf("queued length = %d, want %d", next.size, len(want))
 	}
-	if got := string(state.records[(state.head+1)%len(state.records)].remaining()); got != want {
-		t.Fatalf("queued payload = %q, want %q", got, want)
+	start := state.read + state.records[state.head].size
+	for i := 0; i < next.size; i++ {
+		if got := state.arena[(start+i)%len(state.arena)]; got != want[i] {
+			t.Fatalf("queued byte %d = %q, want %q", i, got, want[i])
+		}
 	}
 }

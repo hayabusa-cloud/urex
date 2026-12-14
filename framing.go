@@ -64,9 +64,7 @@ func FramerMiddlewareWithLimit(maxBufferedBytes int, opts ...framer.Option) Midd
 		ReadProto: framer.BinaryStream, WriteProto: framer.BinaryStream,
 		ReadLimit: maxBufferedBytes, RetryDelay: -1,
 	}
-	for _, opt := range opts {
-		opt(&o)
-	}
+	applyOptions(opts, func(opt framer.Option) { opt(&o) })
 	// Match Reader's consistent custom-byte-order contract at this cold boundary.
 	var order binary.ByteOrder = binary.BigEndian
 	probe := [2]byte{1, 0}
@@ -83,13 +81,12 @@ func FramerMiddlewareWithLimit(maxBufferedBytes int, opts ...framer.Option) Midd
 	readLimit := o.ReadLimit
 	return func(next Handler) Handler {
 		return &framerHandler{
-			delegatingHandler: delegatingHandler{next: next},
-			rt:                newRuntimeRef(nil),
-			decoder:           decoder,
-			packet:            packet,
-			readLimit:         readLimit,
-			maxBufferedBytes:  maxBufferedBytes,
-			readers:           make(map[Conn]*connFramer),
+			connMiddleware:   newConnMiddleware(next, nil),
+			decoder:          decoder,
+			packet:           packet,
+			readLimit:        readLimit,
+			maxBufferedBytes: maxBufferedBytes,
+			readers:          make(map[Conn]*connFramer),
 		}
 	}
 }
@@ -101,8 +98,7 @@ type connFramer struct {
 }
 
 type framerHandler struct {
-	delegatingHandler
-	rt               *runtimeRef
+	connMiddleware
 	decoder          framer.Decoder
 	packet           bool
 	readLimit        int
@@ -111,7 +107,6 @@ type framerHandler struct {
 }
 
 func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(h.rt.get(), conn)
 	cf := h.readers[conn]
 	buffered := 0
 	if cf != nil {
@@ -138,6 +133,7 @@ func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) 
 		h.next.HandleData(ctx, conn, cf.msg[:len(cf.msg):len(cf.msg)])
 		return
 	}
+	var admission callbackAdmission
 	for len(data) > 0 {
 		n, chunk, err := cf.decoder.Decode(data)
 		cf.wireSize += n
@@ -157,11 +153,12 @@ func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) 
 		cf.msg = append(cf.msg, chunk.Data...)
 		if chunk.End {
 			cf.wireSize = 0
+			// Only a suffix needs authority to continue after this callback.
+			if len(data) != 0 && admission == (callbackAdmission{}) {
+				admission = borrowAdmission(h.rt.get(), conn)
+			}
 			h.next.HandleData(ctx, conn, cf.msg[:len(cf.msg):len(cf.msg)])
-			if !connDispatchContinues(h.rt.get(), conn, admission) {
-				if h.readers[conn] == cf {
-					delete(h.readers, conn)
-				}
+			if len(data) != 0 && !admission.live() {
 				return
 			}
 		}
@@ -185,20 +182,18 @@ func alignedBufferCapacity(size int) int {
 }
 
 func (h *framerHandler) fail(ctx context.Context, conn Conn) {
-	delete(h.readers, conn)
 	if rt := h.rt.get(); rt != nil {
 		closeConn(ctx, rt, conn)
 	} else {
-		h.next.HandleDisconnect(ctx, conn)
+		h.HandleDisconnect(ctx, conn)
 	}
 }
 
 func (h *framerHandler) HandleDisconnect(ctx context.Context, conn Conn) {
-	delete(h.readers, conn)
+	if !h.registered {
+		h.FinalizeConn(conn)
+	}
 	h.next.HandleDisconnect(ctx, conn)
 }
 
 func (h *framerHandler) FinalizeConn(conn Conn) { delete(h.readers, conn) }
-
-func (h *framerHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *framerHandler) boundRuntime() *Runtime  { return h.rt.get() }

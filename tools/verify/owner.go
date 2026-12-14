@@ -59,7 +59,7 @@ type ownerProgram struct {
 	cancelSeen, targetSeen  bool
 	kinds                   []string
 	checkKind, checkPeer    bool
-	pump, scanStop          string
+	pump                    pumpBody
 	messageHead             string
 }
 
@@ -184,8 +184,7 @@ func ownerSource(decls map[string]ast.Node) (p ownerProgram, err error) {
 	if !ok {
 		return p, fmt.Errorf("missing framed owner pump")
 	}
-	p.pump, p.scanStop, err = lowerPump(fn)
-	if err != nil {
+	if err := p.pump.lower(fn); err != nil {
 		return p, err
 	}
 	fn, ok = decls["*Framed.reserveMessage"].(*ast.FuncDecl)
@@ -259,16 +258,121 @@ theorem reused_cancel (table : Close.Table) (fd : Int) (t c ext : Nat) (other : 
 def scanStops (stopping : Bool) : Bool := %s
 theorem scan_stop_correct (s : Bool) : scanStops s = s := by cases s <;> decide
 
-def pumpCode : Pump.Code :=
+def steps (n b h : Nat) := if h = 0 then %s else %s
+theorem range_correct : steps = fun n b h => if h = 0 then n + b%%2 else 2*n := by rfl
+
+def logical (n b j : Nat) :=
+  let i := %s
+  if i ≥ n then i-n else i
+def physicalRead (n i h : Nat) :=
+  let lag := %s
+  if i < lag then i+n-lag else i-lag
+theorem index_correct : logical = Pump.Cycle.separate := by rfl
+theorem reader_correct : physicalRead = Pump.Cycle.reader := by rfl
+open Pump.Rotation Pump.Cycle in
+theorem offset_visit {n b h j : Nat} (base : b < 2*n) (lag : h < n) (off : h ≠ 0)
+    (step : j < steps n b h) :
+    let i := logical n b j
+    let d := (b+j)%%2
+    let r := if d = 0 then physicalRead n i h else i
+    i < n ∧ r < n ∧ slot (2*n-1) b j = 2*i+d ∧
+      slot (2*n-1) (project n b h d) j = 2*r+d := by
+  rw [index_correct, reader_correct]
+  simp only [range_correct, off, ↓reduceIte] at step
+  exact separate_position base lag step
+def writeAt (i : Nat) := %s
+theorem send_position : writeAt = fun i => 2*i+1 := by rfl
+def pumpSegment (rx tx : Bool) : Pump.Code :=
 %s
-theorem pressure_serves_output : Pump.pressureTrace pumpCode = [.decode,.recv,.send] := by decide
+theorem split_correct : pumpSegment = Pump.segment := by
+  funext rx tx
+  cases rx <;> cases tx <;> rfl
+def pumpCode := pumpSegment true true
+theorem pressure_serves_output :
+    Pump.pressureTrace pumpCode = [.decode,.recv,.rememberRead,.send,.remember] := by decide
 theorem pump_body_correct : pumpCode = Pump.checked := by rfl
 theorem receipt_stop : Pump.receiptStopTrace pumpCode = [.decode,.send,.progress] := by decide
 theorem pump_paths (sem : Pump.Semantics σ) (s : σ) :
     Pump.run sem s pumpCode = Pump.run sem s Pump.checked := by rw [pump_body_correct]
+def remember (prior : Option Nat) (i : Nat) : Option Nat :=
+  if %s then some i else prior
+theorem first_refusal : remember = fun prior i => prior.or (some i) := by
+  funext prior i
+  cases prior <;> rfl
+def rememberRead (prior : Option Nat) (i : Nat) : Option Nat :=
+  if %s then some i else prior
+theorem first_reader : rememberRead = fun prior i => prior.or (some i) := by
+  funext prior i
+  cases prior <;> rfl
+def atFront (step : Nat) : Bool := %s
+theorem front_correct : atFront = fun step => step == 0 := by rfl
+def markPosted (prior host : Bool) : Bool := %s
+theorem post_correct : markPosted = fun prior host => prior || host := by rfl
+def resumeScan (n b h : Nat) (a : Pump.Rotation.Scan) : Nat × Nat :=
+  if a.front then
+    if %s then
+      let next := b+%s
+      (if next = 2*n then 0 else next, if h+1 = n then 0 else h+1)
+    else (b,h)
+  else match a.pick with
+    | none => (0,0)
+    | some i => (i,h)
+theorem resume_correct : resumeScan = Pump.Cycle.resume := by rfl
+
+open Pump.Rotation in
+def update (a : Scan) (step i : Nat) (read host write : Bool) : Scan :=
+  let first := read && a.pick.isNone
+  let pick := if read && !atFront step then rememberRead a.pick i else a.pick
+  ⟨if write then remember pick i else pick,
+    a.front || (first && atFront step), markPosted a.posted host, a.waiting || write⟩
+
+open Pump.Rotation in
+theorem update_correct : update = record := by
+  funext a step i read host write
+  unfold update record
+  rw [first_refusal, first_reader, front_correct, post_correct]
+  cases a.pick <;> cases step <;> cases read <;> cases write <;> rfl
+
+open Pump.Rotation in
+theorem pump_restart {n b h : Nat} (base : b < 2*n) (lag : h < n)
+    (s : Pump.Admission.Supply) (on : Nat → Bool) (x : Nat) :
+    let ds := Pump.Cycle.sweep (2*n) b on
+    let a := (List.range ds.length).foldl (fun a i => update a i (slot (2*n-1) b i)
+      (readRefused pumpCode s ds i) (sent pumpCode s ds i) (refused pumpCode s ds i)) {}
+    let p := resumeScan n b h a
+    p.1 < 2*n ∧ p.2 < n ∧ Pump.Cycle.project n p.1 p.2 x =
+      restart (2*n-1) (Pump.Cycle.project n b h x) (Pump.Cycle.movement pumpCode s ds x) := by
+  rw [update_correct, resume_correct]
+  exact Pump.Cycle.project_scan pumpCode pump_body_correct s base lag on x
+open Pump.Rotation in
+theorem paired_updates (a : Scan) (step i : Nat) (read host write : Bool) :
+    update (update a step (2*i) read false false) (step+1) (writeAt i) false host write =
+      let first := read && a.pick.isNone
+      let picked := if first && !atFront step then rememberRead a.pick (2*i) else a.pick
+      ⟨if write then remember picked (writeAt i) else picked,
+       a.front || (first && atFront step), markPosted a.posted host, a.waiting || write⟩ := by
+  rw [update_correct, send_position, first_refusal, first_reader, front_correct, post_correct,
+      Pump.Cycle.pair_record]
+  cases a.pick <;> cases read <;> cases step <;> cases write <;> rfl
+
+theorem shared_window {last x b : Nat} (live : x ≤ last) (base : b ≤ last)
+    (ss : List Pump.Admission.Supply) (h : ∀ s ∈ ss, Pump.Cycle.Shared s) :
+    Pump.Cycle.Misses pumpCode last x b ss ↔
+      (ss.map Pump.Admission.Supply.width).sum ≤ Pump.Rotation.rank last b x :=
+  Pump.Cycle.window_iff pumpCode pump_body_correct live base ss h
+theorem mixed_read_window {last x b : Nat} (size : last%%2 = 1) (live : x ≤ last)
+    (read : x%%2 = 0) (base : b ≤ last) (ss : List Pump.Admission.Supply) :
+    Pump.Cycle.Misses pumpCode last x b ss ↔
+      Pump.Cycle.Input.need ss ≤ Pump.Rotation.rank last b x :=
+  Pump.Cycle.Input.mixed_iff pumpCode pump_body_correct size live read base ss
+theorem pump_observation (s t : Pump.Admission.Supply) :
+    (∀ ds rx, (Pump.Admission.target pumpCode s ds rx).sent =
+      (Pump.Admission.target pumpCode t ds rx).sent) ↔
+      s.width = t.width ∧ s.reads = t.reads :=
+  Pump.Admission.observation_iff pumpCode pump_body_correct s t
 theorem pump_send_window (rounds : List Pump.Admission.Round) (budget : Nat) :
     Pump.Admission.canMiss pumpCode rounds budget ↔
-      Pump.Admission.capacitySum rounds ≤ budget ∧ ∀ r ∈ rounds, r.capacity ≤ r.ahead :=
+      Pump.Admission.capacitySum rounds ≤ budget ∧ ∀ r ∈ rounds, r.blocked :=
   Pump.Admission.window_miss_iff pumpCode pump_body_correct rounds budget
 theorem stopped_write_retires : Execution.stoppedReplay program false && Execution.stoppedReplay program true := by decide
 theorem live_receipt_reuse : Execution.liveReuseReplay program = true := by decide
@@ -296,11 +400,20 @@ theorem rearm_pool (m out : RecordPool.Slots) (w : Custody.Heap) (e : Endpoint) 
 #print axioms schedule_from_init
 #print axioms selected_survives
 #print axioms pump_paths
+#print axioms offset_visit
+#print axioms pump_restart
+#print axioms split_correct
+#print axioms paired_updates
+#print axioms shared_window
+#print axioms mixed_read_window
+#print axioms pump_observation
 #print axioms pump_send_window
 #print axioms stopped_write_retires
 #print axioms live_receipt_reuse
 #print axioms admitted_prefix
 #print axioms rearm_pool
 end Urex.Receipt.Source
-`, binder, p.message, p.input, p.control, p.cancelSeen, p.targetSeen, strings.Join(p.kinds, ", "), p.checkKind, p.checkPeer, p.scanStop, p.pump, p.messageHead)
+`, binder, p.message, p.input, p.control, p.cancelSeen, p.targetSeen, strings.Join(p.kinds, ", "), p.checkKind, p.checkPeer,
+		p.pump.stop, p.pump.steps, p.pump.separate, p.pump.index, p.pump.lag, p.pump.position, p.pump.code,
+		p.pump.writer, p.pump.reader, p.pump.front, p.pump.post, p.pump.advance, p.pump.stride, p.messageHead)
 }

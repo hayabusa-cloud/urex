@@ -21,7 +21,7 @@ func (r *Runtime) openEndpoint(conn Conn, e Endpoint) error {
 			return err
 		}
 		c := &f.conns[e.slot]
-		r.sends[conn] = &c.send
+		r.sends[conn] = &c.state
 		r.connBufs[conn] = c.inputs[0].data[:]
 	} else {
 		r.openConn(conn)
@@ -227,7 +227,7 @@ func (f *Framed) send(c *framedConn) error {
 		end := min(8192, r.length-block*8192)
 		data = c.blocks[r.blocks[block]][off%8192 : end : end]
 	}
-	tok, err := submitBackendOpConcrete(f.runtime.backend, SendOp{FD: int32(conn), Buf: data})
+	tok, err := submitReserved(f.runtime, &f.runtime.writeSQE, SendOp{FD: int32(conn), Buf: data})
 	if err != nil {
 		return err
 	}
@@ -337,13 +337,41 @@ func (f *Framed) endNotice(c *framedConn, direction Direction) {
 	}
 }
 
+// Aligned reads and writes share a visit unless the sweep starts between
+// them. When the orders differ, each direction checks its own resident.
+// Only the output visit decodes and handles shutdown.
 func (f *Framed) pump(ctx context.Context) bool {
 	progress := false
-	for i := range f.conns {
+	start, next := f.pumpStart, -1
+	n := len(f.conns)
+	lag := f.readLag
+	steps := n + start%2
+	if lag != 0 {
+		steps = 2 * n
+	}
+	front, posted, waiting := false, false, false
+	for step := range steps {
 		if f.runtime.isStopping() {
 			break
 		}
-		c := &f.conns[i]
+		i := start/2 + step
+		rx, tx := step != 0 || start%2 == 0, step < n
+		if lag != 0 {
+			i = (start + step) / 2
+			rx = (start+step)%2 == 0
+			tx = !rx
+		}
+		if i >= n {
+			i -= n
+		}
+		slot := i
+		if !tx {
+			slot -= lag
+			if slot < 0 {
+				slot += n
+			}
+		}
+		c := &f.conns[slot]
 		e := c.endpoint
 		if e.owner == nil || e.owner.lookup(e) == nil || !e.owner.slots[e.slot].life.live() {
 			continue
@@ -352,27 +380,48 @@ func (f *Framed) pump(ctx context.Context) bool {
 		if _, pending := f.runtime.pendingConns[conn]; pending {
 			continue
 		}
-		if f.decode(c) {
-			progress = true
-		}
-		if !e.owner.slots[e.slot].life.live() || f.runtime.isStopping() {
-			continue
-		}
-		if !c.inputEnd && c.cursor == c.length && (len(c.inputs) > 1 || c.loans == 0) && !f.runtime.isReading(conn) {
-			if err := f.runtime.startRecv(conn); err != ErrWouldBlock {
+		if tx {
+			if f.decode(c) {
 				progress = true
-				if err != nil {
-					e.owner.abort(e, err)
-					continue
+			}
+			if !e.owner.slots[e.slot].life.live() || f.runtime.isStopping() {
+				continue
+			}
+		}
+		if rx {
+			if !c.inputEnd && c.cursor == c.length && (len(c.inputs) > 1 || c.loans == 0) && !c.state.isReading() {
+				if err := f.runtime.startRecv(conn, &c.state); err != ErrWouldBlock {
+					progress = true
+					if err != nil {
+						e.owner.abort(e, err)
+						continue
+					}
+				} else if c.state.receiving == inputPrepared && next < 0 {
+					if step == 0 {
+						front = true
+					} else {
+						next = 2 * i
+					}
 				}
 			}
 		}
+		if !tx {
+			continue
+		}
 		if c.head >= 0 && !c.records[c.head].host {
+			head := &c.records[c.head]
 			if err := f.send(c); err != ErrWouldBlock {
 				progress = true
 				if err != nil {
 					e.owner.abort(e, err)
 					continue
+				}
+				// An empty stream record can finish without a host request.
+				posted = posted || head.host
+			} else {
+				waiting = true
+				if next < 0 {
+					next = 2*i + 1
 				}
 			}
 		}
@@ -386,5 +435,26 @@ func (f *Framed) pump(ctx context.Context) bool {
 			progress = true
 		}
 	}
+	// A reserve-only post can advance the writers without spending a
+	// reader's turn. Move the read positions with the start to cancel
+	// that shift for every reader.
+	if front {
+		next = start
+		if posted && waiting {
+			next += 2
+			if next == 2*n {
+				next = 0
+			}
+			lag++
+			if lag == n {
+				lag = 0
+			}
+		}
+	}
+	if next < 0 {
+		lag = 0
+	}
+	f.pumpStart = max(next, 0)
+	f.readLag = lag
 	return progress
 }

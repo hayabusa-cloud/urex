@@ -5,16 +5,10 @@ def frame (provider : Nat) (ep : Receipt.Endpoint) (active : Nat) (generation : 
 def stream (provider : Nat) (ep : Receipt.Endpoint) (active : Nat) (generation : Nat → UInt64)
     (data : Receive.View) : Chunk := ⟨provider,ep,%s,%s,data⟩
 def issue (chunk : Chunk) (charge : Receipt.Reservation) : Loan := ⟨chunk,%s⟩
-def prepared (b : Nat) (endOf : Int) : Receive.Binding := ⟨b,%s⟩
-def freshStart (endOf : Int) : Int := %s
-def retryStart (binding : Receive.Binding) : Int := %s
 
 theorem frame_capture (p e a g v) : frame p e a g v = ⟨p,e,a,g a,v⟩ := by rfl
 theorem stream_capture (p e a g v) : stream p e a g v = ⟨p,e,a,g a,v⟩ := by rfl
 theorem issue_correct (c t) : issue c t = ⟨c,t⟩ := by rfl
-theorem writable_suffix (b : Nat) (hi : Int) :
-    (prepared b hi).block = b ∧ freshStart hi = hi ∧ (prepared b hi).offset = hi ∧
-      retryStart (prepared b hi) = hi := by exact ⟨rfl,rfl,rfl,rfl⟩
 
 def stopping (requested retired : Bool) : Bool := %s
 def request : Bool := %s
@@ -99,12 +93,12 @@ theorem held_bytes (c : Chunk) (t : Reservation) (start finish : Arena)
 
 theorem admitted_append (steps : Writes l start a) (b : Nat) (s : Receive.State)
     (count : Int) (positive : 0 < count) (bytes : Int → UInt8) :
-    let binding := prepared b (a b).stop
-    let completed := Receive.Source.matched {s with binding} count
-    freshStart (a b).stop = completed.cursor ∧ retryStart binding = completed.cursor ∧
+    let selected := {s with active := b, ends := fun i => (a i).stop}
+    let completed := Receive.Source.matched selected count
+    Receive.Source.writable selected = ⟨b,completed.cursor⟩ ∧
     completed.length = (a b).stop+count ∧ Writes l start (writeSuffix a b completed.length bytes) := by
-  simp only [Receive.Source.matched_fields,Receive.complete,Int.not_le.mpr positive,ite_false,
-    prepared,freshStart,retryStart,true_and]
+  simp only [Receive.Source.writable_suffix,Receive.Source.matched_fields,Receive.complete,
+    Int.not_le.mpr positive,ite_false,Receive.State.binding,true_and]
   exact .append steps b _ bytes (by omega)
 
 theorem selected_rotation (steps : Writes l start a) (b : Nat) (replacement : Block)

@@ -11,6 +11,7 @@ package urex
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/kont"
@@ -34,11 +35,14 @@ func (s *Session) Endpoint() *sess.Endpoint { return s.endpoint }
 // connection with a [sess.Endpoint]. The protocol function receives the
 // connection handle and the peer endpoint, allowing the protocol to
 // describe a full connection lifecycle using sess session-typed effects.
+// Several paths to one instance in a runtime graph start the protocol once,
+// even if it returns immediately or the guard rejects it. Each live visit
+// still forwards the accept. Standalone use must deliver each accept once.
 //
-// Users write the protocol in the Cont-world ([kont.Eff]) for ergonomic
-// composition. The runtime converts it to the Expr-world via [kont.Reify]
-// and steps it with [kont.StepExpr], achieving defunctionalized stepping
-// without per-step closure allocation.
+// [kont.Reify] runs the returned [kont.Eff] up to its first operation or
+// return. [sess.Step] exposes that result. If the factory closes the
+// connection in a bound runtime, the middleware skips both the computation
+// and the next handler's accept callback.
 //
 // An optional guard requirement can be set via [WithSessionMwGuard] to gate
 // resumption before advancing the session protocol.
@@ -54,11 +58,13 @@ func (s *Session) Endpoint() *sess.Endpoint { return s.endpoint }
 // When installed in a Runtime, remaining session state is discarded after the
 // root Disconnect callback returns, even if a wrapper suppressed delivery.
 // Standalone use must deliver HandleDisconnect or HandleStop for cleanup.
+// The option list is copied now and applied to each fresh handler.
 func SessionMiddleware(protocol func(conn Conn, peer *sess.Endpoint) kont.Eff[struct{}], opts ...SessionMwOption) Middleware {
+	opts = slices.Clone(opts)
 	return func(next Handler) Handler {
 		h := &sessionHandler{
 			delegatingHandler: delegatingHandler{next: next},
-			rt:                newRuntimeRef(nil),
+			rt:                new(protocolRuntime),
 			protocol:          protocol,
 			sessions:          make(map[Conn]*sessionState),
 		}
@@ -89,120 +95,122 @@ func WithSessionMwGuardExpr(req ConnReqExpr) SessionMwOption {
 
 type sessionState struct {
 	driver    *sess.Endpoint
-	peer      *sess.Endpoint
 	sv        ConnSuspensionView
 	admission *connSendState
 }
 
-// sessionAdvance resumes a suspended session protocol computation.
-// When progress is true, the ambient context evolves via [evolveLastDataAt].
-// Returns the next suspension view (zero when ended) and whether the guard held
-// before every attempted operation.
-func sessionAdvance(ss *sessionState, progress bool, rt *Runtime, guard ConnReqExpr) (ConnSuspensionView, bool) {
-	if ss == nil || ss.sv.Suspension == nil {
-		return ConnSuspensionView{}, true
+func (ss *sessionState) start(rt *Runtime, conn Conn, listener Listener, protocol kont.Eff[struct{}]) {
+	// The factory has returned. It may have closed conn before Reify
+	// can run the first part of the protocol.
+	if !connDispatchContinues(rt, conn, ss.admission) {
+		return
 	}
+	expr := kont.Reify(protocol)
+	ctx := NewConnContext(conn, listener)
+	_, susp := sess.Step(expr)
+	ss.observe(rt, ctx, susp)
+}
+
+// Initial stepping and a successful resume can both run application code.
+// Only expose a fresh suspension to its guard on the original admission.
+func (ss *sessionState) observe(rt *Runtime, ctx ConnContext, susp *kont.Suspension[struct{}]) {
+	if susp != nil && !connDispatchContinues(rt, ctx.Conn, ss.admission) {
+		susp.Discard()
+		susp = nil
+	}
+	ss.sv = cove.ObserveSuspension(ctx, susp)
+}
+
+func (ss *sessionState) discard() {
+	if ss.sv.Suspension != nil {
+		ss.sv.Discard()
+		ss.sv = ConnSuspensionView{}
+	}
+}
+
+// advance returns false only on guard rejection. The caller owns the
+// detached session until the protocol ends or an operation blocks.
+func (ss *sessionState) advance(progress bool, rt *Runtime, guard ConnReqExpr) bool {
 	ctx := ss.sv.Ctx
 	if progress {
 		ctx = evolveLastDataAt(ctx)
 	}
-	for {
-		if !cove.NeedExpr(ss.sv.Ctx, guard) {
-			ss.sv.Discard()
-			return ConnSuspensionView{}, false
+	for ss.sv.Suspension != nil {
+		ok := cove.NeedExpr(ss.sv.Ctx, guard)
+		if !ok || !connDispatchContinues(rt, ctx.Conn, ss.admission) {
+			ss.discard()
+			return ok
 		}
-		if !connDispatchContinues(rt, ctx.Conn, ss.admission) {
-			ss.sv.Discard()
-			return ConnSuspensionView{}, true
+		_, next, err := sess.Advance(ss.driver, ss.sv.Suspension)
+		if err != nil {
+			// A blocked attempt keeps both the suspension and its original context.
+			if !errors.Is(err, ErrWouldBlock) {
+				ss.discard()
+			}
+			break
 		}
-		_, nextSusp, err := sess.Advance[struct{}](ss.driver, ss.sv.Suspension)
-		if err != nil && !errors.Is(err, ErrWouldBlock) {
-			ss.sv.Discard()
-			return ConnSuspensionView{}, true
-		}
-		if errors.Is(err, ErrWouldBlock) {
-			// Unconsumed: suspension and context preserved.
-			return ss.sv, true
-		}
-		if nextSusp == nil {
-			return ConnSuspensionView{}, true
-		}
-		ss.sv = cove.ObserveSuspension[ConnContext, struct{}](ctx, nextSusp)
+		ss.observe(rt, ctx, next)
 	}
+	return true
 }
 
 // sessionCleanup discards the session for a disconnected connection.
 func sessionCleanup(sessions map[Conn]*sessionState, conn Conn) {
-	ss := sessions[conn]
-	if ss != nil {
-		if ss.sv.Suspension != nil {
-			ss.sv.Discard()
-		}
+	if ss := sessions[conn]; ss != nil {
+		ss.discard()
 		delete(sessions, conn)
 	}
 }
 
 // sessionShutdown discards all active sessions during shutdown.
 func sessionShutdown(sessions map[Conn]*sessionState) {
-	for conn, ss := range sessions {
-		if ss != nil {
-			if ss.sv.Suspension != nil {
-				ss.sv.Discard()
-			}
-			ss.sv = ConnSuspensionView{}
-			ss.driver = nil
-			ss.peer = nil
-		}
-		delete(sessions, conn)
+	for conn := range sessions {
+		sessionCleanup(sessions, conn)
 	}
 }
 
 type sessionHandler struct {
 	delegatingHandler
-	rt       *runtimeRef
+	rt       *protocolRuntime
 	protocol func(Conn, *sess.Endpoint) kont.Eff[struct{}]
 	sessions map[Conn]*sessionState
 	guard    ConnReqExpr
 }
 
 func (h *sessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	rt := h.rt.get()
-	admission := connAdmission(rt, conn)
-	driver, peer := sess.New()
-	expr := kont.Reify(h.protocol(conn, peer))
-	connCtx := NewConnContext(conn, listener)
-	_, susp := kont.StepExpr[struct{}](expr)
-
-	if susp != nil {
-		sv, ok := cove.CheckSuspensionExpr(connCtx, susp, h.guard)
-		if !ok || !connDispatchContinues(rt, conn, admission) {
-			susp.Discard()
-		} else {
-			h.sessions[conn] = &sessionState{
-				driver:    driver,
-				peer:      peer,
-				sv:        sv,
-				admission: admission,
-			}
-		}
-	}
-	if connDispatchContinues(rt, conn, admission) {
+	if !firstProtocolAccept(h.rt, conn, h.sessions) {
 		h.next.HandleAccept(ctx, conn, listener)
+		return
 	}
+	rt := h.rt.get()
+	driver, peer := sess.New()
+	ss := sessionState{driver: driver, admission: connAdmission(rt, conn)}
+	ss.start(rt, conn, listener, h.protocol(conn, peer))
+	if ss.sv.Suspension != nil && !cove.NeedExpr(ss.sv.Ctx, h.guard) {
+		ss.discard()
+	}
+	if !connDispatchContinues(rt, conn, ss.admission) {
+		ss.discard()
+		return
+	}
+	if ss.sv.Suspension != nil {
+		h.sessions[conn] = new(ss)
+	}
+	h.next.HandleAccept(ctx, conn, listener)
 }
 
 func (h *sessionHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(h.rt.get(), conn)
+	admission := borrowAdmission(h.rt.get(), conn)
 	h.advanceSession(conn, true)
-	if connDispatchContinues(h.rt.get(), conn, admission) {
+	if admission.live() {
 		h.next.HandleData(ctx, conn, data)
 	}
 }
 
 func (h *sessionHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
-	admission := connAdmission(h.rt.get(), conn)
+	admission := borrowAdmission(h.rt.get(), conn)
 	h.advanceSession(conn, false)
-	if connDispatchContinues(h.rt.get(), conn, admission) {
+	if admission.live() {
 		h.next.HandleWritten(ctx, conn, n)
 	}
 }
@@ -213,7 +221,7 @@ func (h *sessionHandler) advanceSession(conn Conn, progress bool) {
 		return
 	}
 	delete(h.sessions, conn)
-	ss.sv, _ = sessionAdvance(ss, progress, h.rt.get(), h.guard)
+	ss.advance(progress, h.rt.get(), h.guard)
 	if ss.sv.Suspension != nil {
 		h.sessions[conn] = ss
 	}
@@ -228,6 +236,7 @@ func (h *sessionHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 }
 
 func (h *sessionHandler) finalizeDisconnect(conn Conn) {
+	h.rt.retireAccept(conn)
 	sessionCleanup(h.sessions, conn)
 }
 
@@ -277,7 +286,7 @@ func (h *sessionHandler) HandleStop(ctx context.Context) {
 // the runtime; do not resume them from outside the event loop.
 type SessionHandler struct {
 	NoopHandler
-	rt       *runtimeRef
+	rt       *protocolRuntime
 	protocol func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}]
 	sessions map[Conn]*sessionState
 	guard    ConnReqExpr
@@ -307,13 +316,11 @@ func WithSessionGuardExpr(req ConnReqExpr) SessionOption {
 // is installed.
 func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}], opts ...SessionOption) *SessionHandler {
 	h := &SessionHandler{
-		rt:       newRuntimeRef(rt),
+		rt:       &protocolRuntime{rt: rt},
 		protocol: protocol,
 		sessions: make(map[Conn]*sessionState),
 	}
-	for _, opt := range opts {
-		opt(h)
-	}
+	applyOptions(opts, func(opt SessionOption) { opt(h) })
 	return h
 }
 
@@ -323,32 +330,23 @@ func (h *SessionHandler) boundRuntime() *Runtime  { return h.rt.get() }
 func (h *SessionHandler) runtime() *Runtime { return h.rt.get() }
 
 // HandleAccept starts the session protocol for conn, checking the guard before
-// each session operation.
+// each session operation. Several paths to this handler in a runtime graph
+// share one start. Standalone callers should deliver each accept once. A
+// repeated call preserves a suspended session. With a bound runtime, closing
+// conn in the factory prevents the returned computation from running.
 func (h *SessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	rt := h.runtime()
-	admission := connAdmission(rt, conn)
-	driver, peer := sess.New()
-	expr := kont.Reify(h.protocol(conn, peer, rt))
-	connCtx := NewConnContext(conn, listener)
-	_, susp := kont.StepExpr[struct{}](expr)
-
-	if susp == nil {
-		closeConnAdmission(ctx, rt, conn, admission)
+	if !firstProtocolAccept(h.rt, conn, h.sessions) {
 		return
 	}
-	ss := sessionState{
-		driver:    driver,
-		peer:      peer,
-		sv:        cove.ObserveSuspension[ConnContext, struct{}](connCtx, susp),
-		admission: admission,
-	}
-	var guardOK bool
-	ss.sv, guardOK = sessionAdvance(&ss, false, rt, h.guard)
-	if !guardOK && rt != nil {
+	rt := h.runtime()
+	driver, peer := sess.New()
+	ss := sessionState{driver: driver, admission: connAdmission(rt, conn)}
+	ss.start(rt, conn, listener, h.protocol(conn, peer, rt))
+	if !ss.advance(false, rt, h.guard) && rt != nil {
 		rt.handler.HandleError(ctx, &GuardViolation{Conn: conn, Failed: "session accept guard"})
 	}
 	if ss.sv.Suspension == nil {
-		closeConnAdmission(ctx, rt, conn, admission)
+		closeConnAdmission(ctx, rt, conn, ss.admission)
 		return
 	}
 	h.sessions[conn] = new(ss)
@@ -373,9 +371,7 @@ func (h *SessionHandler) advanceSession(ctx context.Context, conn Conn, progress
 	// disconnect must not discard it or remove a replacement session.
 	delete(h.sessions, conn)
 	rt := h.runtime()
-	var guardOK bool
-	ss.sv, guardOK = sessionAdvance(ss, progress, rt, h.guard)
-	if !guardOK && rt != nil {
+	if !ss.advance(progress, rt, h.guard) && rt != nil {
 		rt.handler.HandleError(ctx, &GuardViolation{Conn: conn, Failed: "session guard"})
 	}
 	if ss.sv.Suspension == nil {
@@ -391,6 +387,7 @@ func (h *SessionHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 }
 
 func (h *SessionHandler) finalizeDisconnect(conn Conn) {
+	h.rt.retireAccept(conn)
 	sessionCleanup(h.sessions, conn)
 }
 

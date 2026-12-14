@@ -13,6 +13,7 @@ import (
 
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
 )
 
 func TestNativeSingleBlockReceiveRetry(t *testing.T) {
@@ -33,17 +34,73 @@ func TestNativeSingleBlockReceiveRetry(t *testing.T) {
 		}
 	}
 	checkRetry() // SQ refusal before a target acquired the suffix.
-	c.receiving.phase = inputInFlight
+	c.state.receiving = inputInFlight
 	if _, err := f.inputBuffer(c); err != ErrWouldBlock {
 		t.Fatalf("overlapping receive: %v", err)
 	}
 	f.inputComplete(c, 0) // A target returned without any bytes.
 	checkRetry()
-	c.receiving.phase = inputInFlight
+	c.state.receiving = inputInFlight
 	f.inputComplete(c, 1)
 	c.cursor = c.length
 	if _, err := f.inputBuffer(c); err != ErrWouldBlock || b.generation != last || b.end != 1 {
 		t.Fatalf("next incarnation: generation=%d end=%d error=%v", b.generation, b.end, err)
+	}
+}
+
+func TestNativeReceiveSuffixAcrossClose(t *testing.T) {
+	f, _, e := nativeStateOptions(t, FramedOptions{Residents: 1, Blocks: 4, Records: 4, InputBlocks: 2})
+	rt, c := f.runtime, &f.conns[e.slot]
+	conn := e.owner.lookup(e).admission.Conn
+	rt.closing = make(map[Conn]struct{})
+	rt.recvStarter = func(Conn) error { return ErrWouldBlock }
+	check := func(phase inputPhase) {
+		t.Helper()
+		w := rt.snapshotWorld()
+		if c.state.receiving != phase || hasConn(w.ReadingConns, conn) != (phase == inputInFlight) || !RuntimeWorldValid(w) {
+			t.Fatalf("want phase %d, got %d with world %+v", phase, c.state.receiving, w)
+		}
+	}
+
+	// Rotate, then append after three initialized bytes in the second block.
+	full := len(c.inputs[0].data)
+	c.inputs[0].end, c.inputs[0].generation = full, ^uint64(0)
+	c.cursor, c.length = full, full
+	if _, err := f.inputBuffer(c); err != nil || c.active != 1 {
+		t.Fatalf("rotate to second block: active=%d, err=%v", c.active, err)
+	}
+	b := &c.inputs[1]
+	copy(b.data[:], "abc")
+	c.state.receiving = inputInFlight
+	rt.onRecv(t.Context(), &uring.CQEView{Res: 3}, int32(conn))
+	c.cursor = c.length
+	for attempt := range 2 {
+		if err := rt.startRecv(conn, &c.state); err != ErrWouldBlock {
+			t.Fatalf("refusal %d: %v", attempt, err)
+		}
+		check(inputPrepared)
+		if buf := rt.connBufs[conn]; len(buf) != full-3 || &buf[0] != &b.data[3] {
+			t.Fatal("retry changed the writable suffix")
+		}
+		c.state.receiving = inputInFlight
+		if attempt == 0 {
+			rt.onRecv(t.Context(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
+			check(inputPrepared)
+		}
+	}
+	suffix := rt.connBufs[conn]
+	if !rt.beginClose(conn) || c.cursor != 0 || c.length != 0 {
+		t.Fatal("logical close did not discard decoder input")
+	}
+	check(inputInFlight)
+	copy(suffix, "de")
+	rt.onRecv(t.Context(), &uring.CQEView{Res: 2}, int32(conn))
+	check(inputIdle)
+	if c.active != 1 || c.cursor != 3 || c.length != 5 || b.end != 5 || c.inputs[0].end != full {
+		t.Fatalf("late completion: block=%d unread=[%d,%d) end=%d", c.active, c.cursor, c.length, b.end)
+	}
+	if got := string(b.data[:b.end]); got != "abcde" {
+		t.Fatalf("late append changed the initialized prefix: %q", got)
 	}
 }
 
@@ -119,7 +176,7 @@ func TestNativeSuffixAndRotationCorrespondence(t *testing.T) {
 			t.Fatal("rejection changed receive offset")
 		}
 		buf[0] = value
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, 1)
 		f.receive(context.Background(), c, &uring.CQEView{Res: 1})
 		f.decode(c)
@@ -186,7 +243,7 @@ func TestChunkLoanReturnSubsets(t *testing.T) {
 					t.Fatalf("full receive %d: %v", i, err)
 				}
 				buf[0], buf[1], buf[2], buf[3] = 0xfe, 0x1f, 0xfd, byte(i+1)
-				c.receiving.phase = inputInFlight
+				c.state.receiving = inputInFlight
 				f.inputComplete(c, len(buf))
 				if !f.decode(c) {
 					t.Fatal("full frame made no progress")
@@ -219,8 +276,8 @@ func TestChunkLoanReturnSubsets(t *testing.T) {
 				if returned&second == second {
 					wantBlock = 1 // The last receive left this block active.
 				}
-				if c.receiving.block != wantBlock {
-					t.Fatalf("pair %04b, returns %04b: prepared block %d, want %d", first, returned, c.receiving.block, wantBlock)
+				if c.active != wantBlock {
+					t.Fatalf("pair %04b, returns %04b: prepared block %d, want %d", first, returned, c.active, wantBlock)
 				}
 			}
 			p.state.stop(e)
@@ -250,6 +307,15 @@ func TestChunkLoanReturnSubsets(t *testing.T) {
 // Both residents already have matched input before the first callback runs.
 // A single-visit quantum makes admission of the second resident observable.
 func TestFramedPumpShutdownCut(t *testing.T) {
+	t.Run("initial", func(t *testing.T) { checkPumpShutdownCut(t, 0, 0) })
+	t.Run("rotated", func(t *testing.T) { checkPumpShutdownCut(t, 2, 0) })
+	t.Run("send first", func(t *testing.T) { checkPumpShutdownCut(t, 3, 0) })
+	t.Run("offset read", func(t *testing.T) { checkPumpShutdownCut(t, 2, 1) })
+	t.Run("offset send", func(t *testing.T) { checkPumpShutdownCut(t, 3, 1) })
+}
+
+func checkPumpShutdownCut(t *testing.T, start, lag int) {
+	t.Helper()
 	var seen []byte
 	var r *Runtime
 	f, err := NewFramed(FramedOptions{Residents: 2, InputBlocks: 2, Quantum: 1, OnChunk: func(_ Endpoint, c InputChunk) {
@@ -286,12 +352,14 @@ func TestFramedPumpShutdownCut(t *testing.T) {
 			t.Fatal(err)
 		}
 		buf[0], buf[1] = 1, byte('a'+e.slot)
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, 2)
 	}
+	f.pumpStart, f.readLag = start, lag
+	slot := start / 2
 	r.dispatchActive = true
-	if !f.pump(context.Background()) || string(seen) != "a" || f.conns[1].cursor != 0 {
-		t.Errorf("new resident visited after callback shutdown: delivered %q, second cursor %d", seen, f.conns[1].cursor)
+	if !f.pump(context.Background()) || len(seen) != 1 || seen[0] != "ab"[slot] || f.conns[1-slot].cursor != 0 {
+		t.Errorf("callback shutdown from direction %d: delivered %q, next cursor %d", start, seen, f.conns[1-slot].cursor)
 	}
 }
 
@@ -323,7 +391,7 @@ func TestChunkLoanIssuedView(t *testing.T) {
 			t.Fatal(err)
 		}
 		copy(buf, data)
-		c.receiving.phase = inputInFlight
+		c.state.receiving = inputInFlight
 		f.inputComplete(c, len(data))
 		if !f.decode(c) || len(held) != i+1 {
 			t.Fatal("missing loan")

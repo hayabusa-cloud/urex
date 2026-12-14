@@ -10,6 +10,7 @@ package urex
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -61,24 +62,49 @@ func (m Middleware) Right(outer Middleware) Middleware {
 	}
 }
 
-// Apply wraps h with the given middlewares. Middlewares are applied in
-// reverse order so that the first middleware in the list is the outermost
-// (i.e., executed first on each event).
+// Apply wraps h from last to first, so the first middleware is outermost.
+// Replacing entries in mws during construction does not change this chain.
 func Apply(h Handler, mws ...Middleware) Handler {
-	for i := len(mws) - 1; i >= 0; i-- {
-		h = mws[i](h)
+	if len(mws) == 0 {
+		return h
+	}
+	last := len(mws) - 1
+	outer := make([]Middleware, last)
+	copy(outer, mws)
+	return wrapHandler(mws[last](h), outer)
+}
+
+func wrapHandler(h Handler, layers []Middleware) Handler {
+	for _, layer := range slices.Backward(layers) {
+		h = layer(h)
 	}
 	return h
 }
 
 // Chain composes multiple middlewares into a single [Middleware].
-// The first middleware in the list is the outermost.
+// It captures the middleware values now and calls them on each installation.
+// The first middleware is outermost.
 // Equivalent to folding with [Middleware.Left]:
 //
 //	Chain(a, b, c) ≡ a.Left(b).Left(c)
 func Chain(mws ...Middleware) Middleware {
+	layers := slices.Clone(mws)
 	return func(next Handler) Handler {
-		return Apply(next, mws...)
+		return wrapHandler(next, layers)
+	}
+}
+
+// A custom option can reuse the caller's slice. Save the pending options
+// before calling the first one.
+func applyOptions[O any](opts []O, apply func(O)) {
+	if len(opts) == 0 {
+		return
+	}
+	rest := make([]O, len(opts)-1)
+	copy(rest, opts[1:])
+	apply(opts[0])
+	for _, opt := range rest {
+		apply(opt)
 	}
 }
 
@@ -217,6 +243,9 @@ func ConnectMiddleware(wrap func(next Handler) func(context.Context, Conn)) Midd
 }
 
 // WrittenMiddleware creates a [Middleware] that intercepts write completion events.
+// If every path skips the waiting [EffHandler], the runtime discards that
+// effect wait and closes the original connection when written delivery ends.
+// A public [Runtime.Send] has no such waiter.
 func WrittenMiddleware(wrap func(next Handler) func(context.Context, Conn, int)) Middleware {
 	return func(next Handler) Handler {
 		return &handlerFunc{delegatingHandler: delegatingHandler{next: next}, written: wrap(next)}

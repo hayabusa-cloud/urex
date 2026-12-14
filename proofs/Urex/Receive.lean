@@ -13,12 +13,59 @@ structure Binding where
 
 /-- Projection of one connection. Each index denotes its own physical block. -/
 structure State where
-  binding : Binding
   phase : Phase
   active : Nat
   cursor : Int
   length : Int
   ends : Nat → Int
+
+/-- Only fresh preparation can select a different block. The decoder's
+    cursor may be cleared independently while a target is outstanding. -/
+def State.binding (s : State) : Binding := ⟨s.active, s.ends s.active⟩
+
+def State.offer (s : State) (fresh : Option Binding) : Option Binding :=
+  match s.phase with
+  | .idle => fresh
+  | .prepared => some s.binding
+  | .inFlight => none
+
+def State.loan (s : State) : Option Binding :=
+  if s.phase = .inFlight then some s.binding else none
+
+/-- Exact information needed by the next receive offer and the host.
+    A failed fresh allocation distinguishes a retry from a new offer. -/
+theorem observation_iff (s t : State) :
+    (s.loan = t.loan ∧ ∀ fresh, s.offer fresh = t.offer fresh) ↔
+      s.phase = t.phase ∧ (s.phase ≠ .idle → s.binding = t.binding) := by
+  cases hs : s.phase <;> cases ht : t.phase <;>
+    simp [State.loan, State.offer, hs, ht] <;> exact ⟨none, by simp⟩
+
+/-- Given the host loan, which possible fresh allocations distinguish all
+    receive decisions? No single successful binding can cover every retry. -/
+theorem probes_iff (probe : Option Binding → Prop) :
+    (∀ s t : State, s.loan = t.loan →
+      (∀ x, probe x → s.offer x = t.offer x) → ∀ x, s.offer x = t.offer x) ↔
+      ∀ b : Binding, ∃ x, probe x ∧ x ≠ some b := by
+  constructor
+  · intro detects b
+    let s : State := ⟨.idle, b.block, b.offset, b.offset, fun _ => b.offset⟩
+    have disjoint : ¬∀ x, probe x → x = some b := by
+      intro agree
+      have bad := detects s {s with phase := .prepared} rfl agree none
+      contradiction
+    simpa using disjoint
+  · intro separates s t loan agree x
+    obtain ⟨u, hu, us⟩ := separates s.binding
+    obtain ⟨v, hv, vt⟩ := separates t.binding
+    have left := agree u hu
+    have right := agree v hv
+    cases hs : s.phase <;> cases ht : t.phase <;>
+      simp [State.loan, State.offer, hs, ht] at loan left right ⊢ <;> grind
+
+theorem single_probe_iff (x : Option Binding) :
+    (∀ s t : State, s.loan = t.loan → s.offer x = t.offer x →
+      ∀ y, s.offer y = t.offer y) ↔ x = none := by
+  simpa using (probes_iff (· = x)).trans (by cases x <;> simp : _ ↔ x = none)
 
 def State.setEnd (s : State) (block : Nat) (stop : Int) : State :=
   {s with ends := fun i => if i = block then stop else s.ends i}
@@ -43,6 +90,32 @@ def complete (s : State) (res : Int) : State :=
     let stop := s.binding.offset + res
     {s.setEnd s.binding.block stop with
       phase := .idle, active := s.binding.block, cursor := s.binding.offset, length := stop}
+
+/-- One preparation until the first positive completion. Refusal leaves
+    the state unchanged. Discard can intervene on either side of issue. -/
+inductive Pending (initial : State) : State → Prop where
+  | start (ready : initial.phase = .prepared) : Pending initial initial
+  | issue {s} (prior : Pending initial s) (ready : s.phase = .prepared) :
+      Pending initial {s with phase := .inFlight}
+  | retry {s} (prior : Pending initial s) (held : s.phase = .inFlight)
+      (res : Int) (empty : res ≤ 0) : Pending initial (complete s res)
+  | discard {s} (prior : Pending initial s) : Pending initial {s with cursor := 0, length := 0}
+
+theorem Pending.stable {initial s : State} (h : Pending initial s) :
+    s.binding = initial.binding := by
+  induction h with
+  | start => rfl
+  | issue _ _ ih | discard _ ih => exact ih
+  | retry _ _ _ empty ih =>
+    rw [complete, ite_eq_left empty]
+    exact ih
+
+theorem Pending.completed {initial s : State} (h : Pending initial s)
+    (held : s.phase = .inFlight) (res : Int) (positive : 0 < res) :
+    s.loan = some initial.binding ∧
+    (complete s res).unread =
+      ⟨initial.binding.block, initial.binding.offset, initial.binding.offset + res⟩ := by
+  simp [State.loan, held, complete, Int.not_le.mpr positive, State.unread, h.stable]
 
 def advance (s : State) (n : Int) : State := {s with cursor := s.cursor+n}
 

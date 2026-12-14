@@ -203,6 +203,13 @@ func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
 				replacement = replaceLifetimeConn(t, rt, conn, peer)
 				replaced = true
 			}
+			retire := func(conn urex.Conn, next kont.Eff[struct{}]) kont.Eff[struct{}] {
+				replace(conn)
+				return kont.Bind(kont.Pure(conn), func(urex.Conn) kont.Eff[struct{}] {
+					t.Error("started a retired protocol on the replacement")
+					return next
+				})
+			}
 			next := new(urex.ServeMux)
 			next.OnAccept(func(context.Context, urex.Conn, urex.Listener) { stale++ })
 			var handler urex.Handler
@@ -219,8 +226,9 @@ func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
 				}
 			case "effect":
 				handler = urex.EffMiddleware(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-					replace(conn)
-					return urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+					return retire(conn, urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+						return kont.Pure(struct{}{})
+					}))
 				})(next)
 			case "effect-throw":
 				var ambient urex.Conn
@@ -241,8 +249,9 @@ func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
 				})
 			case "session":
 				handler = urex.SessionMiddleware(func(conn urex.Conn, _ *sess.Endpoint) kont.Eff[struct{}] {
-					replace(conn)
-					return sess.RecvBind(func(int) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+					return retire(conn, sess.RecvBind(func(int) kont.Eff[struct{}] {
+						return kont.Pure(struct{}{})
+					}))
 				})(next)
 			case "filter-accept", "filter-reject":
 				handler = urex.AcceptFilterMiddleware(nil, func(conn urex.Conn, _ urex.Listener) bool {
@@ -419,7 +428,8 @@ func TestProtocolGuardCleanupPreservesReplacement(t *testing.T) {
 }
 
 func TestDataCallbacksPreserveReplacement(t *testing.T) {
-	for _, mode := range []string{"boundary-parser", "dispatcher-code", "guard", "dispatch-guard"} {
+	for _, mode := range []string{"boundary-parser", "dispatcher-code", "guard", "dispatch-guard",
+		"guard-list", "guard-expressions", "same-prefix", "inherited-guard"} {
 		t.Run(mode, func(t *testing.T) {
 			peer := lifetimePeer(t)
 			var rt *urex.Runtime
@@ -464,6 +474,37 @@ func TestDataCallbacksPreserveReplacement(t *testing.T) {
 					tree := new(urex.HandlerTree)
 					tree.Register(1, next)
 					tree.UseGuard(1, 16, guard)
+					tree.Build()
+					handler = urex.NewGuardedCodeDispatcher(tree, next, func([]byte) urex.EventCode { return 1 }, contexts, nil)
+				}
+				handler = urex.WithConnContext(contexts)(handler)
+			case "guard-list", "guard-expressions", "same-prefix", "inherited-guard":
+				contexts := urex.NewConnContextMap()
+				first := func(urex.ConnContext) bool {
+					replace()
+					return true
+				}
+				second := func(urex.ConnContext) bool {
+					t.Error("next guard ran on a replacement connection")
+					return true
+				}
+				switch mode {
+				case "guard-list":
+					handler = urex.GuardMiddleware(nil, contexts,
+						urex.RequireConn("first", first), urex.RequireConn("second", second))(next)
+				case "guard-expressions":
+					handler = urex.GuardExprMiddleware(nil, contexts,
+						urex.RequireConnExpr("first", cove.ExprAtom(first)),
+						urex.RequireConnExpr("second", cove.ExprAtom(second)))(next)
+				default:
+					tree := new(urex.HandlerTree)
+					tree.Register(1, next)
+					depth := uint8(16)
+					if mode == "inherited-guard" {
+						depth = 0
+					}
+					tree.UseGuard(1, depth, cove.ExprAtom(first))
+					tree.UseGuard(1, 16, cove.ExprAtom(second))
 					tree.Build()
 					handler = urex.NewGuardedCodeDispatcher(tree, next, func([]byte) urex.EventCode { return 1 }, contexts, nil)
 				}

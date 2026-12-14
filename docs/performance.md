@@ -7,6 +7,8 @@ Run from the repository root on native Linux 6.18+ with `io_uring` enabled and t
 | Question | Benchmark | What the comparison includes |
 |---|---|---|
 | What does the public framed send API cost for a fixed echo? | `BenchmarkNativeFramedRoundTrip32` | `Capability` and `Direct` express the same 32-byte framed plan over a Unix stream pair. Both include copies, guards, quota, socket I/O and receipt return. |
+| What does separating read and write visits cost? | `BenchmarkNativePumpPressure` | Each iteration retries one prepared read and one queued write per resident with every context busy. `ReadFirst` and `SendFirst` compare one resident with and without a trailing read. `AlignedPair` and `OffsetPair` compare two residents with shared and separate visits. |
+| How many attempts does a full queue cost? | `BenchmarkRuntimeRouteRetryPressure`, `BenchmarkRawSendRetryPressure`, `BenchmarkRawReceiveRetryPressure` | Each iteration runs one deferred pass against a refusing submission hook. The size is the number of entries per class. The route case combines connects, accepts and timers. Compare `attempts/op` as the backlog grows. |
 | What does workflow control cost? | `BenchmarkWorkflowRoundTrip32` | `Lowered`, `Direct` and `Interpreted` run the same 32-byte TCP request/reply with an inbox and native output. |
 | How does a byte stream or UDP exchange run? | `BenchmarkNativeByteStreamRoundTrip33`, `BenchmarkNativeDatagramRoundTrip32`, `BenchmarkNativePacketAttemptRoundTrip32` | Byte streams carry unframed bytes. The UDP attempt workload adds a producer wait and packet recovery to the loopback exchange. |
 | Where does time go in policy or dispatch? | `BenchmarkPolicyLifecycle`, `BenchmarkPolicyCycle`, `BenchmarkHandlerTreeSearch` | Lifecycle compares direct and residual transitions. Cycle includes admission through retirement. Tree search times lookup with the tree and inherited guard already built. |
@@ -18,7 +20,7 @@ Each job publishes its samples, summary and runner details as `urex-benchmarks-<
 
 The Go test alarm stops before benchmarks begin, so the workflow uses an external 120-second timeout for each invocation, including setup and calibration.
 
-To reproduce the two batches for a pair of workloads, compile once and run the binary twice.
+To take two batches for selected workloads, compile once and run the binary twice.
 
 ```sh
 (
@@ -26,7 +28,7 @@ To reproduce the two batches for a pair of workloads, compile once and run the b
   go test -c -o urex.test .
   for _ in 1 2; do
     GOMAXPROCS=1 timeout --kill-after=5s 120s ./urex.test -test.timeout=120s -test.run '^$' \
-      -test.bench '^(BenchmarkNativeFramedRoundTrip32|BenchmarkWorkflowRoundTrip32)$' \
+      -test.bench '^(BenchmarkNativeFramedRoundTrip32|BenchmarkNativePumpPressure|BenchmarkWorkflowRoundTrip32)$' \
       -test.cpu=1 -test.benchmem -test.benchtime=200ms -test.count=5
   done
 )

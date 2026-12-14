@@ -6,7 +6,7 @@ namespace Urex.Receipt.Pump
 
 inductive Atom where
   | noOwner | stale | live | pending | stopping | inputEnd | drained | multiple | noLoans
-  | reading | queued | host | outputEnd | outputDone | emptyQueue | decoded | notBlocked | failed
+  | reading | prepared | queued | host | outputEnd | outputDone | emptyQueue | decoded | notBlocked | failed
   deriving DecidableEq
 
 inductive Guard where
@@ -14,7 +14,7 @@ inductive Guard where
   deriving DecidableEq
 
 inductive Action where
-  | decode | recv | send | shutdown | abort | progress | markOutput | endNotice
+  | decode | recv | send | rememberRead | remember | shutdown | abort | progress | markOutput | endNotice
   deriving DecidableEq, Repr
 
 inductive Code where
@@ -47,30 +47,36 @@ def endGuard := both (both (both (both (read .outputEnd) (neg (read .outputDone)
 
 /-- An error aborts this connection's turn. SQ pressure continues with the
     next enabled direction. Re-read every guard after each effectful call. -/
-def attempt (a : Action) (next : Code) : Code :=
+def attempt (a : Action) (next : Code) (blocked : Code := next) : Code :=
   act a (branch (read .notBlocked)
-    (act .progress (branch (read .failed) (act .abort done) next)) next)
+    (act .progress (branch (read .failed) (act .abort done) next)) blocked)
 
-def checked : Code :=
+/-- The output segment owns the decoder budget and shutdown. A split
+    resident returns for input only, with a fresh liveness check. -/
+def segment (rx tx : Bool) : Code :=
   let finish := branch endGuard
     (act .shutdown (branch (read .failed) (act .abort (act .progress done))
       (act .markOutput (act .endNotice (act .progress done))))) done
-  let send := branch sendGuard (attempt .send finish) finish
-  let receive := branch recvGuard (attempt .recv send) send
+  let send := if tx then branch sendGuard (attempt .send finish (act .remember finish)) finish else done
+  let refused := branch (read .prepared) (act .rememberRead send) send
+  let receive := if rx then branch recvGuard (attempt .recv send refused) send else send
   let resume := branch (either (neg (read .live)) (read .stopping)) done receive
   branch (either (either (read .noOwner) (read .stale)) (neg (read .live))) done
-    (branch (read .pending) done (act .decode (branch (read .decoded) (act .progress resume) resume)))
+    (branch (read .pending) done (if tx then
+      act .decode (branch (read .decoded) (act .progress resume) resume) else receive))
 
-theorem refused_continues (ops : Semantics σ) (s : σ) (a : Action) (next : Code)
+def checked := segment true true
+
+theorem refused_continues (ops : Semantics σ) (s : σ) (a : Action) (next retry : Code)
     (blocked : ops.observe (ops.call s a) .notBlocked = false) :
-    run ops s (attempt a next) =
-      let later := run ops (ops.call s a) next; (later.1,a :: later.2) := by
+    run ops s (attempt a next retry) =
+      let later := run ops (ops.call s a) retry; (later.1,a :: later.2) := by
   simp [attempt,run,Guard.eval,Guard.evalM,blocked]
 
-theorem fault_leaves_turn (ops : Semantics σ) (s : σ) (a : Action) (next : Code)
+theorem fault_leaves_turn (ops : Semantics σ) (s : σ) (a : Action) (next retry : Code)
     (passed : ops.observe (ops.call s a) .notBlocked = true)
     (failed : ops.observe (ops.call (ops.call s a) .progress) .failed = true) :
-    (run ops s (attempt a next)).2 = [a,.progress,.abort] := by simp [attempt,run,Guard.eval,Guard.evalM,passed,failed]
+    (run ops s (attempt a next retry)).2 = [a,.progress,.abort] := by simp [attempt,run,Guard.eval,Guard.evalM,passed,failed]
 
 /-- The concrete lowering reads these observations on demand. A stopped owner
     may decode and update progress, then cannot start either host operation. -/
@@ -83,17 +89,18 @@ theorem post_decode_stop (ops : Semantics σ) (s : σ)
   have one := stopped _ (Or.inl rfl)
   have two := stopped _ (Or.inr rfl)
   cases decoded : ops.observe (ops.call s .decode) .decoded <;>
-    simp [checked,run,Guard.eval,Guard.evalM,Bind.bind,Pure.pure,own,valid,live,ready,decoded,one,two]
+    simp [checked,segment,run,Guard.eval,Guard.evalM,Bind.bind,Pure.pure,own,valid,live,ready,decoded,one,two]
 
 /-- A connected endpoint has both directions ready and both submissions
     encounter SQ pressure. The pending output must receive its turn. -/
 def pressureTrace (c : Code) : List Action :=
   let ops : Semantics Unit := ⟨fun _ a => match a with
-    | .live | .drained | .multiple | .queued | .failed => true
+    | .live | .drained | .multiple | .prepared | .queued | .failed => true
     | _ => false, fun s _ => s⟩
   (run ops () c).2
 
-theorem send_after_recv_pressure : pressureTrace checked = [.decode,.recv,.send] := by decide
+theorem send_after_recv_pressure :
+    pressureTrace checked = [.decode,.recv,.rememberRead,.send,.remember] := by decide
 
 /-- Completing an empty send publishes its receipt synchronously. The callback
     requests shutdown with the output queue empty and graceful end pending. -/

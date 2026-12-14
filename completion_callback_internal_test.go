@@ -29,7 +29,7 @@ func TestReceiveContextDuringCallback(t *testing.T) {
 			t.Cleanup(func() { _ = pair[1].Close() })
 			conn := Conn(pair[0].FD().Raw())
 			rt.openConn(conn)
-			if err := rt.startRecv(conn); err != nil {
+			if err := rt.startRecv(conn, rt.sends[conn]); err != nil {
 				t.Fatal(err)
 			}
 			var target, control takt.Token

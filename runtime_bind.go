@@ -67,6 +67,81 @@ type ConnFinalizer interface {
 	FinalizeConn(Conn)
 }
 
+// connMiddleware transfers cleanup to the graph when the wrapper is
+// registered. An explicit runtime or a reader of shared state can be
+// present before the wrapper and its cleanup hook join the graph.
+type connMiddleware struct {
+	delegatingHandler
+	rt         runtimeRef
+	registered bool
+}
+
+func newConnMiddleware(next Handler, rt *Runtime) connMiddleware {
+	return connMiddleware{delegatingHandler: delegatingHandler{next: next}, rt: runtimeRef{rt: rt}}
+}
+
+func (h *connMiddleware) bindRuntime(rt *Runtime) {
+	h.rt.bindRuntime(rt)
+	h.registered = true
+}
+
+func (h *connMiddleware) boundRuntime() *Runtime { return h.rt.get() }
+
+// Poll excludes nested accepts on one runtime, so only the last visit
+// can repeat. Clear it on retirement before the descriptor can be reused.
+type acceptVisit struct {
+	last Conn
+	seen bool
+}
+
+func (v *acceptVisit) first(conn Conn) bool {
+	if v.seen && v.last == conn {
+		return false
+	}
+	v.last, v.seen = conn, true
+	return true
+}
+
+func (v *acceptVisit) retire(conn Conn) {
+	if v.last == conn {
+		v.seen = false
+	}
+}
+
+type protocolRuntime struct {
+	rt         *Runtime
+	visit      acceptVisit
+	registered bool
+}
+
+func (p *protocolRuntime) bindRuntime(rt *Runtime) {
+	if p != nil {
+		p.rt = rt
+		p.registered = true
+	}
+}
+
+func (p *protocolRuntime) get() *Runtime {
+	if p == nil {
+		return nil
+	}
+	return p.rt
+}
+
+func firstProtocolAccept[T any](p *protocolRuntime, conn Conn, parked map[Conn]*T) bool {
+	if !p.registered {
+		// Standalone delivery has no graph-owned retirement hook.
+		return parked[conn] == nil
+	}
+	return p.visit.first(conn)
+}
+
+func (p *protocolRuntime) retireAccept(conn Conn) {
+	if p != nil {
+		p.visit.retire(conn)
+	}
+}
+
 // connDisconnectFinalizer releases connection state after Disconnect.
 // Runtime invokes it after the outer callback returns, even when that callback
 // suppressed delivery to the state owner.
@@ -88,8 +163,7 @@ type connCloseFinalizer interface {
 //
 // Built-in container handlers that wrap a single downstream handler
 // inherit the implementation from [delegatingHandler] for free; only
-// containers with multiple children (combinedHandler, ServeMux,
-// CodeDispatcher, effMiddlewareHandler) override.
+// containers with multiple children or shared state override it.
 type runtimeChildrenProvider interface {
 	runtimeChildren() []any
 }
@@ -256,6 +330,40 @@ func closeConn(ctx context.Context, rt *Runtime, conn Conn) {
 	}
 }
 
+// callbackAdmission borrows one connection for synchronous dispatch. Raw
+// connections get fresh storage. Framed connections can reuse storage with a
+// new endpoint generation. Retirement invalidates the borrow before callbacks
+// even if outstanding I/O keeps the storage resident.
+type callbackAdmission struct {
+	state      *connSendState
+	generation uint64
+	unbound    bool
+}
+
+func borrowAdmission(rt *Runtime, conn Conn) callbackAdmission {
+	state := connAdmission(rt, conn)
+	if state == nil {
+		return callbackAdmission{unbound: rt == nil}
+	}
+	return callbackAdmission{state: state, generation: state.endpoint.generation}
+}
+
+func (a callbackAdmission) live() bool {
+	return a.unbound || a.state != nil && !a.state.retired && a.state.endpoint.generation == a.generation
+}
+
+func startFanout(rt *Runtime, conn Conn, count int) callbackAdmission {
+	if count < 2 {
+		return callbackAdmission{}
+	}
+	return borrowAdmission(rt, conn)
+}
+
+// The first callback has the caller's authority. Only a sibling needs a check.
+func (a callbackAdmission) allows(i int) bool {
+	return i == 0 || a.live()
+}
+
 // connAdmission captures the identity before a callback can close and replace
 // the connection. Send storage belongs to one admission, even while idle.
 func connAdmission(rt *Runtime, conn Conn) *connSendState {
@@ -269,11 +377,10 @@ func connDispatchContinues(rt *Runtime, conn Conn, admission *connSendState) boo
 	if rt == nil {
 		return true
 	}
-	if rt.isClosing(conn) || rt.sends[conn] != admission {
-		return false
-	}
-	_, ok := rt.connBufs[conn]
-	return ok
+	// beginClose removes the open entry before marking conn closing.
+	// Send storage can outlive that entry until outstanding I/O settles.
+	_, open := rt.connBufs[conn]
+	return open && rt.sends[conn] == admission
 }
 
 func closeConnAdmission(ctx context.Context, rt *Runtime, conn Conn, admission *connSendState) {

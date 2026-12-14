@@ -163,9 +163,10 @@ jobs:
               done
             done
             for layout in unreserved group exact; do row "BenchmarkBuild/$layout" 10 0 "$report/dispatch.txt"; done
+            for layout in ordered swapped; do row "BenchmarkBuildPaths/$layout" 10 0 "$report/dispatch.txt"; done
             for groups in 1 32 1024; do row "BenchmarkBuildGroups/groups=$groups" 10 0 "$report/dispatch.txt"; done
             for depth in 0 32 1024; do row "BenchmarkBuildDepth/empty=$depth" 10 0 "$report/dispatch.txt"; done
-            for site in root split paired branches children; do
+            for site in root split paired blocked swapped branches children; do
               row "BenchmarkBuildInheritance/$site" 10 0 "$report/dispatch.txt"
               for result in hit denyGrant denyBody; do
                 row "BenchmarkGuards/$site/$result" 10 0 "$report/dispatch.txt"
@@ -182,6 +183,7 @@ jobs:
             done
             for index in table map; do
               row "BenchmarkDispatch/path/32768/invalid/$index" 10 0 "$report/dispatch.txt"
+              row "BenchmarkDispatch/swapped/1024/hit/$index" 10 0 "$report/dispatch.txt"
             done
             for layout in split paths; do
               for result in direct alias miss; do
