@@ -54,15 +54,16 @@ const DefaultEffPendingDataLimit = 1 << 20
 // concurrent use from other goroutines. Suspended continuations are owned by
 // the runtime; do not resume them from outside the event loop.
 //
-// Users write protocols in the Cont-world ([kont.Eff]) for ergonomic
-// closure-based composition. The runtime internally converts the
-// protocol to the Expr-world via [kont.Reify] and steps it with
-// [kont.StepExpr], avoiding per-step closure allocations:
+// On accept, [kont.Reify] runs the [kont.Eff] protocol to its first
+// operation or return. [kont.StepExpr] exposes that result. Building
+// subsequent protocol steps can allocate closures.
+//
+// This protocol echoes one read and then closes the connection.
 //
 //	protocol := func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-//	    return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
-//	        return urex.SendThen(conn, data, urex.PerformClose(conn)) // echo once, then close
-//	    })
+//		return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+//			return urex.SendThen(conn, data, urex.PerformClose(conn))
+//		})
 //	}
 //	handler := urex.NewEffHandler(nil, protocol)
 type EffHandler struct {

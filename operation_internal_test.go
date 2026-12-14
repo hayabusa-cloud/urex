@@ -8,19 +8,20 @@ package urex
 
 import (
 	"net"
-	"os"
 	"testing"
 	"time"
 
+	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
 )
 
 func TestBackendOpsSubmitThroughLiveRing(t *testing.T) {
-	syncFile, err := os.CreateTemp(t.TempDir(), "sync")
+	// Keep the completion deadline independent of filesystem writeback.
+	syncFile, err := iofd.NewMemFD("sync")
 	if err != nil {
-		t.Fatalf("CreateTemp: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syncFile.Close() })
 	shutdownPair, err := sock.UnixSocketPair()
@@ -59,7 +60,7 @@ func TestBackendOpsSubmitThroughLiveRing(t *testing.T) {
 		{name: "listen", op: ListenOp{FD: -1, Backlog: 1}},
 		{name: "splice", op: SpliceOp{FDOut: -1, FDIn: -1, N: 1}},
 		{name: "tee", op: TeeOp{FDOut: -1, FDIn: -1, Length: 1}},
-		{name: "sync", op: SyncOp{FD: int32(syncFile.Fd())}},
+		{name: "sync", op: SyncOp{FD: syncFile.Raw()}},
 		{name: "openAt", op: OpenAtOp{FD: -100, Pathname: "/definitely-not-a-urex-test-file"}},
 		{name: "pollAdd", op: PollAddOp{FD: -1, Events: 1}},
 		{name: "pollRemove", op: PollRemoveOp{Target: takt.Token(1)}},

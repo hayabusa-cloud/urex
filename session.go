@@ -245,39 +245,27 @@ func (h *sessionHandler) HandleStop(ctx context.Context) {
 	h.next.HandleStop(ctx)
 }
 
-// SessionHandler is a standalone handler that runs a session-typed
-// protocol per connection. Unlike [SessionMiddleware], it is a terminal
-// handler rather than a middleware; it does not forward events.
+// SessionHandler runs a local session protocol for each accepted connection.
+// It handles events directly. Use [SessionMiddleware] to forward them.
+//
+// On accept, the handler creates two endpoints with [sess.New]. It passes
+// the connection, the peer [sess.Endpoint] and the bound [Runtime], if any,
+// to the protocol factory. The handler drives the other endpoint with
+// [sess.Advance] until the protocol finishes or an operation would block.
+//
+// To satisfy a pending receive, send a value on the peer before the next
+// [SessionHandler.HandleData] or [SessionHandler.HandleWritten] callback.
+// These callbacks retry the pending operation. Session values travel between
+// the two local endpoints. Use [EffHandler] for socket reads and writes.
+//
+// The handler uses [kont.Reify] and [sess.Step] to reach the first operation
+// or return. Building subsequent protocol steps can allocate closures.
+//
 // Normal protocol completion closes the original connection if it is still
 // live. It never closes a replacement that reuses the same descriptor.
 // Runtime discards any remaining suspended session state after its root
 // Disconnect callback returns, even if a wrapper suppressed delivery.
 // Standalone use must deliver HandleDisconnect or HandleStop for cleanup.
-// The session protocol is workflow control over connection state and over any
-// data-format protocol supplied by another layer, not a wire data-format codec
-// or automatic socket-payload bridge.
-//
-// The protocol receives the connection handle, a [sess.Endpoint] peer,
-// and the [Runtime] for submitting I/O. This enables complex async
-// handlers that combine session-typed flow control with direct I/O:
-//
-//	handler := urex.NewSessionHandler(nil,
-//	    func(conn urex.Conn, peer *sess.Endpoint, rt *urex.Runtime) kont.Eff[struct{}] {
-//	        return sess.Loop(0, func(count int) kont.Eff[kont.Either[int, struct{}]] {
-//	            return sess.RecvBind(func(data []byte) kont.Eff[kont.Either[int, struct{}]] {
-//	                if len(data) == 0 {
-//	                    return kont.Pure[kont.Either[int, struct{}]](kont.Right[int, struct{}](struct{}{}))
-//	                }
-//	                return sess.SendThen(data,
-//	                    kont.Pure[kont.Either[int, struct{}]](kont.Left[int, struct{}](count+1)))
-//	            })
-//	        })
-//	    })
-//
-// Users write the protocol in the Cont-world ([kont.Eff]) for ergonomic
-// composition. The runtime internally converts it to the Expr-world via
-// [kont.Reify] and steps it with [kont.StepExpr], achieving
-// defunctionalized stepping without per-step closure allocation.
 //
 // An optional guard requirement can be set via [WithSessionGuard] to gate
 // resumption, symmetric with [EffHandler]'s [WithEffGuard].
