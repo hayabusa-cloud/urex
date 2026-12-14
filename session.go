@@ -227,8 +227,8 @@ func (h *sessionHandler) advanceSession(conn Conn, progress bool) {
 	}
 }
 
-func (h *sessionHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *sessionHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *sessionHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
+func (h *sessionHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
 func (h *sessionHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 	h.finalizeDisconnect(conn)
@@ -313,7 +313,12 @@ func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime
 }
 
 func (h *SessionHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *SessionHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *SessionHandler) runtimeOwner() (*Runtime, bool) {
+	if h == nil {
+		return nil, false
+	}
+	return h.rt.get(), true
+}
 
 func (h *SessionHandler) runtime() *Runtime { return h.rt.get() }
 

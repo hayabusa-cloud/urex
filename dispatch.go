@@ -268,8 +268,16 @@ func NewGuardedCodeDispatcher(tree *HandlerTree, fallback Handler, codeFunc func
 	}
 }
 
-func (d *CodeDispatcher) bindRuntime(rt *Runtime) { d.rt = rt }
-func (d *CodeDispatcher) boundRuntime() *Runtime  { return d.rt }
+// Like muxBinding, this node binds the receiver on every path that
+// exposes its children, including methods promoted through embedding.
+type dispatcherBinding CodeDispatcher
+
+func (d *CodeDispatcher) runtimeChildren() []any {
+	return []any{(*dispatcherBinding)(d)}
+}
+
+func (d *dispatcherBinding) bindRuntime(rt *Runtime)        { d.rt = rt }
+func (d *dispatcherBinding) runtimeOwner() (*Runtime, bool) { return d.rt, true }
 
 // HandleData routes data by event code and uses the fallback only when no
 // handler matches. A missing context skips the guards on the matched route.
@@ -298,7 +306,7 @@ func (d *CodeDispatcher) HandleData(ctx context.Context, conn Conn, data []byte)
 
 // runtimeChildren exposes the fallback, the optional map binding and the
 // handlers reachable through the tree. Registration is off the data path.
-func (d *CodeDispatcher) runtimeChildren() []any {
+func (d *dispatcherBinding) runtimeChildren() []any {
 	out := []any{d.next}
 	if d.connCtxMap != nil {
 		out = append(out, (*connContextBinding)(d.connCtxMap))

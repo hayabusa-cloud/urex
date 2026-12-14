@@ -476,21 +476,24 @@ func TestServeMuxBindsHandlersRegisteredAfterRuntime(t *testing.T) {
 }
 
 func TestServeMuxRejectsInvalidHandlerGraphAfterRuntimeBinding(t *testing.T) {
-	mux := &ServeMux{rt: &Runtime{}}
-	var recovered any
-	func() {
-		defer func() {
-			recovered = recover()
+	rt := new(Runtime)
+	mux := &ServeMux{rt: rt}
+	for _, child := range []any{lateRecursiveValueContainer{}, valueRuntimeChildren{}} {
+		candidate := new(ServeMux)
+		candidate.Handle(MaxConnectionsMiddleware(1, nil)(NoopHandler{}))
+		candidate.HandleAny(child)
+		func() {
+			defer func() {
+				if got := recover(); got != ErrInvalidHandlerGraph {
+					t.Fatalf("%T: panic = %v, want ErrInvalidHandlerGraph", child, got)
+				}
+			}()
+			mux.Handle(candidate)
 		}()
-		mux.HandleAny(lateRecursiveValueContainer{})
-	}()
-
-	err, ok := recovered.(error)
-	if !ok || !errors.Is(err, ErrInvalidHandlerGraph) {
-		t.Fatalf("panic = %v, want ErrInvalidHandlerGraph", recovered)
-	}
-	if len(mux.registered) != 0 {
-		t.Fatal("invalid handler should not be registered")
+		if candidate.rt != nil || len(rt.boundNodes) != 0 || len(rt.connFinalizers) != 0 ||
+			len(mux.registered) != 0 || len(mux.onData) != 0 {
+			t.Fatalf("%T: rejection installed part of the graph", child)
+		}
 	}
 }
 
@@ -574,21 +577,24 @@ func TestRuntimeRefBindRuntimeNilSafeAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestBindAnyRuntimeSkipsCyclesAndTraversesNonPointers(t *testing.T) {
-	rt := &Runtime{}
-	leaf := &testRuntimeBinder{}
-	root := &cycleRuntimeNode{leaf: leaf}
-	root.self = root
-
-	bindAnyRuntime(root, rt, make(map[runtimeNodeID]struct{}))
-	if root.binds != 1 {
-		t.Fatalf("root binds = %d, want 1", root.binds)
+func TestBindAnyRuntimeTraversesBothChildInterfaces(t *testing.T) {
+	root := new(cycleRuntimeNode)
+	rt := new(Runtime)
+	for _, child := range []*testRuntimeBinder{&root.private, &root.public} {
+		child.rt = rt
+		if err := validateRuntimeGraph(root); err != ErrHandlerBound {
+			t.Fatalf("bound child: got %v, want ErrHandlerBound", err)
+		}
+		child.rt = nil
 	}
-	if leaf.binds != 1 {
-		t.Fatalf("leaf binds = %d, want 1", leaf.binds)
+	if err := validateRuntimeGraph(root); err != nil {
+		t.Fatal(err)
 	}
-	if root.rt != rt || leaf.rt != rt {
-		t.Fatalf("runtime not propagated through cycle-safe graph")
+	bindRuntimeGraph(root, rt)
+	for _, node := range []*testRuntimeBinder{&root.testRuntimeBinder, &root.private, &root.public} {
+		if node.binds != 1 || node.rt != rt {
+			t.Fatalf("node %p: binds=%d owner=%p, want 1 and %p", node, node.binds, node.rt, rt)
+		}
 	}
 }
 
@@ -622,7 +628,7 @@ type testRuntimeBinder struct {
 	binds int
 }
 
-func (b *testRuntimeBinder) boundRuntime() *Runtime { return b.rt }
+func (b *testRuntimeBinder) runtimeOwner() (*Runtime, bool) { return b.rt, true }
 
 func (b *testRuntimeBinder) bindRuntime(rt *Runtime) {
 	b.rt = rt
@@ -630,13 +636,17 @@ func (b *testRuntimeBinder) bindRuntime(rt *Runtime) {
 }
 
 type cycleRuntimeNode struct {
+	NoopHandler
 	testRuntimeBinder
-	self *cycleRuntimeNode
-	leaf *testRuntimeBinder
+	private, public testRuntimeBinder
 }
 
 func (n *cycleRuntimeNode) runtimeChildren() []any {
-	return []any{n.self, n.leaf, valueRuntimeChildren{child: n.leaf}}
+	return []any{n, &n.private, NoopHandler{}}
+}
+
+func (n *cycleRuntimeNode) RuntimeChildren() []any {
+	return []any{&n.public, n}
 }
 
 type firstFieldRuntimeContainer struct {
@@ -661,12 +671,10 @@ func (*firstFieldInvalidChild) runtimeChildren() []any {
 	return []any{nil}
 }
 
-type valueRuntimeChildren struct {
-	child *testRuntimeBinder
-}
+type valueRuntimeChildren struct{}
 
-func (v valueRuntimeChildren) runtimeChildren() []any {
-	return []any{v.child}
+func (valueRuntimeChildren) runtimeChildren() []any {
+	panic("validation traversed a value provider")
 }
 
 type lateRecursiveValueContainer struct{}

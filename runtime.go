@@ -257,7 +257,8 @@ func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Fram
 // mandatory connection cleanup.
 //
 // [ErrInvalidHandlerGraph] rejects typed nil nodes, uninitialized services
-// and custom child containers without stable typed pointer identity.
+// and child providers passed by value, including wrappers that inherit
+// child traversal through embedding. See [RuntimeChildrenProvider].
 // [ErrInvalidParam] rejects conflicting, uninitialized, mismatched, or
 // under-budget Policy, Framed, and Stream options.
 func NewRuntime(handler Handler, opts RuntimeOptions) (*Runtime, error) {

@@ -35,7 +35,12 @@ func (h *EchoHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 }
 
 func (h *EchoHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *EchoHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *EchoHandler) runtimeOwner() (*Runtime, bool) {
+	if h == nil {
+		return nil, false
+	}
+	return h.rt.get(), true
+}
 
 // DiscardHandler silently discards all received data.
 type DiscardHandler struct {
@@ -73,7 +78,12 @@ func (h *ForwardHandler) HandleData(ctx context.Context, conn Conn, data []byte)
 }
 
 func (h *ForwardHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *ForwardHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *ForwardHandler) runtimeOwner() (*Runtime, bool) {
+	if h == nil {
+		return nil, false
+	}
+	return h.rt.get(), true
+}
 
 func sendFromHandler(ctx context.Context, rt *Runtime, conn Conn, data []byte) {
 	_, err, reported := rt.send(conn, data, nil)

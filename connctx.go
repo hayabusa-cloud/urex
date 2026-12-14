@@ -154,8 +154,8 @@ type ConnContextMap struct {
 type connContextBinding ConnContextMap
 type connContextCleanup ConnContextMap
 
-func (m *connContextBinding) bindRuntime(rt *Runtime) { m.owner = rt }
-func (m *connContextBinding) boundRuntime() *Runtime  { return m.owner }
+func (m *connContextBinding) bindRuntime(rt *Runtime)        { m.owner = rt }
+func (m *connContextBinding) runtimeOwner() (*Runtime, bool) { return m.owner, true }
 func (m *connContextCleanup) finalizeDisconnect(conn Conn) {
 	delete(m.entries, conn)
 }
@@ -231,8 +231,8 @@ func (h *acceptFilterHandler) HandleAccept(ctx context.Context, conn Conn, liste
 	h.next.HandleAccept(ctx, conn, listener)
 }
 
-func (h *acceptFilterHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *acceptFilterHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *acceptFilterHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
+func (h *acceptFilterHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
 // PullbackConnGuard projects a guard defined over a broader context B
 // through a projection function, producing a [ConnReqExpr]. This uses
@@ -463,5 +463,5 @@ func (h *guardExprHandler) HandleData(ctx context.Context, conn Conn, data []byt
 	h.next.HandleData(ctx, conn, data)
 }
 
-func (h *guardExprHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *guardExprHandler) boundRuntime() *Runtime  { return h.rt.get() }
+func (h *guardExprHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
+func (h *guardExprHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }

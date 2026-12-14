@@ -45,7 +45,15 @@ func (h *runtimeHandler) BoundRuntime() *urex.Runtime { return h.rt }
 func (h *runtimeHandler) BindRuntime(rt *urex.Runtime) { h.rt = rt }
 ```
 
-A custom container implements `RuntimeChildrenProvider` on a non-nil pointer and returns stable, non-nil children. A bound instance belongs to one runtime for its lifetime. `NewRuntime` checks ownership before and after ring options run. If an option registers a shared dependency on another bound mux, that registration stands and construction returns `ErrHandlerBound`. Late `ServeMux.HandleAny` registration panics on a conflict. [Binding interfaces](../../runtime_bind.go)
+Use `RuntimeChildrenProvider` to expose a custom container's children. Keep the graph finite and the children stable and non-nil. Register every child provider as a pointer, even if it currently has no children.
+
+Embedding `*urex.ServeMux` or `*urex.CodeDispatcher` can give a wrapper `s` the same child traversal. A mux that registers `s` may then reach `s` again during binding, even if its data callback never forwards an event. Use `mux.HandleAny(&s)` to keep that traversal. If the wrapper only needs a reference, use a named field such as `mux *urex.ServeMux`. [Registration tests](../../runtime_bind_public_test.go)
+
+That traversal binds the embedded container itself. Later registrations on the embedded mux inherit its runtime. Initialize embedded handlers before registration. If competing methods hide a dependency, list it explicitly in `RuntimeChildren`.
+
+A bound instance belongs to one runtime for its lifetime. `NewRuntime` checks the graph before and after ring options run. It returns `ErrInvalidHandlerGraph` for a provider passed by value. If an option registers a shared dependency on another bound mux, that registration stands and construction returns `ErrHandlerBound`.
+
+Serialize late registration with runtime use. A bound `ServeMux` panics with the corresponding error before installing any part of a rejected registration. [Binding interfaces](../../runtime_bind.go)
 
 ## State retirement
 

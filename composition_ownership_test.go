@@ -168,6 +168,33 @@ func bindingTestRing(o *uring.Options) {
 	o.Entries, o.LockedBufferMem = uring.EntriesPico, 1<<18
 }
 
+func TestNewRuntimeRejectsValueContainerAddedDuringOption(t *testing.T) {
+	type wrapper struct{ *urex.CodeDispatcher }
+	mux := new(urex.ServeMux)
+	fresh := new(publicRuntimeBinder)
+	calls := 0
+	dispatcher := urex.NewCodeDispatcher(new(urex.HandlerTree), fresh, func([]byte) urex.EventCode {
+		calls++
+		return 1
+	})
+	opts := urex.RuntimeOptions{Options: []uring.OptionFunc{bindingTestRing, func(*uring.Options) {
+		mux.Handle(wrapper{dispatcher})
+	}}}
+	rt, err := urex.NewRuntime(mux, opts)
+	if rt != nil {
+		rt.Stop()
+		t.Fatal("accepted a value wrapper added during setup")
+	}
+	if !errors.Is(err, urex.ErrInvalidHandlerGraph) || fresh.rt != nil {
+		t.Fatalf("err=%v fallback owner=%p", err, fresh.rt)
+	}
+	// The option's registration survives rejection of the outer runtime.
+	mux.HandleData(t.Context(), 1, nil)
+	if calls != 1 {
+		t.Fatalf("standalone calls after option = %d, want 1", calls)
+	}
+}
+
 func TestNewRuntimeContextBindingOrder(t *testing.T) {
 	mux := new(urex.ServeMux)
 	first := newLifetimeRuntime(t, mux)

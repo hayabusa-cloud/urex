@@ -95,8 +95,11 @@ When message and suffix bytes share backing storage, downstream delegation must 
 
 ```text
 admitGraph(G,r) requires
-  every_runtime_aware_owner_in(G) in {unbound, r}
-  /\ stable_non_nil_pointer(custom_binder, child_provider, finalizer)
+  finite(G) /\ stable_during_walk(G)
+  /\ every_runtime_aware_owner_in(G) in {unbound, r}
+  /\ for each v in G,
+       (custom_binder(v) \/ custom_finalizer(v) \/ provides_children(v))
+       -> stable_non_nil_pointer(v)
 rejectGraph(G,r) -> bindings_unchanged /\ registrations_unchanged
 bind(h,r) -> lifetime_owner(h)=r
 
@@ -119,6 +122,12 @@ For a single accept, two histories give identical future initialization decision
 An earlier `OnClose` observer can [publish a new participant](../../middleware_lifecycle_test.go) on the same descriptor. Registration transfers cleanup to the runtime. The built-in tracking, limit, idle and framing layers forward subsequent notifications without repeating the deletion. A constructor argument alone grants runtime access and leaves standalone cleanup in place.
 
 An entry can be removed after publication only when no possible continuation of the observed history still reads it. [`Delivery.retention_iff`](../../proofs/Urex/Room.lean) gives the exact condition for preserving all reads when removal is irreversible. At a wrapper return, an enclosing observer or a later branch can still read the entry. The runtime sees the end of the entire delivery. It registers the [shared map](../../connctx.go) once and removes the entry there. Each wrapper uses the entry published by the first delivered accept in that admission.
+
+Either child interface makes a node a provider, including a method promoted through embedding. Even an empty provider needs a key because appending a [subscriber](../../runtime_bind_public_test.go) can close a cycle. [Validation](../../runtime_bind.go) marks each provider by dynamic type and address before visiting its children. A fresh, successful walk visits the root once plus one occurrence for each edge in both child lists of each reachable provider. Repeated keys stop descent. Value leaves need no mark.
+
+Every path that exposes a mux or dispatcher through child traversal must also expose its owner. Go can promote the traversal while hiding a separate binding method. The traversal therefore leads to a node keyed by the container receiver. That node owns the binding and exposes the children. Two wrappers around the same receiver keep their individual registrations and share this node.
+
+An owner query distinguishes three cases. A missing receiver is invalid. A present receiver with no owner is available. An owned receiver can only join another path in its existing runtime. A non-nil outer pointer alone cannot distinguish these cases for a promoted method.
 
 The first visit to a typed pointer processes its registrations. For any one action, all visits requesting it must share a key and no other visit may have that key. A guard and a context wrapper share the binding of their explicit map. Only the wrapper requests cleanup. The graph therefore exposes two types at the map address, one for binding and one for retirement. [Registration proofs](../../proofs/Urex/Room.lean) · [Both registration orders](../../composition_ownership_test.go)
 
