@@ -495,10 +495,11 @@ func TestNewRuntimeBindsGuardedCodeDispatcher(t *testing.T) {
 	if rt.closing == nil {
 		rt.closing = make(map[Conn]struct{})
 	}
-	rt.connBufs[conn] = nil
+	rt.openConn(conn)
 	closed := Conn(-1)
 	rt.closeStarter = func(got Conn) error {
 		closed = got
+		delete(rt.sends, got)
 		delete(rt.closing, got)
 		return nil
 	}
