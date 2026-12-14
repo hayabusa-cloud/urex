@@ -134,6 +134,7 @@ type Runtime struct {
 	handler              Handler
 	opts                 RuntimeOptions
 	boundNodes           map[runtimeNodeID]struct{}
+	trackingVisits       map[any]*acceptVisit
 	connFinalizers       []ConnFinalizer
 	disconnectFinalizers []connDisconnectFinalizer
 	closeFinalizers      []connCloseFinalizer
@@ -158,7 +159,7 @@ type Runtime struct {
 	readPool            *ReadPool
 	timers              *timerState
 	nextSendReceipt     sendReceipt
-	writtenCompletion   sendCompletionIdentity
+	writtenCompletion   effectWrite
 
 	// Internal test hooks. Production runtimes leave these nil.
 	acceptStarter    func(Listener) error
@@ -587,7 +588,7 @@ func (r *Runtime) send(conn Conn, data []byte, handler *EffHandler) (sendReceipt
 	if handler != nil {
 		receipt = r.allocateSendReceipt()
 	}
-	wasIdle := state.current == nil
+	wasIdle := state.items == 0
 	state.enqueue(data, handler, receipt)
 	if !wasIdle {
 		return receipt, nil, false
@@ -1111,7 +1112,8 @@ func (r *Runtime) beginClose(conn Conn) bool {
 	if _, ok := r.connBufs[conn]; !ok {
 		return false
 	}
-	if state := r.sends[conn]; state != nil && state.endpoint.owner != nil {
+	state := r.sends[conn]
+	if state != nil && state.endpoint.owner != nil {
 		state.endpoint.owner.stop(state.endpoint)
 	}
 	delete(r.connBufs, conn)
@@ -1122,13 +1124,15 @@ func (r *Runtime) beginClose(conn Conn) bool {
 	if r.readPool != nil && !r.isReading(conn) {
 		r.readPool.Release(conn)
 	}
-	if state := r.sends[conn]; state != nil {
+	if state != nil {
+		// End synchronous borrows before any close notification can reenter.
+		state.retired = true
 		state.discardQueued()
 	}
 	r.closing[conn] = struct{}{}
 	delete(r.pendingSubmit, conn)
 	if r.opts.Framed != nil {
-		r.opts.Framed.stop(&r.opts.Framed.conns[r.sends[conn].endpoint.slot])
+		r.opts.Framed.stop(&r.opts.Framed.conns[state.endpoint.slot])
 	}
 	for _, finalizer := range r.connFinalizers {
 		finalizer.FinalizeConn(conn)
@@ -1573,7 +1577,7 @@ func (r *Runtime) flushPendingSubmits(ctx context.Context) bool {
 			continue
 		}
 		state := r.sends[conn]
-		if state == nil || state.current == nil {
+		if state == nil || state.items == 0 {
 			delete(r.pendingSubmit, conn)
 			progress = true
 			continue
@@ -2025,7 +2029,7 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		r.opts.Framed.written(&r.opts.Framed.conns[state.endpoint.slot], cqe)
 		return
 	}
-	if state == nil || state.current == nil {
+	if state == nil || state.items == 0 {
 		if err := runtimeCQEError(cqe); err != nil && !r.isClosing(conn) {
 			if !errors.Is(err, ErrWouldBlock) {
 				r.handler.HandleError(ctx, err)
@@ -2053,7 +2057,7 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		r.failSend(ctx, conn, nil)
 		return
 	}
-	if !state.current.advance(int(cqe.Res)) {
+	if !state.advance(int(cqe.Res)) {
 		if r.isStopping() {
 			return
 		}
@@ -2067,18 +2071,18 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		return
 	}
 
-	completed := *state.current
-	written := completed.total()
-	state.finishCurrent()
-	hasNext := state.current != nil
+	completed := state.finishCurrent()
+	written := completed.size
+	hasNext := state.items != 0
 
-	previousCompletion := r.writtenCompletion
-	r.writtenCompletion = sendCompletionIdentity{
-		handler: completed.handler,
-		receipt: completed.receipt,
+	if completed.handler == nil {
+		r.handler.HandleWritten(ctx, conn, written)
+	} else {
+		r.deliverEffectWrite(ctx, conn, effectWrite{
+			handler: completed.handler, receipt: completed.receipt,
+			admission: state, written: written,
+		})
 	}
-	r.handler.HandleWritten(ctx, conn, written)
-	r.writtenCompletion = previousCompletion
 	if r.isClosing(conn) || r.isStopping() || r.sends[conn] != state {
 		return
 	}
@@ -2438,7 +2442,7 @@ func (r *Runtime) submitSend(conn Conn) error {
 		return err
 	}
 	state := r.sends[conn]
-	if state == nil || state.current == nil {
+	if state == nil || state.items == 0 {
 		return nil
 	}
 	if r.sendStarter != nil {
@@ -2446,7 +2450,7 @@ func (r *Runtime) submitSend(conn Conn) error {
 	}
 	tok, err := submitBackendOpConcrete(r.backend, SendOp{
 		FD:  int32(conn),
-		Buf: state.current.remaining(),
+		Buf: state.remaining(),
 	})
 	if err != nil {
 		return err

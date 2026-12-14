@@ -291,4 +291,96 @@ theorem release_order_iff (q : Queue o.records s (x :: xs)) (ok : Accounted o s)
   rw [releaseQueue_other a xs away,free_order a xs rest,← List.append_assoc,← List.reverse_append]
   exact rotate_disjoint _ _ _ apart
 
+namespace Raw
+
+/-- Advance at most one lap. Compare against the distance to the end before
+adding, so the addition branch stays below capacity. -/
+def index (capacity head offset : Nat) : Nat :=
+  if offset < capacity - head then head + offset else offset - (capacity - head)
+
+theorem inside {c h n : Nat} (head : h < c) (width : n ≤ c) : index c h n < c := by
+  unfold index
+  split <;> omega
+
+/-- The old interval and its admitted extension occupy disjoint slots. -/
+theorem disjoint {c h used width i j : Nat} (head : h < c) (fits : used + width ≤ c)
+    (old : i < used) (fresh : j < width) : index c h i ≠ index c h (used + j) := by
+  unfold index
+  split <;> split <;> omega
+
+/-- Removing any prefix preserves the end, including when the ring is full. -/
+theorem retire {c h n k : Nat} (head : h < c) (width : n ≤ c) (part : k ≤ n) :
+    index c (index c h k) (n - k) = index c h n := by
+  unfold index
+  repeat' first | split | omega
+
+/-- The empty interval ends at its head. Retiring one unit preserves the end. -/
+def Stable (c : Nat) (tail : Nat → Nat → Nat) : Prop :=
+  (∀ h, h < c → tail h 0 = h) ∧
+  (∀ h n, h < c → n < c → tail (index c h 1) n = tail h (n + 1))
+
+/-- Those two local requirements uniquely determine the insertion position.
+The same law applies to record slots and payload bytes. -/
+theorem stable_iff (c : Nat) (tail : Nat → Nat → Nat) :
+    Stable c tail ↔ ∀ h n, h < c → n ≤ c → tail h n = index c h n := by
+  constructor
+  · rintro ⟨empty, step⟩ h n head width
+    induction n generalizing h with
+    | zero => rw [empty h head, index, ite_eq_left (by omega), Nat.add_zero]
+    | succ n ih =>
+      rw [← step h n head width, ih _ (inside head (by omega)) (by omega)]
+      exact retire (k := 1) head width (by omega)
+  · intro same
+    constructor
+    · intro h head
+      rw [same h 0 head (by omega), index, ite_eq_left (by omega), Nat.add_zero]
+    · intro h n head width
+      rw [same _ n (inside head (by omega)) (by omega), same h _ head width]
+      exact retire (k := 1) head width (by omega)
+
+/-- The longest portion of the front send that needs no wrap or copy. -/
+def available (c h n k : Nat) : Nat :=
+  min (n - k) (c - index c h k)
+
+/-- A byte count fits the next operand exactly when it stays in the front
+send and all its physical addresses continue linearly from the first. -/
+theorem contiguous_iff {c h n k len : Nat} (head : h < c) (fits : n ≤ c) (sent : k ≤ n) :
+    len ≤ available c h n k ↔
+      k + len ≤ n ∧ ∀ i, i < len → index c h (k + i) = index c h k + i := by
+  unfold available
+  constructor
+  · intro bound
+    refine ⟨by omega, ?_⟩
+    intro i lt
+    rw [← retire head (show k + i ≤ c by omega) (show k ≤ k + i by omega),
+        Nat.add_sub_cancel_left, index, ite_eq_left (by omega)]
+  · rintro ⟨bound, linear⟩
+    have start := inside head (show k ≤ c by omega)
+    by_cases ends : c - index c h k < len
+    · have atEnd := linear _ ends
+      have inRing := inside head (show k + (c - index c h k) ≤ c by omega)
+      omega
+    · omega
+
+/-- A short completion exposes exactly the suffix of the last operand. -/
+theorem short_write {c h n k d : Nat} (head : h < c) (fits : n ≤ c) (sent : k ≤ n)
+    (short : d < available c h n k) :
+    index c h (k + d) = index c h k + d ∧
+    available c h n (k + d) = available c h n k - d := by
+  have same := ((contiguous_iff head fits sent).mp (Nat.le_refl _)).2 d short
+  refine ⟨same, ?_⟩
+  unfold available at *
+  omega
+
+/-- Agreement with splitting the record when it was enqueued and then
+skipping the completed prefix, for every nonempty remainder. -/
+theorem split_eq {c h n k : Nat} (head : h < c) (fits : n ≤ c) (pending : k < n) :
+    let first := min n (c - h)
+    (index c h k, available c h n k) =
+      if k < first then (h + k, first - k) else (k - first, n - k) := by
+  dsimp only [available, index]
+  split <;> split <;> apply Prod.ext <;> dsimp <;> omega
+
+end Raw
+
 end Urex.SendQueue

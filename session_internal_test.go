@@ -8,6 +8,7 @@ package urex
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"code.hybscloud.com/cove"
@@ -180,6 +181,8 @@ func TestSessionHandlerAcceptGuardRejectsAndReports(t *testing.T) {
 	}, WithSessionGuardExpr(cove.ExprFalse[ConnContext]()))
 
 	const conn = Conn(211)
+	rt.openConn(conn)
+	rt.closeStarter = func(Conn) error { return nil }
 	h.HandleAccept(context.Background(), conn, 7)
 
 	if _, ok := h.sessions[conn]; ok {
@@ -191,6 +194,252 @@ func TestSessionHandlerAcceptGuardRejectsAndReports(t *testing.T) {
 	gv, ok := rec.errors[0].(*GuardViolation)
 	if !ok || gv.Conn != conn || gv.Failed != "session accept guard" {
 		t.Fatalf("guard error = %#v, want session accept guard for conn %d", rec.errors[0], conn)
+	}
+}
+
+// Keep graph cleanup but suppress optional disconnect delivery. There are
+// no kernel targets, so the close hook can retire the descriptor at once.
+func protocolReuseRuntime(h Handler, conn Conn) *Runtime {
+	root := DisconnectMiddleware(func(Handler) func(context.Context, Conn) {
+		return func(context.Context, Conn) {}
+	})(h)
+	rt := newDispatchRuntimeForTest(root, conn)
+	rt.closeStarter = func(c Conn) error {
+		delete(rt.closing, c)
+		delete(rt.sends, c)
+		return nil
+	}
+	return rt
+}
+
+func TestProtocolFactoryCloseAllowsReusedAccept(t *testing.T) {
+	const conn = Conn(42)
+	starts := 0
+	h := NewEffHandler(nil, func(c Conn, rt *Runtime) kont.Eff[struct{}] {
+		starts++
+		if starts == 1 {
+			if err := rt.Close(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	rt := protocolReuseRuntime(CombineHandlers(h, h), conn)
+	ctx := context.Background()
+	rt.handler.HandleAccept(ctx, conn, 7)
+	rt.openConn(conn)
+	rt.handler.HandleAccept(ctx, conn, 8)
+	if cc, ok := h.ConnCtx(conn); !ok || cc.Listener != 8 || starts != 2 {
+		t.Fatalf("starts=%d context=%v active=%t, want only the replacement active", starts, cc, ok)
+	}
+}
+
+func TestProtocolAcceptPerInstance(t *testing.T) {
+	const conn = Conn(41)
+	starts := 0
+	session := SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
+		starts++
+		return kont.Pure(struct{}{})
+	})
+	a, b := session(NoopHandler{}), session(NoopHandler{})
+	root := CombineHandlers(a, b, a, b)
+	rt := newDispatchRuntimeForTest(root, conn)
+	ctx := context.Background()
+	rt.handler.HandleAccept(ctx, conn, 7)
+	if starts != 2 {
+		t.Fatalf("starts=%d, want one per instance", starts)
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		rt.handler.HandleAccept(ctx, conn, 7)
+	}); n != 0 || starts != 2 {
+		t.Fatalf("repeat visits allocated %g, total starts=%d", n, starts)
+	}
+}
+
+func TestStandaloneAcceptPreservesParkedProtocol(t *testing.T) {
+	ctx := context.Background()
+	sessions, effects := 0, 0
+	s := NewSessionHandler(nil, func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}] {
+		sessions++
+		return recvThenClose()
+	})
+	e := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		effects++
+		return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	root := CombineHandlers(s, e)
+	for _, c := range []Conn{1, 2, 1} {
+		root.HandleAccept(ctx, c, 7)
+	}
+	if sessions != 2 || effects != 2 {
+		t.Fatalf("sessions=%d effects=%d, want one per parked connection", sessions, effects)
+	}
+	root.HandleDisconnect(ctx, 1)
+	root.HandleAccept(ctx, 1, 7)
+	if sessions != 3 || effects != 3 {
+		t.Fatalf("sessions=%d effects=%d, want a fresh start after disconnect", sessions, effects)
+	}
+	root.HandleStop(ctx)
+}
+
+func TestSharedSessionAcceptKeepsFirstPeer(t *testing.T) {
+	const conn = Conn(42)
+	var first *sess.Endpoint
+	starts, resumes := 0, 0
+	h := NewSessionHandler(nil, func(_ Conn, peer *sess.Endpoint, _ *Runtime) kont.Eff[struct{}] {
+		starts++
+		if first == nil {
+			first = peer
+		}
+		return sess.RecvBind(func(int) kont.Eff[struct{}] {
+			resumes++
+			return recvThenClose()
+		})
+	})
+	root := CombineHandlers(h, h)
+	rt := newDispatchRuntimeForTest(root, conn)
+	ctx := context.Background()
+	rt.handler.HandleAccept(ctx, conn, 7)
+	sess.Exec(first, sess.SendThen(1, kont.Pure(struct{}{})))
+	h.HandleWritten(ctx, conn, 1)
+	if starts != 1 || resumes != 1 {
+		t.Fatalf("starts=%d resumes from original peer=%d, want one each", starts, resumes)
+	}
+}
+
+func TestSharedSessionMiddlewareAccept(t *testing.T) {
+	const conn, other = Conn(0), Conn(1)
+	for _, kind := range []string{"pure", "rejected", "pending"} {
+		t.Run(kind, func(t *testing.T) {
+			var rt *Runtime
+			var downstream CountingHandler
+			starts := 0
+			h := SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
+				starts++
+				if kind == "pure" {
+					return kont.Pure(struct{}{})
+				}
+				return recvThenClose()
+			}, WithSessionMwGuard(func(ConnContext) bool { return kind != "rejected" }))(&downstream)
+			mux := new(ServeMux)
+			mux.Handle(h)
+			mux.OnAccept(func(context.Context, Conn, Listener) {
+				if err := rt.Close(other); err != nil {
+					t.Fatal(err)
+				}
+			})
+			mux.Handle(h)
+			rt = protocolReuseRuntime(mux, conn)
+			for admission := 1; admission <= 2; admission++ {
+				rt.openConn(other)
+				rt.handler.HandleAccept(context.Background(), conn, 7)
+				if starts != admission || downstream.Accepted != int64(2*admission) {
+					t.Fatalf("admission %d: starts=%d forwarded=%d", admission, starts, downstream.Accepted)
+				}
+				if err := rt.Close(conn); err != nil {
+					t.Fatal(err)
+				}
+				if admission == 1 {
+					rt.openConn(conn)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolStartChecksAdmission(t *testing.T) {
+	for _, runner := range []string{"effect", "session"} {
+		for _, tc := range []struct {
+			closeAt string
+			want    []string
+		}{
+			{"factory", []string{"factory"}},
+			{"evaluation", []string{"factory", "evaluation"}},
+			{"guard", []string{"factory", "evaluation", "guard"}},
+			{"live", []string{"factory", "evaluation", "guard"}},
+		} {
+			t.Run(runner+"/"+tc.closeAt, func(t *testing.T) {
+				const conn = Conn(213)
+				rt := newFanoutRuntime(conn)
+				admission := connAdmission(rt, conn)
+				rt.closeStarter = func(Conn) error { return nil }
+				var calls []string
+				visit := func(stage string) {
+					calls = append(calls, stage)
+					if stage == tc.closeAt {
+						if err := rt.Close(conn); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				start := func(next kont.Eff[struct{}]) kont.Eff[struct{}] {
+					visit("factory")
+					return kont.Bind(kont.Pure(conn), func(Conn) kont.Eff[struct{}] {
+						visit("evaluation")
+						return next
+					})
+				}
+				guard := func(ConnContext) bool {
+					visit("guard")
+					return true
+				}
+				var h interface {
+					Handler
+					ConnCtx(Conn) (ConnContext, bool)
+				}
+				if runner == "effect" {
+					h = NewEffHandler(rt, func(Conn, *Runtime) kont.Eff[struct{}] {
+						return start(RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+							return kont.Pure(struct{}{})
+						}))
+					}, WithEffGuard(guard))
+				} else {
+					h = NewSessionHandler(rt, func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}] {
+						return start(recvThenClose())
+					}, WithSessionGuard(guard))
+				}
+				rt.handler = h
+				h.HandleAccept(t.Context(), conn, 7)
+				_, pending := h.ConnCtx(conn)
+				live := tc.closeAt == "live"
+				if !slices.Equal(calls, tc.want) || pending != live || rt.isClosing(conn) == live {
+					t.Fatalf("calls=%v pending=%t closing=%t", calls, pending, rt.isClosing(conn))
+				}
+				if admission == nil || rt.sends[conn] != admission {
+					t.Fatal("expected the original send state through close submission")
+				}
+				h.HandleStop(t.Context())
+			})
+		}
+	}
+}
+
+func TestSessionHandlerCloseBeforeSuccessorGuard(t *testing.T) {
+	const conn = Conn(213)
+	rec := &sessionErrorRecorder{}
+	rt := &Runtime{
+		handler:      rec,
+		connBufs:     make(map[Conn][]byte),
+		closing:      make(map[Conn]struct{}),
+		closeStarter: func(Conn) error { return nil },
+	}
+	rt.openConn(conn)
+	checks := 0
+	h := NewSessionHandler(rt, func(c Conn, peer *sess.Endpoint, rt *Runtime) kont.Eff[struct{}] {
+		sess.Exec(peer, sess.SendThen(1, kont.Pure(struct{}{})))
+		return sess.RecvBind(func(int) kont.Eff[struct{}] {
+			if err := rt.Close(c); err != nil {
+				t.Fatal(err)
+			}
+			return recvThenClose()
+		})
+	}, WithSessionGuard(func(ConnContext) bool {
+		checks++
+		return !rt.isClosing(conn)
+	}))
+	h.HandleAccept(context.Background(), conn, 7)
+	if !rt.isClosing(conn) || checks != 1 || len(rec.errors) != 0 || len(h.sessions) != 0 {
+		t.Fatalf("closing=%v checks=%d errors=%v sessions=%d", rt.isClosing(conn), checks, rec.errors, len(h.sessions))
 	}
 }
 
@@ -261,5 +510,23 @@ func TestSessionHandlerHandleWrittenAdvances(t *testing.T) {
 	h.HandleWritten(context.Background(), conn, len("session"))
 	if _, ok := h.sessions[conn]; ok {
 		t.Fatal("write progress should complete the ready recv-then-close session")
+	}
+}
+
+func TestMiddlewareOptions(t *testing.T) {
+	var effects []*EffHandler
+	var sessions []*sessionHandler
+	effOpts := []EffOption{func(h *EffHandler) { effects = append(effects, h) }}
+	sessionOpts := []SessionMwOption{func(h *sessionHandler) { sessions = append(sessions, h) }}
+	chain := Chain(EffMiddleware(nil, nil, effOpts...), SessionMiddleware(nil, sessionOpts...))
+	effOpts[0] = func(*EffHandler) { t.Fatal("replaced effect option") }
+	sessionOpts[0] = func(*sessionHandler) { t.Fatal("replaced session option") }
+	if len(effects)+len(sessions) != 0 {
+		t.Fatal("options ran before installation")
+	}
+	chain(NoopHandler{})
+	chain(NoopHandler{})
+	if len(effects) != 2 || effects[0] == effects[1] || len(sessions) != 2 || sessions[0] == sessions[1] {
+		t.Fatal("each installation must configure fresh handlers once")
 	}
 }

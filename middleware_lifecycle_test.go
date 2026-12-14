@@ -63,6 +63,43 @@ func TestMaxConnectionsRetiresWithoutNotifications(t *testing.T) {
 	}
 }
 
+func TestTrackingInitializesOnceAcrossPaths(t *testing.T) {
+	var rt *urex.Runtime
+	var starts, calls int
+	track, ps := urex.ConnectionTrackingMiddleware(func(c urex.Conn) int {
+		starts++
+		if starts > 1 {
+			if err := rt.Close(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return starts
+	})
+	var participant *urex.Participant[int]
+	app := new(urex.ServeMux)
+	app.OnAccept(func(_ context.Context, c urex.Conn, _ urex.Listener) {
+		calls++
+		p, ok := ps.Get(c)
+		if !ok || p.Userdata() != 1 || (participant != nil && p != participant) {
+			t.Fatal("accept paths did not share the original participant")
+		}
+		participant = p
+	})
+	root := urex.CombineHandlers(track(app), track(app))
+	rt = newLifetimeRuntime(t, suppressMiddlewareRetirement(root))
+	_ = lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return starts != 0 })
+	if starts != 1 || calls != 2 || participant == nil {
+		t.Fatalf("starts=%d calls=%d participant=%v", starts, calls, participant)
+	}
+	if err := rt.Close(participant.Conn()); err != nil {
+		t.Fatal(err)
+	}
+	if ps.Len() != 0 {
+		t.Fatal("shared participant survived close")
+	}
+}
+
 func TestTrackingRetiresWithoutNotificationsPreservingBorrow(t *testing.T) {
 	tracking, participants := urex.ConnectionTrackingMiddleware(func(urex.Conn) string { return "borrowed state" })
 	var rt *urex.Runtime
@@ -89,6 +126,52 @@ func TestTrackingRetiresWithoutNotificationsPreservingBorrow(t *testing.T) {
 	pollLifetimeUntil(t, rt, func() bool { return called })
 	if got := participants.Len(); got != 0 {
 		t.Fatalf("retired participant count = %d, want 0", got)
+	}
+}
+
+func TestTrackingClosePreservesReplacement(t *testing.T) {
+	peer := lifetimePeer(t)
+	tracking, participants := urex.ConnectionTrackingMiddleware(func(urex.Conn) string { return "original" })
+	mux := new(urex.ServeMux)
+	rt := newLifetimeRuntime(t, mux)
+	var replacement *urex.Participant[string]
+	mux.OnClose(func(_ context.Context, fd int32) {
+		if replacement != nil {
+			return
+		}
+		// The descriptor is free before the first close observer runs.
+		if _, ok := participants.Get(urex.Conn(fd)); ok {
+			t.Fatal("original participant survived retirement")
+		}
+		conn, err := rt.Connect("tcp4", peer.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn != urex.Conn(fd) {
+			t.Fatalf("fixture did not reuse descriptor %d, got %d", fd, conn)
+		}
+		replacement = participants.Add(conn, "replacement")
+	})
+	app := new(urex.ServeMux)
+	app.OnAccept(func(_ context.Context, conn urex.Conn, _ urex.Listener) {
+		if err := rt.Close(conn); err != nil {
+			t.Fatal(err)
+		}
+	})
+	closes := 0
+	app.OnClose(func(context.Context, int32) { closes++ })
+	mux.Handle(tracking(app))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return replacement != nil })
+	conn := replacement.Conn()
+	if got, ok := participants.Get(conn); !ok || got != replacement || closes != 1 {
+		t.Fatalf("participant=%p, want %p after one forwarded close, got %d closes", got, replacement, closes)
+	}
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	if participants.Len() != 0 {
+		t.Fatal("the replacement's own close did not retire its participant")
 	}
 }
 

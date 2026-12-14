@@ -280,6 +280,62 @@ func TestSessionGuardReentryPreservesReplacement(t *testing.T) {
 	}
 }
 
+func TestSessionYieldPreservesReplacement(t *testing.T) {
+	for _, kind := range []string{"handler", "middleware"} {
+		for _, phase := range []string{"accept", "resume"} {
+			t.Run(kind+"/"+phase, func(t *testing.T) {
+				listener := lifetimePeer(t)
+				var rt *urex.Runtime
+				var peer *sess.Endpoint
+				var replacement urex.Conn
+				replaced := false
+				rec := new(urex.ServeMux)
+				rec.OnError(func(_ context.Context, err error) { t.Errorf("unexpected error: %v", err) })
+				rec.OnAccept(func(context.Context, urex.Conn, urex.Listener) {
+					if replaced {
+						t.Error("forwarded retired accept")
+					}
+				})
+				rec.OnData(func(context.Context, urex.Conn, []byte) { t.Error("forwarded retired data") })
+				h := guardedSession(kind, func(c urex.Conn, p *sess.Endpoint) kont.Eff[struct{}] {
+					peer = p
+					replace := func() kont.Eff[struct{}] {
+						replacement = replaceLifetimeConn(t, rt, c, listener)
+						replaced = true
+						return sess.RecvBind(func(int) kont.Eff[struct{}] {
+							t.Error("resumed retired session")
+							return kont.Pure(struct{}{})
+						})
+					}
+					if phase == "accept" {
+						return replace()
+					}
+					return sess.RecvBind(func(int) kont.Eff[struct{}] { return replace() })
+				}, func(urex.ConnContext) bool {
+					if replaced {
+						t.Error("old guard observed the replacement")
+					}
+					return true
+				}, rec)
+				if kind == "handler" {
+					h = urex.CombineHandlers(h, rec)
+				}
+				rt = newLifetimeRuntime(t, h)
+				client := lifetimeClient(t, rt)
+				if phase == "resume" {
+					pollLifetimeUntil(t, rt, func() bool { return peer != nil })
+					sess.Exec(peer, sess.SendThen(1, sess.SendThen(2, kont.Pure(struct{}{}))))
+					if _, err := client.Write([]byte("advance")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pollLifetimeUntil(t, rt, func() bool { return replaced })
+				requireLiveReplacement(t, rt, replacement)
+			})
+		}
+	}
+}
+
 func TestSessionGuardBlockedAdvanceAllocs(t *testing.T) {
 	for _, mode := range []string{"handler", "middleware"} {
 		t.Run(mode, func(t *testing.T) {

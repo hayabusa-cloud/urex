@@ -4,9 +4,15 @@
 
 `urex.Apply(base, first, second)` is `first(second(base))`. The second wrapper runs only if the first delegates. `urex.Chain(first, second)(base)` builds the same chain. Register a data filter after a decoder when its decision depends on a complete message. [Filtering blank lines](../../examples/middleware-chain/README.md#filter-after-finding-the-line)
 
+You can reuse the input slice after calling `Chain`. Each installation runs the original constructors again. The same rule applies to the option lists passed to `EffMiddleware` and `SessionMiddleware`. Each handler gets its own state. Any variables captured by your functions remain live.
+
+For immediate setup, `Apply` and [lobby.NewWithPolicy](../../lobby/lobby.go) keep the original order even if an inner constructor replaces entries in the input slice. Options run in the order supplied. Finish concurrent writes before setup.
+
 ## Context before guards
 
 Use the same `ConnContextMap` for the context wrapper and its guard. The outer wrapper installs the entry on accept and updates it before delegating data. In an accept handler, `ConnContextFrom(ctx)` also reads the entry. In later handlers, use `contexts.Lookup(conn)`.
+
+Use a separate map for each runtime. Registering a guard or a guarded dispatcher binds its map even when it joins the graph first. Only `WithConnContext` installs cleanup. A conflicting map causes `NewRuntime` to return `ErrHandlerBound` or a bound `ServeMux` to panic with that error before registration.
 
 ```go
 contexts := urex.NewConnContextMap()
@@ -18,6 +24,8 @@ handler := urex.Apply(base,
 ```
 
 `WithConnContext` creates entries on inbound accept. Both data guard constructors forward events when the map has no entry, including ordinary outbound connections. To enforce a rule on both directions independently of wrapper delivery, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [Guard direction tests](../../policy_test.go#L431)
+
+Both guards capture the rule list when you create the middleware and evaluate it on each data event with an entry. Keep any operands retained by a `cove` expression unchanged for its lifetime.
 
 ## Boundary before message logic
 

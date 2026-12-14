@@ -257,6 +257,170 @@ func (h *acceptSendHandler) HandleAccept(_ context.Context, conn Conn, _ Listene
 	h.err = h.rt.Send(conn, h.data)
 }
 
+func TestSharedEffectAcceptPreservesReceipt(t *testing.T) {
+	const conn = Conn(0)
+	for _, kind := range []string{"handler", "middleware"} {
+		t.Run(kind, func(t *testing.T) {
+			starts, resumes := 0, 0
+			protocol := func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+				starts++
+				return kont.Bind(PerformSend(c, []byte("x")), func(int) kont.Eff[struct{}] {
+					resumes++
+					return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] {
+						return kont.Pure(struct{}{})
+					})
+				})
+			}
+			var h Handler
+			var downstream CountingHandler
+			if kind == "middleware" {
+				h = EffMiddleware(nil, protocol)(&downstream)
+			} else {
+				h = NewEffHandler(nil, protocol)
+			}
+			mux := new(ServeMux)
+			root := CombineHandlers(h, mux)
+			rt := newDispatchRuntimeForTest(root, conn)
+			rt.sendStarter = func(Conn) error { return nil }
+			mux.Handle(h)
+
+			ctx := context.Background()
+			root.HandleAccept(ctx, conn, 7)
+			state := rt.sends[conn]
+			if starts != 1 || state.items != 1 || state.records[state.head].receipt == 0 {
+				t.Fatalf("starts=%d sends=%d, want one receipt-bearing send", starts, state.items)
+			}
+			if kind == "middleware" && downstream.Accepted != 2 {
+				t.Fatalf("forwarded accepts=%d, want both visits", downstream.Accepted)
+			}
+			rt.onSend(ctx, &uring.CQEView{Res: 1}, int32(conn))
+			if resumes != 1 || state.items != 0 {
+				t.Fatalf("resumes=%d sends=%d after completion", resumes, state.items)
+			}
+		})
+	}
+}
+
+func TestEffectWrittenSuppressionDischargesWait(t *testing.T) {
+	const conn = Conn(0)
+	ctx := context.Background()
+	resumed := false
+	h := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return kont.Bind(PerformSend(c, []byte("abc")), func(int) kont.Eff[struct{}] {
+			resumed = true
+			return PerformClose(c)
+		})
+	})
+	var delivered int
+	drop := WrittenMiddleware(func(Handler) func(context.Context, Conn, int) {
+		return func(_ context.Context, _ Conn, n int) { delivered = n }
+	})
+	rt := protocolReuseRuntime(drop(h), conn)
+	attempts := 0
+	rt.sendStarter = func(Conn) error {
+		attempts++
+		if attempts == 1 {
+			return ErrWouldBlock
+		}
+		return nil
+	}
+	rt.handler.HandleAccept(ctx, conn, 7)
+	rt.handler.HandleData(ctx, conn, []byte("later"))
+	wait := h.conns[conn]
+	if wait == nil || wait.pendingDataBytes != 5 || !rt.flushPendingSubmits(ctx) {
+		t.Fatal("accepted send did not retain the wait and its queued input across retry")
+	}
+	rt.onSend(ctx, &uring.CQEView{Res: 1}, int32(conn))
+	if delivered != 0 || attempts != 3 || h.conns[conn] != wait {
+		t.Fatal("partial write must preserve the wait and submit its suffix")
+	}
+	rt.onSend(ctx, &uring.CQEView{Res: 2}, int32(conn))
+	if delivered != 3 || resumed || rt.sends[conn] != nil || h.conns[conn] != nil {
+		t.Fatalf("written=%d resumed=%t, want a discarded wait and retired connection", delivered, resumed)
+	}
+	if wait.sv.Suspension != nil || wait.pendingData != nil || wait.pendingDataBytes != 0 {
+		t.Fatal("suppressed write retained its suspension or pending data")
+	}
+}
+
+func TestEffectWrittenClaimsOneResultAcrossPaths(t *testing.T) {
+	const conn = Conn(74)
+	ctx := context.Background()
+	var rt *Runtime
+	var results []int
+	checking := false
+	h := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return kont.Bind(PerformSend(c, []byte("one")), func(n int) kont.Eff[struct{}] {
+			results = append(results, n)
+			return kont.Bind(PerformSend(c, []byte("two")), func(n int) kont.Eff[struct{}] {
+				results = append(results, n)
+				return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return PerformClose(c) })
+			})
+		})
+	}, WithEffGuard(func(ConnContext) bool {
+		if checking && rt.writtenCompletion.receipt != 0 {
+			t.Fatal("receipt still available to guard code")
+		}
+		return true
+	}))
+	skip := WrittenMiddleware(func(Handler) func(context.Context, Conn, int) {
+		return func(context.Context, Conn, int) {}
+	})
+	offset := WrittenMiddleware(func(next Handler) func(context.Context, Conn, int) {
+		return func(ctx context.Context, c Conn, n int) { next.HandleWritten(ctx, c, n+1) }
+	})
+	// A miss, a claim with a transformed callback argument, then another visit.
+	rt = protocolReuseRuntime(CombineHandlers(skip(h), offset(h), h), conn)
+	state := newConnSendState(1, 3)
+	rt.sends[conn] = state
+	rt.sendStarter = func(Conn) error { return nil }
+	rt.handler.HandleAccept(ctx, conn, 7)
+	if state.items != 1 {
+		t.Fatal("first send was not admitted")
+	}
+	first := &state.records[state.head]
+	checking = true
+	rt.onSend(ctx, &uring.CQEView{Res: 3}, int32(conn))
+	if len(results) != 1 || results[0] != 3 || state.items != 1 || &state.records[state.head] != first || string(state.remaining()) != "two" {
+		t.Fatalf("results=%v, want one original result and successor in the same slot", results)
+	}
+	rt.onSend(ctx, &uring.CQEView{Res: 3}, int32(conn))
+	if len(results) != 2 || results[1] != 3 || state.items != 0 || h.conns[conn] == nil || h.conns[conn].waitKind != waitData {
+		t.Fatalf("results=%v, want two completed sends and a live receive wait", results)
+	}
+}
+
+func TestSuppressedWrittenPreservesReplacement(t *testing.T) {
+	const conn = Conn(7)
+	ctx := context.Background()
+	var rt *Runtime
+	h := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return SendThen(c, []byte("x"), PerformClose(c))
+	})
+	replace := WrittenMiddleware(func(next Handler) func(context.Context, Conn, int) {
+		return func(ctx context.Context, c Conn, _ int) {
+			if err := rt.Close(c); err != nil {
+				t.Fatal(err)
+			}
+			rt.openConn(c)
+			rt.nextSendReceipt = ^sendReceipt(0) // Force receipt reuse on the new admission.
+			next.HandleAccept(ctx, c, 8)
+			next.HandleWritten(ctx, c, 1) // Forward the old notification after reuse.
+		}
+	})
+	rt = protocolReuseRuntime(replace(h), conn)
+	rt.sendStarter = func(Conn) error { return nil }
+	rt.handler.HandleAccept(ctx, conn, 7)
+	old := h.conns[conn]
+	rt.onSend(ctx, &uring.CQEView{Res: 1}, int32(conn))
+	if old == nil || old.sv.Suspension != nil {
+		t.Fatal("disconnect retained the original wait")
+	}
+	if cc := h.conns[conn]; cc == nil || cc.sv.Ctx.Listener != 8 || cc.waitKind != waitWritten || cc.admission != rt.sends[conn] {
+		t.Fatal("unclaimed receipt retired a replacement")
+	}
+}
+
 func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 	const conn = Conn(403)
 	first := &acceptSendHandler{data: []byte("first")}
@@ -290,10 +454,10 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 		t.Fatalf("effect wait = %#v, want receipt-indexed waitWritten", cc)
 	}
 	state := rt.sends[conn]
-	if state == nil || state.current == nil || max(0, state.items-1) != 1 {
+	if state == nil || state.items != 2 {
 		t.Fatalf("send state = %#v, want one current and one queued send", state)
 	}
-	if state.current.handler != nil || state.records[(state.head+1)%len(state.records)].handler != eff || state.records[(state.head+1)%len(state.records)].receipt != cc.waitReceipt {
+	if state.records[state.head].handler != nil || state.records[(state.head+1)%len(state.records)].handler != eff || state.records[(state.head+1)%len(state.records)].receipt != cc.waitReceipt {
 		t.Fatal("logical send ownership was not recorded on the queued effect send")
 	}
 
@@ -303,7 +467,7 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 		t.Fatalf("foreign completion advanced effect wait: %#v", cc)
 	}
 	state = rt.sends[conn]
-	if state == nil || state.current == nil || state.current.handler != eff {
+	if state == nil || state.items == 0 || state.records[state.head].handler != eff {
 		t.Fatalf("current send after first completion = %#v, want effect-owned send", state)
 	}
 

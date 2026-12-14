@@ -61,35 +61,32 @@ func WithMessageBoundaryBufferLimit(limit int) MessageBoundaryOption {
 // views with capacity equal to length; callers must not retain them.
 func MessageBoundaryMiddleware(boundary func(buf []byte) int, options ...MessageBoundaryOption) Middleware {
 	opts := MessageBoundaryOptions{MaxBufferedBytes: DefaultMessageBoundaryBufferLimit}
-	for _, option := range options {
+	applyOptions(options, func(option MessageBoundaryOption) {
 		if option != nil {
 			option(&opts)
 		}
-	}
+	})
 	if opts.MaxBufferedBytes < 1 {
 		opts.MaxBufferedBytes = DefaultMessageBoundaryBufferLimit
 	}
 	return func(next Handler) Handler {
 		return &messageBoundaryHandler{
-			delegatingHandler: delegatingHandler{next: next},
-			boundary:          boundary,
-			buffers:           make(map[Conn][]byte),
-			maxBufferedBytes:  opts.MaxBufferedBytes,
-			rt:                newRuntimeRef(nil),
+			connMiddleware:   newConnMiddleware(next, nil),
+			boundary:         boundary,
+			buffers:          make(map[Conn][]byte),
+			maxBufferedBytes: opts.MaxBufferedBytes,
 		}
 	}
 }
 
 type messageBoundaryHandler struct {
-	delegatingHandler
+	connMiddleware
 	boundary         func([]byte) int
 	buffers          map[Conn][]byte
 	maxBufferedBytes int
-	rt               *runtimeRef
 }
 
 func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(h.rt.get(), conn)
 	buf := h.buffers[conn]
 	if len(data) > h.maxBufferedBytes-len(buf) {
 		h.fail(ctx, conn)
@@ -98,13 +95,11 @@ func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data
 	buf = append(buf, data...)
 	h.buffers[conn] = buf
 	storage := buf
+	admission := borrowAdmission(h.rt.get(), conn)
 
 	for {
 		n := h.boundary(buf)
-		if !connDispatchContinues(h.rt.get(), conn, admission) {
-			if connAdmission(h.rt.get(), conn) == admission {
-				delete(h.buffers, conn)
-			}
+		if !admission.live() {
 			return
 		}
 		if n == 0 {
@@ -122,10 +117,7 @@ func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data
 		}
 
 		h.next.HandleData(ctx, conn, buf[:n:n])
-		if !connDispatchContinues(h.rt.get(), conn, admission) {
-			if connAdmission(h.rt.get(), conn) == admission {
-				delete(h.buffers, conn)
-			}
+		if !admission.live() {
 			return
 		}
 		buf = buf[n:]
@@ -134,23 +126,21 @@ func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data
 }
 
 func (h *messageBoundaryHandler) fail(ctx context.Context, conn Conn) {
-	delete(h.buffers, conn)
 	if rt := h.rt.get(); rt != nil {
 		closeConn(ctx, rt, conn)
 	} else {
-		h.next.HandleDisconnect(ctx, conn)
+		h.HandleDisconnect(ctx, conn)
 	}
 }
 
 func (h *messageBoundaryHandler) HandleDisconnect(ctx context.Context, conn Conn) {
-	delete(h.buffers, conn)
+	if !h.registered {
+		h.FinalizeConn(conn)
+	}
 	h.next.HandleDisconnect(ctx, conn)
 }
 
 func (h *messageBoundaryHandler) FinalizeConn(conn Conn) { delete(h.buffers, conn) }
-
-func (h *messageBoundaryHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
-func (h *messageBoundaryHandler) boundRuntime() *Runtime  { return h.rt.get() }
 
 // LengthPrefixedBoundary returns a boundary function for messages prefixed
 // with a 4-byte big-endian length header. The length includes the header.

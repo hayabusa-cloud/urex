@@ -365,6 +365,244 @@ func TestFanoutCleanupEventsStillBroadcastAfterClose(t *testing.T) {
 	}
 }
 
+func TestFanoutRetirementPrefix(t *testing.T) {
+	const conn, other = Conn(11), Conn(12)
+	const full = "abab"
+	for cut := 0; cut <= len(full); cut++ {
+		var rt *Runtime
+		var trace []byte
+		mux := new(ServeMux)
+		for _, mark := range []byte("ab") {
+			mux.OnData(func(_ context.Context, c Conn, _ []byte) {
+				trace = append(trace, mark)
+				if len(trace) == 1 {
+					if err := rt.Close(other); err != nil {
+						t.Fatal(err)
+					}
+					rt.openConn(other)
+				}
+				if len(trace) == cut {
+					if err := rt.Close(c); err != nil {
+						t.Fatal(err)
+					}
+					rt.openConn(c)
+				}
+			})
+		}
+		// The same mux occurs twice. Its second visit is a distinct path.
+		rt = protocolReuseRuntime(CombineHandlers(mux, mux), conn)
+		rt.openConn(other)
+		rt.handler.HandleData(context.Background(), conn, nil)
+		want := full
+		if cut != 0 {
+			want = full[:cut]
+		}
+		if string(trace) != want {
+			t.Fatalf("cut %d delivered %q, want %q", cut, trace, want)
+		}
+	}
+}
+
+// Force immediate reuse at the same address, even though normal native
+// dispatch defers reclamation until the current callback has returned.
+func reuseSendSlot(t *testing.T, rt *Runtime, conn Conn) {
+	t.Helper()
+	slot := rt.sends[conn]
+	gen := slot.endpoint.generation
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	*slot = connSendState{endpoint: Endpoint{generation: gen + 1}}
+	rt.sends[conn], rt.connBufs[conn] = slot, nil
+}
+
+func TestAcceptCallbackReusedSendSlot(t *testing.T) {
+	const conn = Conn(11)
+	for _, mode := range []string{"approve", "reject", "track"} {
+		t.Run(mode, func(t *testing.T) {
+			var rt *Runtime
+			next := new(fanoutEventRecorder)
+			var h Handler
+			var ps *Participants[int]
+			if mode == "track" {
+				track, players := ConnectionTrackingMiddleware(func(c Conn) int {
+					reuseSendSlot(t, rt, c)
+					return 1
+				})
+				h, ps = track(next), players
+			} else {
+				h = AcceptFilterMiddleware(nil, func(c Conn, _ Listener) bool {
+					reuseSendSlot(t, rt, c)
+					return mode == "approve"
+				})(next)
+			}
+			rt = protocolReuseRuntime(h, conn)
+			rt.handler.HandleAccept(t.Context(), conn, 7)
+			if slot := rt.sends[conn]; slot == nil || slot.endpoint.generation != 1 || next.accepts != 0 {
+				t.Fatalf("replacement slot=%p accepts=%d", slot, next.accepts)
+			}
+			if ps != nil && ps.Len() != 0 {
+				t.Fatal("published old state after replacement")
+			}
+		})
+	}
+}
+
+func TestGuardedDispatchReusedSendSlot(t *testing.T) {
+	const conn = Conn(11)
+	for _, test := range []struct {
+		at              string
+		checks, reports int
+	}{{"code", 0, 0}, {"rule", 1, 0}, {"error", 1, 1}} {
+		t.Run(test.at, func(t *testing.T) {
+			var rt *Runtime
+			m := NewConnContextMap()
+			checked, reported := 0, 0
+			next := new(ServeMux)
+			next.OnData(func(context.Context, Conn, []byte) { t.Error("delivered stale data") })
+			next.OnError(func(_ context.Context, err error) {
+				if _, ok := err.(*GuardViolation); !ok || test.at != "error" {
+					t.Fatalf("unexpected error %v", err)
+				}
+				reported++
+				reuseSendSlot(t, rt, conn)
+			})
+			rule := RequireConn("check", func(ConnContext) bool {
+				checked++
+				if test.at == "rule" {
+					reuseSendSlot(t, rt, conn)
+				}
+				return test.at != "error"
+			})
+			guard := GuardMiddleware(nil, m, rule)(next)
+			d := NewCodeDispatcher(new(HandlerTree), guard, func([]byte) EventCode {
+				if test.at == "code" {
+					reuseSendSlot(t, rt, conn)
+				}
+				return 1
+			})
+			rt = protocolReuseRuntime(WithConnContext(m)(d), conn)
+			rt.handler.HandleAccept(t.Context(), conn, 7)
+			rt.handler.HandleData(t.Context(), conn, nil)
+			if slot := rt.sends[conn]; slot == nil || slot.endpoint.generation != 1 {
+				t.Fatal("expected a live replacement")
+			}
+			if checked != test.checks || reported != test.reports {
+				t.Fatalf("checked=%d reported=%d", checked, reported)
+			}
+		})
+	}
+}
+
+func TestBufferedCallbacksReusedSendSlot(t *testing.T) {
+	const conn = Conn(11)
+	for _, mode := range []string{"boundary", "message", "frame"} {
+		t.Run(mode, func(t *testing.T) {
+			var rt *Runtime
+			calls := 0
+			next := new(ServeMux)
+			next.OnData(func(context.Context, Conn, []byte) {
+				calls++
+				reuseSendSlot(t, rt, conn)
+			})
+			var h Handler
+			if mode == "frame" {
+				h = FramerMiddleware(framer.WithReadTCP())(next)
+			} else {
+				h = MessageBoundaryMiddleware(func(buf []byte) int {
+					if mode == "boundary" {
+						reuseSendSlot(t, rt, conn)
+					}
+					return min(len(buf), 2)
+				})(next)
+			}
+			rt = protocolReuseRuntime(h, conn)
+			rt.handler.HandleData(t.Context(), conn, []byte{1, 'a', 1, 'b'})
+			want := 1
+			if mode == "boundary" {
+				want = 0
+			}
+			if slot := rt.sends[conn]; slot == nil || slot.endpoint.generation != 1 || calls != want {
+				t.Fatalf("replacement slot=%p deliveries=%d, want %d", slot, calls, want)
+			}
+			if mw, ok := h.(*messageBoundaryHandler); ok {
+				if _, found := mw.buffers[conn]; found {
+					t.Fatal("republished a retired suffix")
+				}
+			}
+		})
+	}
+}
+
+func TestFanoutReusedSendSlot(t *testing.T) {
+	const conn = Conn(11)
+	var rt *Runtime
+	mux := new(ServeMux)
+	mux.OnData(func(_ context.Context, c Conn, _ []byte) {
+		reuseSendSlot(t, rt, c)
+	})
+	late := new(fanoutEventRecorder)
+	mux.OnData(late.HandleData)
+	rt = protocolReuseRuntime(CombineHandlers(mux, late), conn)
+	rt.sends[conn].endpoint.generation = 1
+	rt.handler.HandleData(context.Background(), conn, nil)
+	if late.data != 0 {
+		t.Fatalf("delivered the previous generation's event %d more times", late.data)
+	}
+}
+
+func TestFanoutRegistrationDuringDelivery(t *testing.T) {
+	const conn = Conn(11)
+	mux := new(ServeMux)
+	late := new(fanoutEventRecorder)
+	mux.OnData(func(context.Context, Conn, []byte) { mux.OnData(late.HandleData) })
+	rt := newDispatchRuntimeForTest(mux, conn)
+	for want := range 3 {
+		rt.handler.HandleData(context.Background(), conn, nil)
+		if late.data != want {
+			t.Fatalf("later registrations received %d calls, want %d", late.data, want)
+		}
+		late.data = 0
+	}
+}
+
+func TestFanoutDataAllocations(t *testing.T) {
+	const conn = Conn(11)
+	ctx := context.Background()
+	for _, combined := range []bool{false, true} {
+		for _, count := range []int{1, 2, 8} {
+			rec := new(fanoutEventRecorder)
+			h := fanoutDataHandler(rec, count, combined)
+			h.HandleData(ctx, conn, nil)
+			if rec.data != count {
+				t.Fatalf("standalone delivered %d calls, want %d", rec.data, count)
+			}
+			rt := newDispatchRuntimeForTest(h, conn)
+			allocs := testing.AllocsPerRun(100, func() {
+				rt.handler.HandleData(ctx, conn, nil)
+			})
+			if allocs != 0 {
+				t.Fatalf("combined=%t count=%d allocated %v times per event", combined, count, allocs)
+			}
+		}
+	}
+}
+
+func fanoutDataHandler(rec *fanoutEventRecorder, count int, combined bool) Handler {
+	if combined {
+		handlers := make([]Handler, count)
+		for i := range handlers {
+			handlers[i] = rec
+		}
+		return CombineHandlers(handlers...)
+	}
+	mux := new(ServeMux)
+	for range count {
+		mux.OnData(rec.HandleData)
+	}
+	return mux
+}
+
 func newFanoutRuntime(conn Conn) *Runtime {
 	return withTestSendStorage(&Runtime{
 		handler:  NoopHandler{},

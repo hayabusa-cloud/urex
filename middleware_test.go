@@ -52,6 +52,35 @@ func TestApplyOrder(t *testing.T) {
 	}
 }
 
+func TestMiddlewareInputs(t *testing.T) {
+	var calls string
+	wrap := func(name string) urex.Middleware {
+		return func(next urex.Handler) urex.Handler {
+			calls += name
+			return next
+		}
+	}
+	layers := []urex.Middleware{wrap("a"), wrap("b"), nil}
+	layers[2] = func(next urex.Handler) urex.Handler {
+		calls += "c"
+		layers[0], layers[1] = wrap("x"), wrap("y")
+		return next
+	}
+	chain := urex.Chain(layers...)
+	base := urex.NoopHandler{}
+	urex.Apply(base, layers...)
+	if calls != "cba" {
+		t.Fatalf("Apply called %q, want cba", calls)
+	}
+	calls = ""
+	layers[2] = wrap("z")
+	chain(base)
+	chain(base)
+	if calls != "cbacba" {
+		t.Fatalf("two installations called %q, want cbacba", calls)
+	}
+}
+
 func TestChain(t *testing.T) {
 	var order []int
 	makeMW := func(id int) urex.Middleware {

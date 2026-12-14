@@ -32,6 +32,8 @@ When the ring wait succeeds, Poll returns nil even with zero reaped CQEs if it a
 
 `HandleAccept` and `HandleConnect` borrow Conn identities. Runtime owns the descriptor. `HandleData` borrows bytes for the callback. `HandleWritten` reports one complete logical send. Peer acknowledgment belongs to the application protocol. `HandleDisconnect` can precede target settlement, `HandleClose` follows fd close, and `HandleStop` precedes the final ring stop.
 
+For `PerformSend`, forward `HandleWritten` to the waiting effect handler on at least one path. The first match consumes the original send result. Suppressing every path discards the wait and closes its admission after the outer callback returns.
+
 `HandleError` receives the cause. With the default raw handler, a terminal I/O error on an established connection can arrive while that connection still accepts sends. A broadcast from the callback can spend the last request slot on the failed peer and delay a reconnect. If the reconnect has priority, offer it first. With a bound policy, the failed endpoint has already stopped accepting ordinary work when the callback runs.
 
 ## Retirement

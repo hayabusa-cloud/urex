@@ -309,6 +309,45 @@ func TestHandlerTreeGuardInheritance(t *testing.T) {
 	}
 }
 
+func TestHandlerTreeGuardOrder(t *testing.T) {
+	const code = urex.EventCode(0x1234)
+	tree := new(urex.HandlerTree)
+	order := 0
+	stop := 0
+	guard := func(id int) urex.ConnReqExpr {
+		return cove.ExprAtom(func(urex.ConnContext) bool {
+			order = order*10 + id
+			return id != stop
+		})
+	}
+	tree.UseGuard(code, 16, guard(4))
+	tree.UseGuard(code, 8, guard(2))
+	tree.UseGuard(code, 0, guard(1))
+	tree.UseGuard(code, 8, guard(3))
+	tree.Register(code, &dataRecorder{fn: func() { order = order*10 + 5 }})
+	tree.Build()
+	_, all := tree.SearchGuarded(code)
+	m := urex.NewConnContextMap()
+	d := urex.NewGuardedCodeDispatcher(tree, urex.NoopHandler{}, func([]byte) urex.EventCode { return code }, m, nil)
+	h := urex.WithConnContext(m)(d)
+	h.HandleAccept(t.Context(), 1, 2)
+
+	for id, want := range []int{1234, 1, 12, 123, 1234} {
+		order, stop = 0, id
+		if ok := cove.NeedExpr(*m.Lookup(1), all); ok != (id == 0) || order != want {
+			t.Fatalf("guard %d: projection returned %t after %d", id, ok, order)
+		}
+		order = 0
+		h.HandleData(t.Context(), 1, nil)
+		if id == 0 {
+			want = 12345
+		}
+		if order != want {
+			t.Fatalf("guard %d: dispatch order %d, want %d", id, order, want)
+		}
+	}
+}
+
 func TestSearchGuardedReturnsZeroForNoGuard(t *testing.T) {
 	tree := new(urex.HandlerTree)
 	tree.Register(0x0001, &dataRecorder{fn: func() {}})

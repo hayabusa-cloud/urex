@@ -147,4 +147,67 @@ theorem count_observable_iff :
     intro x
     simp [(unique_return _ _).mp (h x)]
 
+namespace Written
+
+/-- Each visit offers to resolve the original wait or passes it on. A
+    resolution may also be retirement by disconnect. The last answer is
+    the undelivered wait to discharge when the root returns. -/
+def answers (pending : Bool) : List Bool → List Bool
+  | [] => [pending]
+  | hit :: xs => (pending && hit) :: answers (pending && !hit) xs
+
+theorem exactly_one (xs : List Bool) : (answers true xs).count true = 1 := by
+  suffices h : ∀ p, (answers p xs).count true = p.toNat from h true
+  induction xs with
+  | nil => intro p; cases p <;> simp [answers]
+  | cons hit xs ih =>
+    intro p
+    cases p <;> cases hit <;> simp [answers, ih]
+
+private theorem remaining (xs ys : List Bool) (p : Bool) :
+    (answers p (xs ++ ys)).drop xs.length =
+      answers (p && !xs.contains true) ys := by
+  induction xs generalizing p with
+  | nil => simp
+  | cons b xs ih =>
+    cases b <;> cases p <;> simp [answers, ih]
+
+/-- The pending bit is the exact quotient of histories by all future
+    decisions, including discharge. Even the empty suffix separates it. -/
+theorem same_future_iff (xs ys : List Bool) :
+    (∀ zs, (answers true (xs ++ zs)).drop xs.length =
+      (answers true (ys ++ zs)).drop ys.length) ↔
+    (true ∈ xs ↔ true ∈ ys) := by
+  simp only [remaining]
+  constructor
+  · intro same
+    simpa [answers] using same []
+  · intro eq zs
+    simp [eq]
+
+private theorem suppress (xs ys : List Bool) (p : Bool) :
+    answers p (xs ++ ys.map (fun _ => false)) = answers p (xs ++ ys) ↔
+      (p = true → true ∉ xs → true ∉ ys) := by
+  induction xs generalizing p with
+  | nil =>
+    simp only [List.nil_append]
+    induction ys generalizing p with
+    | nil => simp
+    | cons b ys ih => cases b <;> cases p <;> simp [answers, ih]
+  | cons b xs ih => cases b <;> cases p <;> simp [answers, ih]
+
+/-- A branch observation permits ruling out all later claims precisely
+    when no feasible history still owes a resolution to a later path.
+    This concerns the decisions, keeping actual cleanup at root return. -/
+theorem cut_iff {V : Type} (runs : V → List Bool → List Bool → Prop) (skip : V → Bool) :
+    (∀ v xs ys, runs v xs ys →
+      answers true (xs ++ (if skip v then ys.map (fun _ => false) else ys)) =
+        answers true (xs ++ ys)) ↔
+    ∀ v xs ys, runs v xs ys → skip v = true → true ∉ xs → true ∉ ys := by
+  apply forall_congr'
+  intro v
+  cases h : skip v <;> simp [suppress]
+
+end Written
+
 end Urex.SendReport

@@ -10,6 +10,7 @@ package urex
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"code.hybscloud.com/cove"
@@ -137,10 +138,26 @@ func IdleLessThanExpr(maxIdle time.Duration) ConnReqExpr {
 
 // ConnContextMap stores connection metadata for one event-loop goroutine.
 // Create it with [NewConnContextMap] and install [WithConnContext] before
-// readers. Construction and connection admission may allocate; [ConnContextMap.Lookup]
+// readers. Paths in one runtime can share the same map. Binding a wrapper,
+// guard or guarded dispatcher binds its map to that runtime for life.
+// Only [WithConnContext] registers cleanup. Do not copy the map.
+// Construction and connection admission may allocate. [ConnContextMap.Lookup]
 // does not allocate or traverse a Go context.
 type ConnContextMap struct {
 	entries map[Conn]*ConnContext
+	owner   *Runtime
+}
+
+// The graph keys nodes by type and address. A reader and a publisher
+// share the binding. Visiting a reader first must not hide cleanup when
+// a publisher joins later. Neither hook is promoted by embedding the map.
+type connContextBinding ConnContextMap
+type connContextCleanup ConnContextMap
+
+func (m *connContextBinding) bindRuntime(rt *Runtime) { m.owner = rt }
+func (m *connContextBinding) boundRuntime() *Runtime  { return m.owner }
+func (m *connContextCleanup) finalizeDisconnect(conn Conn) {
+	delete(m.entries, conn)
 }
 
 // NewConnContextMap creates a ConnContextMap.
@@ -149,8 +166,8 @@ func NewConnContextMap() *ConnContextMap {
 }
 
 // Lookup returns the stored ConnContext for conn, or nil if no entry exists.
-// [WithConnContext] keeps the entry available during its delegated Disconnect
-// callback and removes it afterward.
+// A runtime keeps the entry available throughout disconnect delivery,
+// including later handlers and middleware returning from delegation.
 func (m *ConnContextMap) Lookup(conn Conn) *ConnContext {
 	return m.entries[conn]
 }
@@ -201,14 +218,17 @@ type acceptFilterHandler struct {
 }
 
 func (h *acceptFilterHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	admission := connAdmission(h.rt.get(), conn)
-	if !h.accept(conn, listener) {
-		closeConnAdmission(ctx, h.rt.get(), conn, admission)
+	rt := h.rt.get()
+	admission := borrowAdmission(rt, conn)
+	accepted := h.accept(conn, listener)
+	if !admission.live() {
 		return
 	}
-	if connDispatchContinues(h.rt.get(), conn, admission) {
-		h.next.HandleAccept(ctx, conn, listener)
+	if !accepted {
+		closeConn(ctx, rt, conn)
+		return
 	}
+	h.next.HandleAccept(ctx, conn, listener)
 }
 
 func (h *acceptFilterHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
@@ -296,49 +316,63 @@ func ConnContextFrom(ctx context.Context) (ConnContext, bool) {
 //
 // Downstream handlers retrieve ConnContext via m.Lookup(conn) for the
 // hot path, or via [ConnContextFrom](ctx) for the accept handler.
-// Lookup remains available during delegated Disconnect. When bound to a
-// Runtime, cleanup also occurs if the Disconnect event is suppressed: the
-// Runtime removes the entry after its outer Disconnect callback returns.
-// Standalone use must deliver HandleDisconnect to release the entry.
+// In a runtime, the first accept delivered to a wrapper creates the entry.
+// Other wrappers sharing m use that same entry for the admission. The runtime
+// removes it after the outer disconnect callback returns, even if a wrapper
+// suppresses delivery. Standalone use must deliver HandleDisconnect to
+// release the entry.
 func WithConnContext(m *ConnContextMap) Middleware {
 	return func(next Handler) Handler {
-		return &connCtxHandler{delegatingHandler: delegatingHandler{next: next}, entries: m.entries}
+		return &connCtxHandler{connMiddleware: newConnMiddleware(next, nil), contexts: (*connContextBinding)(m)}
 	}
 }
 
 type connCtxHandler struct {
-	delegatingHandler
-	entries map[Conn]*ConnContext
+	connMiddleware
+	contexts *connContextBinding
+}
+
+func (h *connCtxHandler) runtimeChildren() []any {
+	return []any{h.next, h.contexts, (*connContextCleanup)(h.contexts)}
 }
 
 func (h *connCtxHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	cc := NewConnContext(conn, listener)
-	h.entries[conn] = &cc
-	h.next.HandleAccept(context.WithValue(ctx, connCtxKey{}, &cc), conn, listener)
+	var cc *ConnContext
+	if h.registered {
+		cc = h.contexts.entries[conn]
+	}
+	if cc == nil {
+		cc = new(NewConnContext(conn, listener))
+		h.contexts.entries[conn] = cc
+	}
+	h.next.HandleAccept(context.WithValue(ctx, connCtxKey{}, cc), conn, listener)
 }
 
 func (h *connCtxHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	if cc := h.entries[conn]; cc != nil {
+	if cc := h.contexts.entries[conn]; cc != nil {
 		cc.LastDataAt = time.Now()
 	}
 	h.next.HandleData(ctx, conn, data)
 }
 
 func (h *connCtxHandler) HandleDisconnect(ctx context.Context, conn Conn) {
-	cc := h.entries[conn]
-	h.next.HandleDisconnect(ctx, conn)
-	if h.entries[conn] == cc {
-		delete(h.entries, conn)
+	if h.registered {
+		h.next.HandleDisconnect(ctx, conn)
+		return
 	}
-}
-
-func (h *connCtxHandler) finalizeDisconnect(conn Conn) {
-	delete(h.entries, conn)
+	// A standalone callback can install a new entry on the same descriptor.
+	cc := h.contexts.entries[conn]
+	h.next.HandleDisconnect(ctx, conn)
+	if h.contexts.entries[conn] == cc {
+		delete(h.contexts.entries, conn)
+	}
 }
 
 // GuardMiddleware creates a [Middleware] that checks [ConnRule] invariants
 // before passing data events to the next handler. If any rule fails, the
 // connection is closed via the runtime and the data event is suppressed.
+// Rules see one context snapshot. If a rule closes the connection, no
+// later rule or downstream data handler runs for that event.
 //
 // It uses the [ConnContextMap] for zero-allocation lookup in the data hot path.
 // Closure-form rules are reified once at middleware construction so the steady
@@ -347,14 +381,7 @@ func (h *connCtxHandler) finalizeDisconnect(conn Conn) {
 // setup, [NewRuntime] binds the middleware automatically when the final handler
 // graph is installed.
 func GuardMiddleware(rt *Runtime, m *ConnContextMap, rules ...ConnRule) Middleware {
-	return func(next Handler) Handler {
-		return &guardExprHandler{
-			delegatingHandler: delegatingHandler{next: next},
-			rt:                newRuntimeRef(rt),
-			entries:           m.entries,
-			rules:             reifyConnRules(rules),
-		}
-	}
+	return guardMiddleware(rt, m, reifyConnRules(rules))
 }
 
 // GuardExprMiddleware creates a [Middleware] that checks [ConnRuleExpr]
@@ -362,42 +389,78 @@ func GuardMiddleware(rt *Runtime, m *ConnContextMap, rules ...ConnRule) Middlewa
 // the Expr-world counterpart of [GuardMiddleware]: rules are data-driven
 // and composable via [cove.ExprAll], [cove.ExprAny], [cove.ExprNot],
 // and transportable via [cove.PullbackRuleExpr].
+// The rule list is copied at construction. Expressions keep their original
+// operands and evaluate against one snapshot of the connection context.
+// A runtime checks for retirement between registered rules. Each expression
+// controls the evaluation of its own operands.
 //
 // If any rule fails, the connection is closed via the runtime and the
 // data event is suppressed. If the connection has no ConnContext, events
 // pass through. If rt is nil during setup, [NewRuntime] binds the middleware
 // automatically when the final handler graph is installed.
 func GuardExprMiddleware(rt *Runtime, m *ConnContextMap, rules ...ConnRuleExpr) Middleware {
+	return guardMiddleware(rt, m, slices.Clone(rules))
+}
+
+func guardMiddleware(rt *Runtime, m *ConnContextMap, rules []ConnRuleExpr) Middleware {
 	return func(next Handler) Handler {
-		return &guardExprHandler{delegatingHandler: delegatingHandler{next: next}, rt: newRuntimeRef(rt), entries: m.entries, rules: rules}
+		return &guardExprHandler{
+			delegatingHandler: delegatingHandler{next: next},
+			rt:                runtimeRef{rt: rt},
+			contexts:          (*connContextBinding)(m),
+			rules:             rules,
+		}
 	}
 }
 
 type guardExprHandler struct {
 	delegatingHandler
-	rt      *runtimeRef
-	entries map[Conn]*ConnContext
-	rules   []ConnRuleExpr
+	rt       runtimeRef
+	contexts *connContextBinding
+	rules    []ConnRuleExpr
+}
+
+func (h *guardExprHandler) runtimeChildren() []any {
+	return []any{h.next, h.contexts}
+}
+
+// A guard list reads one metadata snapshot. Its authority to continue can
+// change on every return, including a true result from a predicate.
+type guardedEvent struct {
+	view      ConnContext
+	conn      Conn
+	rt        *Runtime
+	admission callbackAdmission
+}
+
+func (e *guardedEvent) check(ctx context.Context, rule ConnRuleExpr) bool {
+	report := cove.CheckRuleExpr(e.view, rule)
+	if !report.OK() {
+		if e.rt != nil {
+			e.rt.handler.HandleError(ctx, &GuardViolation{Conn: e.conn, Failed: report.FailedRule()})
+			if e.admission.live() {
+				closeConn(ctx, e.rt, e.conn)
+			}
+		}
+		return false
+	}
+	return e.admission.live()
 }
 
 func (h *guardExprHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(h.rt.get(), conn)
-	if cc := h.entries[conn]; cc != nil {
-		report := cove.CheckRulesExpr(*cc, h.rules...)
-		if !report.OK() {
-			if rt := h.rt.get(); rt != nil {
-				rt.handler.HandleError(ctx, &GuardViolation{
-					Conn:   conn,
-					Failed: string(report.Failed),
-				})
-				closeConnAdmission(ctx, rt, conn, admission)
+	rt := h.rt.get()
+	admission := borrowAdmission(rt, conn)
+	if cc := h.contexts.entries[conn]; cc != nil && len(h.rules) != 0 {
+		event := guardedEvent{view: *cc, conn: conn, rt: rt, admission: admission}
+		for _, rule := range h.rules {
+			if !event.check(ctx, rule) {
+				return
 			}
-			return
 		}
+	} else if !admission.live() {
+		return
 	}
-	if connDispatchContinues(h.rt.get(), conn, admission) {
-		h.next.HandleData(ctx, conn, data)
-	}
+	h.next.HandleData(ctx, conn, data)
 }
 
 func (h *guardExprHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }

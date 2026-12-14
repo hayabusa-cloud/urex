@@ -231,42 +231,42 @@ type combinedHandler struct {
 }
 
 func (c *combinedHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	admission := connAdmission(c.rt.get(), conn)
-	for _, h := range c.handlers {
-		h.HandleAccept(ctx, conn, listener)
-		if !connDispatchContinues(c.rt.get(), conn, admission) {
+	admission := startFanout(c.rt.get(), conn, len(c.handlers))
+	for i, h := range c.handlers {
+		if !admission.allows(i) {
 			return
 		}
+		h.HandleAccept(ctx, conn, listener)
 	}
 }
 
 func (c *combinedHandler) HandleConnect(ctx context.Context, conn Conn) {
-	admission := connAdmission(c.rt.get(), conn)
-	for _, h := range c.handlers {
-		h.HandleConnect(ctx, conn)
-		if !connDispatchContinues(c.rt.get(), conn, admission) {
+	admission := startFanout(c.rt.get(), conn, len(c.handlers))
+	for i, h := range c.handlers {
+		if !admission.allows(i) {
 			return
 		}
+		h.HandleConnect(ctx, conn)
 	}
 }
 
 func (c *combinedHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	admission := connAdmission(c.rt.get(), conn)
-	for _, h := range c.handlers {
-		h.HandleData(ctx, conn, data)
-		if !connDispatchContinues(c.rt.get(), conn, admission) {
+	admission := startFanout(c.rt.get(), conn, len(c.handlers))
+	for i, h := range c.handlers {
+		if !admission.allows(i) {
 			return
 		}
+		h.HandleData(ctx, conn, data)
 	}
 }
 
 func (c *combinedHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
-	admission := connAdmission(c.rt.get(), conn)
-	for _, h := range c.handlers {
-		h.HandleWritten(ctx, conn, n)
-		if !connDispatchContinues(c.rt.get(), conn, admission) {
+	admission := startFanout(c.rt.get(), conn, len(c.handlers))
+	for i, h := range c.handlers {
+		if !admission.allows(i) {
 			return
 		}
+		h.HandleWritten(ctx, conn, n)
 	}
 }
 

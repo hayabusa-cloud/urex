@@ -289,7 +289,7 @@ func (r *Runtime) snapshotWorld() RuntimeWorld {
 		if state == nil {
 			continue
 		}
-		sending := state.current != nil
+		sending := state.items != 0
 		if f := r.opts.Framed; f != nil && !sending {
 			c := f.lookup(state.endpoint)
 			sending = c != nil && c.head >= 0 && c.records[c.head].host

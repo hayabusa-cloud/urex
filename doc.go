@@ -186,9 +186,10 @@
 // Custom state owners may implement the finalization hook; it does not replace
 // kernel target-completion obligations.
 //
-// [WithConnContext] keeps metadata available during delegated Disconnect.
-// After the root Disconnect callback returns, Runtime removes remaining
-// metadata and discards ordinary effect and session suspensions, even when
+// [WithConnContext] wrappers sharing one [ConnContextMap] in a runtime
+// share one entry from the first delivered Accept throughout Disconnect.
+// After the root Disconnect callback returns, Runtime removes the entry
+// and discards ordinary effect and session suspensions, even when
 // delivery was suppressed. Effects waiting for close completion remain until
 // physical close. After the root Close callback returns, Runtime discards any
 // remaining waiter for the retired connection without resuming it or affecting

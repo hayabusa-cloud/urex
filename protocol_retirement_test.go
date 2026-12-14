@@ -87,6 +87,38 @@ func TestProtocolRetiresWithoutNotifications(t *testing.T) {
 	}
 }
 
+func TestSuppressedWrittenRetiresOnlyEffectSend(t *testing.T) {
+	var rt *urex.Runtime
+	var conn urex.Conn
+	writes, resumed, disconnected := 0, false, false
+	eff := urex.NewEffHandler(nil, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+		conn = c
+		if err := rt.Send(c, []byte("public")); err != nil && !errors.Is(err, urex.ErrWouldBlock) {
+			t.Fatal(err)
+		}
+		return kont.Bind(urex.PerformSend(c, []byte("effect")), func(int) kont.Eff[struct{}] {
+			resumed = true
+			return urex.PerformClose(c)
+		})
+	})
+	drop := urex.WrittenMiddleware(func(urex.Handler) func(context.Context, urex.Conn, int) {
+		return func(context.Context, urex.Conn, int) { writes++ }
+	})
+	events := new(urex.ServeMux)
+	events.OnDisconnect(func(_ context.Context, c urex.Conn) {
+		disconnected = c == conn
+		if _, pending := eff.ConnCtx(c); pending {
+			t.Error("suppressed effect wait was still live at disconnect")
+		}
+	})
+	rt = newLifetimeRuntime(t, urex.CombineHandlers(drop(suppressProtocolRetirement(eff)), events))
+	_ = lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return writes == 2 || disconnected })
+	if writes != 2 || resumed || !disconnected {
+		t.Fatalf("written=%d resumed=%t disconnected=%t, want two writes then retirement", writes, resumed, disconnected)
+	}
+}
+
 func TestSuppressedCloseDiscardsEffectWaiter(t *testing.T) {
 	var conn urex.Conn
 	retired, resumed := false, false

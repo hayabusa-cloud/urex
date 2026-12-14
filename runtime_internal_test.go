@@ -542,7 +542,7 @@ func TestRuntimeSendRejectsBeforeCopyAtConfiguredBounds(t *testing.T) {
 		t.Fatalf("second Send err = %v, want %v", err, ErrSendQueueFull)
 	}
 	first[0] = 'x'
-	if got := string(rt.sends[conn].current.buf); got != "abcd" {
+	if got := string(rt.sends[conn].remaining()); got != "abcd" {
 		t.Fatalf("accepted send copy = %q, want %q", got, "abcd")
 	}
 	if rt.sends[conn].bytes != 4 || rt.sends[conn].items != 1 {
@@ -1364,7 +1364,7 @@ func TestRuntimeOnSendFullCompletionDeliversWritten(t *testing.T) {
 
 	rt.onSend(context.Background(), &uring.CQEView{Res: 5}, int32(conn))
 
-	if rt.sends[conn].current != nil || rt.sends[conn].items != 0 {
+	if rt.sends[conn].items != 0 {
 		t.Fatal("completed send should return its reusable storage")
 	}
 	if len(handler.written) != 1 || handler.written[0] != 5 {
@@ -1389,7 +1389,7 @@ func TestRuntimeOnSendAfterStopRetainsQueuedSuccessorForShutdown(t *testing.T) {
 
 	rt.onSend(context.Background(), &uring.CQEView{Res: 5}, int32(conn))
 
-	if state := rt.sends[conn]; state == nil || state.items != 1 || string(state.current.remaining()) != "next" {
+	if state := rt.sends[conn]; state == nil || state.items != 1 || string(state.remaining()) != "next" {
 		t.Fatal("stop should leave queued successor for shutdown without submitting it")
 	}
 	if len(handler.written) != 1 || handler.written[0] != 5 {
@@ -2238,7 +2238,7 @@ func TestOnSendCQEWouldBlockRetainsCurrentSend(t *testing.T) {
 	const conn = Conn(44)
 	handler := &routeArmWouldBlockHandler{}
 	sendState := testSendState("hello")
-	current := sendState.current
+	current := &sendState.records[sendState.head]
 	rt := withTestSendStorage(&Runtime{
 		handler:       handler,
 		connBufs:      map[Conn][]byte{conn: nil},
@@ -2250,7 +2250,7 @@ func TestOnSendCQEWouldBlockRetainsCurrentSend(t *testing.T) {
 	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
 
 	state := rt.sends[conn]
-	if state == nil || state.current != current {
+	if state == nil || state.items != 1 || &state.records[state.head] != current || string(state.remaining()) != "hello" {
 		t.Fatal("send CQE would block should retain current pending send")
 	}
 	if _, ok := rt.pendingSubmit[conn]; !ok {
@@ -2273,7 +2273,7 @@ func TestOnSendCQEWouldBlockAfterBeginCloseDoesNotCreatePendingSubmit(t *testing
 	const conn = Conn(55)
 	handler := &routeArmWouldBlockHandler{}
 	sendState := testSendState("hello")
-	current := sendState.current
+	current := &sendState.records[sendState.head]
 	rt := withTestSendStorage(&Runtime{
 		handler:       handler,
 		connBufs:      map[Conn][]byte{conn: nil},
@@ -2288,7 +2288,7 @@ func TestOnSendCQEWouldBlockAfterBeginCloseDoesNotCreatePendingSubmit(t *testing
 
 	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EAGAIN)}, int32(conn))
 
-	if state := rt.sends[conn]; state == nil || state.current != current {
+	if state := rt.sends[conn]; state == nil || state.items != 1 || &state.records[state.head] != current || string(state.remaining()) != "hello" {
 		t.Fatal("late send CQE would block during close should retain current pending send")
 	}
 	if _, ok := rt.pendingSubmit[conn]; ok {
@@ -2615,10 +2615,9 @@ func TestPendingSendCopiesCallerBuffer(t *testing.T) {
 	src := []byte("hello")
 	state := newConnSendState(1, len(src))
 	state.enqueue(src, nil, 0)
-	ps := state.current
 	src[0] = 'j'
 
-	if got := string(ps.remaining()); got != "hello" {
+	if got := string(state.remaining()); got != "hello" {
 		t.Fatalf("pending send = %q, want %q", got, "hello")
 	}
 }
@@ -2626,7 +2625,7 @@ func TestPendingSendCopiesCallerBuffer(t *testing.T) {
 func TestPendingSendAdvance(t *testing.T) {
 	t.Parallel()
 
-	ps := testSendState("hello").current
+	ps := testSendState("hello")
 	if done := ps.advance(2); done {
 		t.Fatal("advance(2) should not complete the send")
 	}
@@ -2659,7 +2658,7 @@ func TestBeginCloseDropsQueuedSends(t *testing.T) {
 	}
 
 	state := rt.sends[conn]
-	if state == nil || state.current == nil {
+	if state == nil || state.items == 0 {
 		t.Fatal("in-flight send should remain tracked while close completes")
 	}
 	if got := max(0, state.items-1); got != 0 {

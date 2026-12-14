@@ -255,6 +255,21 @@ func TestWithConnContextKeepsEntryDuringDisconnectHandler(t *testing.T) {
 	}
 }
 
+func TestStandaloneContextReplacement(t *testing.T) {
+	m := urex.NewConnContextMap()
+	app := new(urex.ServeMux)
+	h := urex.WithConnContext(m)(app)
+	app.OnDisconnect(func(ctx context.Context, conn urex.Conn) {
+		h.HandleAccept(ctx, conn, 4)
+	})
+	h.HandleAccept(t.Context(), 11, 3)
+	old := m.Lookup(11)
+	h.HandleDisconnect(t.Context(), 11)
+	if got := m.Lookup(11); got == nil || got == old || got.Listener != 4 {
+		t.Fatalf("replacement after disconnect = %+v", got)
+	}
+}
+
 func TestConnSuspensionViewTypeAlias(t *testing.T) {
 	var sv urex.ConnSuspensionView
 	if sv.Suspension != nil {
@@ -301,6 +316,39 @@ func TestRequireConnExpr(t *testing.T) {
 	if !report.OK() {
 		t.Fatal("valid conn should pass alive rule")
 	}
+}
+
+func TestGuardInputs(t *testing.T) {
+	m := urex.NewConnContextMap()
+	check := func(cc urex.ConnContext) bool { return cc.Listener == 10 }
+	rules := []urex.ConnRule{urex.RequireConn("listener", check)}
+	exprs := []urex.ConnRuleExpr{urex.RequireConnExpr("listener", cove.ExprAtom(check))}
+	closure := urex.GuardMiddleware(nil, m, rules...)
+	expr := urex.GuardExprMiddleware(nil, m, exprs...)
+	rules[0] = urex.RequireConn("allow", urex.IsAlive())
+	exprs[0] = urex.RequireConnExpr("allow", urex.IsAliveExpr())
+
+	verify := func(guard urex.Middleware) {
+		t.Helper()
+		seen := 0
+		h := urex.WithConnContext(m)(guard(&testCaptureHandler{
+			onData: func(context.Context, urex.Conn, []byte) { seen++ },
+		}))
+		ctx := t.Context()
+		h.HandleAccept(ctx, 5, 9)
+		h.HandleData(ctx, 5, nil)
+		if seen != 0 {
+			t.Fatal("replacing the input rule changed the guard")
+		}
+		m.Lookup(5).Listener = 10
+		h.HandleData(ctx, 5, nil)
+		if seen != 1 {
+			t.Fatal("guard did not read the current connection context")
+		}
+		h.HandleDisconnect(ctx, 5)
+	}
+	verify(closure)
+	verify(expr)
 }
 
 func TestGuardExprMiddlewarePasses(t *testing.T) {

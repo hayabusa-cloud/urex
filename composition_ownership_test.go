@@ -18,6 +18,31 @@ import (
 	"code.hybscloud.com/urex"
 )
 
+func TestSetupOptions(t *testing.T) {
+	checkOptions(t, func(opts ...urex.EffOption) { urex.NewEffHandler(nil, nil, opts...) })
+	checkOptions(t, func(opts ...urex.SessionOption) { urex.NewSessionHandler(nil, nil, opts...) })
+	checkOptions(t, func(opts ...urex.MessageBoundaryOption) { urex.MessageBoundaryMiddleware(nil, opts...) })
+	checkOptions(t, func(opts ...framer.Option) { urex.FramerMiddleware(opts...) })
+}
+
+func checkOptions[O ~func(*T), T any](t *testing.T, install func(...O)) {
+	t.Helper()
+	var calls string
+	var opts []O
+	opts = []O{
+		func(*T) {
+			calls += "a"
+			opts[1] = func(*T) { calls += "x" }
+		},
+		func(*T) { calls += "b" },
+	}
+	install(opts...)
+	install(opts...)
+	if calls != "abax" {
+		t.Fatalf("%T calls = %q, want abax", opts, calls)
+	}
+}
+
 func TestRuntimeRejectsSharedHandlerBeforeBinding(t *testing.T) {
 	echo := urex.NewEchoHandler(nil)
 	events := new(urex.ServeMux)
@@ -73,6 +98,71 @@ func TestRuntimeRejectsSharedPublicBinder(t *testing.T) {
 	}
 }
 
+func TestConnContextBindingAcrossRuntimes(t *testing.T) {
+	root, foreign := new(urex.ServeMux), new(urex.ServeMux)
+	owner := newLifetimeRuntime(t, root)
+	newLifetimeRuntime(t, foreign)
+	for _, reader := range []string{"guard", "expr", "dispatcher"} {
+		for _, first := range []string{"reader", "publisher"} {
+			t.Run(reader+"/"+first, func(t *testing.T) {
+				m := urex.NewConnContextMap()
+				next := urex.NoopHandler{}
+				var read urex.Handler
+				switch reader {
+				case "guard":
+					read = urex.GuardMiddleware(nil, m, urex.RequireConn("live", urex.IsAlive()))(next)
+				case "expr":
+					read = urex.GuardExprMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))(next)
+				case "dispatcher":
+					tree := new(urex.HandlerTree)
+					tree.UseGuard(0, 0, urex.IsAliveExpr())
+					tree.Register(1, next)
+					tree.Build()
+					read = urex.NewGuardedCodeDispatcher(tree, next, func([]byte) urex.EventCode { return 1 }, m, nil)
+				}
+				a, b := read, urex.WithConnContext(m)(next)
+				if first == "publisher" {
+					a, b = b, a
+				}
+				root.Handle(a)
+				fresh := new(publicRuntimeBinder)
+				recorder := new(urex.ServeMux)
+				called := false
+				recorder.OnDisconnect(func(context.Context, urex.Conn) { called = true })
+				graph := urex.CombineHandlers(fresh, recorder, b)
+				rt, err := urex.NewRuntime(graph, urex.DefaultRuntimeOptions())
+				if rt != nil {
+					rt.Stop()
+					t.Fatal("accepted a map bound to another runtime")
+				}
+				if !errors.Is(err, urex.ErrHandlerBound) || fresh.rt != nil {
+					t.Fatalf("new runtime: err=%v fresh owner=%p", err, fresh.rt)
+				}
+				rejectForeignHandler(t, foreign, graph)
+				foreign.HandleDisconnect(t.Context(), 7)
+				if fresh.rt != nil || called {
+					t.Fatal("late rejection changed ownership or installed a callback")
+				}
+				root.Handle(graph)
+				if fresh.rt != owner {
+					t.Fatal("owner did not accept the same graph")
+				}
+			})
+		}
+	}
+}
+
+func rejectForeignHandler(t *testing.T, mux *urex.ServeMux, h urex.Handler) {
+	t.Helper()
+	defer func() {
+		got, ok := recover().(error)
+		if !ok || !errors.Is(got, urex.ErrHandlerBound) {
+			t.Fatalf("late registration panic = %v, want ErrHandlerBound", got)
+		}
+	}()
+	mux.Handle(h)
+}
+
 func TestServeMuxRejectsForeignBindingBeforeRegistration(t *testing.T) {
 	leaf := new(publicRuntimeBinder)
 	first := newLifetimeRuntime(t, leaf)
@@ -82,15 +172,7 @@ func TestServeMuxRejectsForeignBindingBeforeRegistration(t *testing.T) {
 	called := false
 	recorder := new(urex.ServeMux)
 	recorder.OnData(func(context.Context, urex.Conn, []byte) { called = true })
-	func() {
-		defer func() {
-			got, ok := recover().(error)
-			if !ok || !errors.Is(got, urex.ErrHandlerBound) {
-				t.Fatalf("late registration panic = %v, want ErrHandlerBound", got)
-			}
-		}()
-		mux.Handle(urex.CombineHandlers(fresh, recorder, leaf))
-	}()
+	rejectForeignHandler(t, mux, urex.CombineHandlers(fresh, recorder, leaf))
 	if fresh.rt != nil || leaf.rt != first {
 		t.Fatal("rejected registration changed runtime ownership")
 	}

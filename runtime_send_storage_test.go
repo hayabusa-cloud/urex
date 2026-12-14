@@ -122,8 +122,8 @@ func TestRuntimeSendReentrantCompletionRetainsSuccessor(t *testing.T) {
 			}
 			var second sendReceipt
 			h.written = func() {
-				if rt.writtenCompletion != (sendCompletionIdentity{handler: owner, receipt: first}) {
-					t.Fatal("retirement changed the completing receipt")
+				if rt.writtenCompletion != (effectWrite{handler: owner, receipt: first, admission: rt.sends[conn], written: 5}) {
+					t.Fatal("retirement changed the completing write")
 				}
 				second, err, _ = rt.send(conn, []byte("second"), owner)
 				if err != nil {
@@ -139,7 +139,7 @@ func TestRuntimeSendReentrantCompletionRetainsSuccessor(t *testing.T) {
 			storeToken(ext, 1)
 			rt.handleExtCQE(context.Background(), &uring.ExtCQE{Ext: ext, Res: 5})
 			state := rt.sends[conn]
-			if submitted != 2 || second == first || state == nil || state.current == nil || state.current.receipt != second || string(state.current.remaining()) != "second" {
+			if submitted != 2 || second == first || state == nil || state.items == 0 || state.records[state.head].receipt != second || string(state.remaining()) != "second" {
 				t.Fatal("reentrant successor was lost, submitted twice, or aliased its receipt")
 			}
 			if !RuntimeWorldValid(rt.snapshotWorld()) {
@@ -174,7 +174,7 @@ func TestRuntimeSendErrorCallbackKeepsAdmissionInvariant(t *testing.T) {
 		}
 	}
 	rt.onSend(context.Background(), &uring.CQEView{Res: -int32(zcall.EPIPE)}, int32(conn))
-	if !rt.isClosing(conn) || rt.sends[conn] == nil || string(rt.sends[conn].current.remaining()) != "callback" {
+	if !rt.isClosing(conn) || rt.sends[conn] == nil || string(rt.sends[conn].remaining()) != "callback" {
 		t.Fatal("error callback lost admitted successor storage before its target CQE")
 	}
 }
@@ -188,7 +188,7 @@ func TestRuntimeSendWrapDeliversOneWrittenEvent(t *testing.T) {
 	})
 	var submitted []string
 	rt.sendStarter = func(Conn) error {
-		submitted = append(submitted, string(rt.sends[conn].current.remaining()))
+		submitted = append(submitted, string(rt.sends[conn].remaining()))
 		return nil
 	}
 	for _, data := range []string{"abcd", "ef"} {
