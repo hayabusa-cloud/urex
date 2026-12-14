@@ -148,14 +148,18 @@ func NewDatagrams(o DatagramOptions) (*Datagrams, error) {
 }
 
 // Middleware registers this host's service and mandatory shutdown independently
-// of optional Handler delivery. It does not change downstream event order.
+// of optional Handler delivery. Multiple paths to the same host share one
+// registration. Downstream event order is unchanged.
 func (p *Datagrams) Middleware() Middleware {
 	return func(next Handler) Handler { return newServiceHandler(next, p) }
 }
 
-func (p *Datagrams) boundRuntime() *Runtime { return p.runtime }
-func (p *Datagrams) runtimeFixed()          {}
-func (p *Datagrams) bindRuntime(r *Runtime) {
+func (p *Datagrams) runtimeDatagrams() *Datagrams { return p }
+
+func (p *Datagrams) register(r *Runtime) {
+	if p.runtime != nil {
+		return
+	}
 	p.runtime = r
 	storeToken(&p.rxSQE, tokenFromContext(uring.PackExtended(&p.rxSQE)))
 	r.datagrams = append(r.datagrams, p)

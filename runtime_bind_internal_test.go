@@ -34,23 +34,69 @@ func (h nilFuncHandler) HandleTicked(ctx context.Context, _ int, _ time.Time) bo
 func (h nilFuncHandler) HandleError(ctx context.Context, _ error) { h(ctx) }
 func (h nilFuncHandler) HandleStop(ctx context.Context)           { h(ctx) }
 
-func newBindingRuntime(t *testing.T, h Handler) *Runtime {
-	t.Helper()
-
-	rt, err := NewRuntime(h, DefaultRuntimeOptions())
-	if err == nil {
-		t.Cleanup(rt.Stop)
-		return rt
-	}
-
-	rt = &Runtime{handler: h}
-	bindRuntimeGraph(h, rt)
-	return rt
-}
-
 func TestBindRuntimeGraphNilInputs(t *testing.T) {
 	bindRuntimeGraph(nil, &Runtime{})
 	bindRuntimeGraph(NoopHandler{}, nil)
+}
+
+func TestRuntimeServiceBinding(t *testing.T) {
+	type host struct {
+		NoopHandler
+		*Datagrams
+	}
+	type services struct {
+		NoopHandler
+		*Driver
+		*Datagrams
+	}
+	d, err := NewDriver(DriverOptions{Step: func(time.Time, bool) DriverState { return DriverState{} }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewDatagrams(DatagramOptions{Receives: 1, Records: 1, MaxPacket: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []*services{
+		{Datagrams: p}, {Driver: new(Driver), Datagrams: p},
+		{Driver: d}, {Driver: d, Datagrams: new(Datagrams)},
+	} {
+		if err := validateRuntimeGraph(h); err != ErrInvalidHandlerGraph {
+			t.Fatalf("unprovisioned driver %p or host %p: %v", h.Driver, h.Datagrams, err)
+		}
+	}
+
+	other := &ServeMux{rt: new(Runtime)}
+	reject := func(want error) {
+		t.Helper()
+		defer func() {
+			if got := recover(); got != want {
+				t.Fatalf("late host registration: got %v, want %v", got, want)
+			}
+			if len(other.registered) != 0 || len(other.rt.datagrams) != 0 {
+				t.Fatal("rejection installed a handler or host")
+			}
+		}()
+		other.Handle(&host{Datagrams: p})
+	}
+	reject(ErrInvalidHandlerGraph)
+
+	rt := new(Runtime)
+	mux := new(ServeMux)
+	mux.Handle(&host{Datagrams: p})
+	graph := Apply(mux, d.Middleware(), p.Middleware())
+	if err := validateRuntimeGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	bindRuntimeGraph(graph, rt)
+	mux.Handle(&services{Driver: d, Datagrams: p})
+	reject(ErrHandlerBound)
+	if len(rt.drivers) != 1 || rt.drivers[0] != d || len(rt.datagrams) != 1 || rt.datagrams[0] != p {
+		t.Fatalf("service slots: %d drivers, %d datagram hosts", len(rt.drivers), len(rt.datagrams))
+	}
+	if d.runtime != rt || p.runtime != rt {
+		t.Fatal("another mux changed service ownership")
+	}
 }
 
 func TestValidateRuntimeGraphRejectsNestedNilHandler(t *testing.T) {
@@ -77,7 +123,7 @@ func TestNewRuntimeBindsRuntimeAwareHandlers(t *testing.T) {
 		return kont.Pure[struct{}](struct{}{})
 	})
 
-	rt := newBindingRuntime(t, CombineHandlers(echo, forward, eff, session))
+	rt := newInternalTestRuntime(t, CombineHandlers(echo, forward, eff, session))
 
 	if got := echo.rt.get(); got != rt {
 		t.Fatalf("echo runtime = %p, want %p", got, rt)
@@ -102,7 +148,7 @@ func TestNewRuntimeBindsRuntimeAwareMiddlewareChain(t *testing.T) {
 		GuardExprMiddleware(nil, ctxMap, RequireConnExpr("alive", IsAliveExpr())),
 	)(NoopHandler{})
 
-	rt := newBindingRuntime(t, handler)
+	rt := newInternalTestRuntime(t, handler)
 
 	maxConn, ok := handler.(*maxConnHandler)
 	if !ok {
@@ -384,7 +430,7 @@ func TestNewRuntimeBindsEffMiddlewareGraph(t *testing.T) {
 		return kont.Pure[struct{}](struct{}{})
 	})(downstream)
 
-	rt := newBindingRuntime(t, handler)
+	rt := newInternalTestRuntime(t, handler)
 
 	eff, ok := handler.(*effMiddlewareHandler)
 	if !ok {
@@ -420,7 +466,7 @@ func TestBindRuntimeGraphBindsAcceptFilterMiddleware(t *testing.T) {
 
 func TestServeMuxBindsHandlersRegisteredAfterRuntime(t *testing.T) {
 	mux := &ServeMux{}
-	rt := newBindingRuntime(t, mux)
+	rt := newInternalTestRuntime(t, mux)
 
 	echo := NewEchoHandler(nil)
 	mux.Handle(echo)
@@ -461,7 +507,7 @@ func TestNewRuntimeBindsHandlerTreeResolvedHandlers(t *testing.T) {
 	}
 
 	dispatcher := NewCodeDispatcher(tree, NoopHandler{}, func([]byte) EventCode { return 0x0042 })
-	rt := newBindingRuntime(t, dispatcher)
+	rt := newInternalTestRuntime(t, dispatcher)
 	if got := maxConn.rt.get(); got != rt {
 		t.Fatalf("tree middleware runtime = %p, want %p", got, rt)
 	}
@@ -481,7 +527,7 @@ func TestNewRuntimeBindsGuardedCodeDispatcher(t *testing.T) {
 		ctxMap,
 		nil,
 	)
-	rt := newBindingRuntime(t, dispatcher)
+	rt := newInternalTestRuntime(t, dispatcher)
 	if dispatcher.rt != rt {
 		t.Fatalf("dispatcher runtime = %p, want %p", dispatcher.rt, rt)
 	}

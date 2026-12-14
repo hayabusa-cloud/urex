@@ -23,7 +23,7 @@ handler := urex.Apply(base,
 )
 ```
 
-`WithConnContext` creates entries on inbound accept. Both data guard constructors forward events when the map has no entry, including ordinary outbound connections. To enforce a rule on both directions independently of wrapper delivery, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [`TestDeliveryGuardDirections`](../../policy_test.go#L440)
+`WithConnContext` creates entries on inbound accept. When an entry is missing, as on an ordinary outbound connection, both guard middlewares forward the data and `NewGuardedCodeDispatcher` calls the matched handler without checking tree guards. To enforce a rule in both directions, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [`TestDeliveryGuardDirections`](../../policy_test.go#L440)
 
 Both guards capture the rule list when you create the middleware and evaluate it on each data event with an entry. Keep any operands retained by a `cove` expression unchanged for its lifetime.
 
@@ -45,7 +45,7 @@ func (h *runtimeHandler) BoundRuntime() *urex.Runtime { return h.rt }
 func (h *runtimeHandler) BindRuntime(rt *urex.Runtime) { h.rt = rt }
 ```
 
-A custom container implements `RuntimeChildrenProvider` on a non-nil pointer and returns stable, non-nil children. A bound instance belongs to one runtime for its lifetime. `NewRuntime` returns `ErrHandlerBound` for a conflicting owner. Late `ServeMux.HandleAny` registration panics on a conflict. Both validate the graph before changing it. [Binding interfaces](../../runtime_bind.go)
+A custom container implements `RuntimeChildrenProvider` on a non-nil pointer and returns stable, non-nil children. A bound instance belongs to one runtime for its lifetime. `NewRuntime` checks ownership before and after ring options run. If an option registers a shared dependency on another bound mux, that registration stands and construction returns `ErrHandlerBound`. Late `ServeMux.HandleAny` registration panics on a conflict. [Binding interfaces](../../runtime_bind.go)
 
 ## State retirement
 

@@ -50,8 +50,10 @@ func (m *ServeMux) Handle(h Handler) {
 // of the full [Handler] interface. When the mux is already runtime-bound,
 // HandleAny panics with [ErrInvalidHandlerGraph] rather than accepting a typed
 // nil handler or a custom child container without stable typed pointer
-// identity. It panics with [ErrHandlerBound] if any node belongs to a different
-// runtime. Validation precedes changes to either bindings or registrations.
+// identity. A bound mux may refer to an existing [Driver] or [Datagrams]
+// host. Adding a new service panics with [ErrInvalidHandlerGraph]. A node
+// owned by another runtime causes [ErrHandlerBound]. Validation precedes
+// changes to either bindings or registrations.
 func (m *ServeMux) HandleAny(h any) {
 	if m.rt != nil {
 		if err := validateAnyRuntime(h, m.rt, make(map[runtimeNodeID]struct{})); err != nil {

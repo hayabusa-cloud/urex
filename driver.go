@@ -49,6 +49,7 @@ func NewDriver(o DriverOptions) (*Driver, error) {
 }
 
 // Middleware registers bounded service without changing Handler event order.
+// Multiple paths to the same driver share one step per eligible round.
 // Protocol guards must authorize the work performed by Step itself; mounting
 // a driver does not authorize bypassing application policy.
 func (d *Driver) Middleware() Middleware {
@@ -65,14 +66,15 @@ func (d *Driver) Wake() error {
 	return nil
 }
 
-func (d *Driver) boundRuntime() *Runtime { return d.runtime }
-func (d *Driver) runtimeFixed()          {}
-func (d *Driver) bindRuntime(r *Runtime) {
+func (d *Driver) runtimeDriver() *Driver { return d }
+
+func (d *Driver) register(r *Runtime) {
+	if d.runtime != nil {
+		return
+	}
 	d.runtime = r
 	r.drivers = append(r.drivers, d)
 }
-
-type runtimeFixedNode interface{ runtimeFixed() }
 
 type serviceHandler struct {
 	delegatingHandler

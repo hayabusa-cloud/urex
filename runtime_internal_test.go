@@ -3462,7 +3462,7 @@ func TestRuntimePollServicesDriverAfterRetryRefusal(t *testing.T) {
 		return ErrWouldBlock
 	})
 	rt.ctx = t.Context()
-	d.bindRuntime(rt)
+	bindRuntimeGraph(d, rt)
 	rt.openConn(0)
 	rt.queueRaw(rawRecv, 0, rt.sends[0])
 	rt.recvStarter = func(Conn) error { t.Fatal("tried read after refused connect"); return nil }

@@ -438,11 +438,11 @@ func TestPolicyInboundCapacityAndOutboundFilter(t *testing.T) {
 // A connection-context guard has an accept-time entry. A policy delivery rule
 // can separately protect inbound and outbound connections at the same frontier.
 func TestDeliveryGuardDirections(t *testing.T) {
-	for _, usePolicy := range []bool{false, true} {
-		t.Run(map[bool]string{false: "middleware", true: "policy"}[usePolicy], func(t *testing.T) {
+	for _, kind := range []string{"middleware", "dispatcher", "policy"} {
+		t.Run(kind, func(t *testing.T) {
 			opts := urex.PolicyOptions[int]{Residents: 2, Inbound: 1, Outbound: 1}
 			var checks []bool
-			if usePolicy {
+			if kind == "policy" {
 				opts.Rules = []urex.PolicyRule[int]{{At: urex.DeliveryFrontier, Check: func(v urex.PolicyView[int]) bool { checks = append(checks, v.Admission.Outbound); return false }}}
 			}
 			p, err := urex.NewPolicy(opts)
@@ -455,7 +455,7 @@ func TestDeliveryGuardDirections(t *testing.T) {
 			var policyErrors, contextErrors int
 			h.OnAccept(func(context.Context, urex.Conn, urex.Listener) { accepted = true })
 			h.OnConnect(func(context.Context, urex.Conn) { connected = true })
-			h.OnData(func(_ context.Context, _ urex.Conn, data []byte) { delivered = append(delivered, data...) })
+			record := func(_ context.Context, _ urex.Conn, data []byte) { delivered = append(delivered, data...) }
 			h.OnError(func(_ context.Context, err error) {
 				var guard *urex.GuardViolation
 				switch {
@@ -468,8 +468,21 @@ func TestDeliveryGuardDirections(t *testing.T) {
 				}
 			})
 			entries := urex.NewConnContextMap()
-			never := urex.RequireConnExpr("refuse", cove.ExprFalse[urex.ConnContext]())
-			rt := policyRuntime(t, p, urex.WithConnContext(entries)(urex.GuardExprMiddleware(nil, entries, never)(h)), true)
+			never := cove.ExprFalse[urex.ConnContext]()
+			var handler urex.Handler
+			if kind == "dispatcher" {
+				route := new(urex.ServeMux)
+				route.OnData(record)
+				tree := new(urex.HandlerTree)
+				tree.UseGuard(0, 0, never)
+				tree.Register(1, route)
+				tree.Build()
+				handler = urex.NewGuardedCodeDispatcher(tree, h, func([]byte) urex.EventCode { return 1 }, entries, nil)
+			} else {
+				h.OnData(record)
+				handler = urex.GuardExprMiddleware(nil, entries, urex.RequireConnExpr("refuse", never))(h)
+			}
+			rt := policyRuntime(t, p, urex.WithConnContext(entries)(handler), true)
 			inbound := lifetimeClient(t, rt)
 			pollLifetimeUntil(t, rt, func() bool { return accepted })
 			if _, err = inbound.Write([]byte{1}); err != nil {
@@ -493,7 +506,7 @@ func TestDeliveryGuardDirections(t *testing.T) {
 				t.Fatal(err)
 			}
 			pollLifetimeUntil(t, rt, func() bool { return len(delivered)+policyErrors+contextErrors == 2 })
-			if usePolicy {
+			if kind == "policy" {
 				if policyErrors != 2 || len(checks) != 2 || checks[0] || !checks[1] || len(delivered) != 0 || contextErrors != 0 {
 					t.Fatalf("policy checks %v, errors %d/%d, delivered %v", checks, policyErrors, contextErrors, delivered)
 				}
