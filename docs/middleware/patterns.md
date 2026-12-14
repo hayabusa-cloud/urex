@@ -23,7 +23,7 @@ handler := urex.Apply(base,
 )
 ```
 
-`WithConnContext` creates entries on inbound accept. Both data guard constructors forward events when the map has no entry, including ordinary outbound connections. To enforce a rule on both directions independently of wrapper delivery, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [Guard direction tests](../../policy_test.go#L431)
+`WithConnContext` creates entries on inbound accept. Both data guard constructors forward events when the map has no entry, including ordinary outbound connections. To enforce a rule on both directions independently of wrapper delivery, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [`TestDeliveryGuardDirections`](../../policy_test.go#L440)
 
 Both guards capture the rule list when you create the middleware and evaluate it on each data event with an entry. Keep any operands retained by a `cove` expression unchanged for its lifetime.
 

@@ -31,7 +31,9 @@ On accept, `EffHandler` and `EffMiddleware` lower the protocol with `kont.Reify`
 
 ## Session Recipe
 
-Pass the protocol function to `SessionMiddleware` or `NewSessionHandler`. On accept, the bridge creates an endpoint pair and passes the peer to the function. It keeps the driver endpoint, advances the workflow with `sess.Advance` and carries context across suspensions. The protocol supplies the wire mapping, duality evidence, and post-close discipline. [Peer exchange in a handler](../../session_internal_test.go#L244) · [Session bridge](code-rules.md#session-bridge)
+Pass the protocol function to `SessionMiddleware` or `NewSessionHandler`. On accept, the bridge creates an endpoint pair and passes the peer to the function. It keeps the driver endpoint, advances the workflow with `sess.Advance` and carries context across suspensions. The protocol supplies the wire mapping, duality evidence, and post-close discipline.
+
+Keep the peer for each connection. When the handler is waiting to receive, send the value once through that connection’s peer. The next data or written callback lets the handler process it. [Peer exchange](../../example_test.go) · [`TestSessionHandlerHandleWrittenAdvances`](../../session_internal_test.go#L493) · [Session bridge](code-rules.md#session-bridge)
 
 ## Backend Recipe
 
