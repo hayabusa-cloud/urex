@@ -246,6 +246,7 @@ func (h *sessionHandler) HandleStop(ctx context.Context) {
 }
 
 // SessionHandler runs a local session protocol for each accepted connection.
+// Use [NewSessionHandler] to supply the protocol before registration.
 // It handles events directly. Use [SessionMiddleware] to forward them.
 //
 // On accept, the handler creates two endpoints with [sess.New]. It passes
@@ -314,7 +315,7 @@ func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime
 
 func (h *SessionHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
 func (h *SessionHandler) runtimeOwner() (*Runtime, bool) {
-	if h == nil {
+	if h == nil || h.rt == nil {
 		return nil, false
 	}
 	return h.rt.get(), true

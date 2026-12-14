@@ -258,7 +258,9 @@ func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Fram
 //
 // [ErrInvalidHandlerGraph] rejects typed nil nodes, nil pointers on the
 // path to a built-in receiver, uninitialized services and child providers
-// passed by value. See [RuntimeChildrenProvider].
+// passed by value. It also rejects zero-value [EchoHandler], [ForwardHandler],
+// [EffHandler] and [SessionHandler] instances. Pass nil as the runtime to
+// their constructors to defer binding. See [RuntimeChildrenProvider].
 // [ErrInvalidParam] rejects conflicting, uninitialized, mismatched, or
 // under-budget Policy, Framed, and Stream options.
 func NewRuntime(handler Handler, opts RuntimeOptions) (result *Runtime, err error) {

@@ -164,7 +164,7 @@ func TestPromotedContainerOwnership(t *testing.T) {
 	}
 }
 
-func TestNilPromotedHandler(t *testing.T) {
+func TestInvalidBuiltinReceiver(t *testing.T) {
 	type echo struct{ *urex.EchoHandler }
 	type mux struct{ *urex.ServeMux }
 	type driver struct{ *urex.Driver }
@@ -183,8 +183,16 @@ func TestNilPromotedHandler(t *testing.T) {
 		&struct{ *urex.ForwardHandler }{},
 		&struct{ *urex.EffHandler }{},
 		&struct{ *urex.SessionHandler }{},
+		// The receiver exists, but its runtime reference does not.
+		new(urex.EchoHandler),
+		new(urex.ForwardHandler),
+		new(urex.EffHandler),
+		new(urex.SessionHandler),
 	} {
-		rt, err := urex.NewRuntime(&publicRuntimeContainer{child: h}, urex.RuntimeOptions{})
+		opts := urex.RuntimeOptions{Options: []uring.OptionFunc{func(*uring.Options) {
+			t.Fatalf("%T: ring option ran for an invalid receiver", h)
+		}}}
+		rt, err := urex.NewRuntime(&publicRuntimeContainer{child: h}, opts)
 		if rt != nil {
 			rt.Stop()
 		}
@@ -220,14 +228,18 @@ func TestNilIntermediateReceiver(t *testing.T) {
 
 	bound := new(urex.ServeMux)
 	newLifetimeRuntime(t, bound)
-	func() {
+	reject := func() {
+		t.Helper()
 		defer func() {
 			if got := recover(); got != urex.ErrInvalidHandlerGraph {
 				t.Fatalf("late registration panic = %v", got)
 			}
 		}()
 		bound.Handle(h)
-	}()
+	}
+	reject()
+	h.extra = &extra{new(urex.EchoHandler)}
+	reject()
 	h.extra = &extra{urex.NewEchoHandler(nil)}
 	bound.Handle(h)
 	bound.HandleDisconnect(t.Context(), 1)
