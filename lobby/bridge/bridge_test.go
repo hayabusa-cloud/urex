@@ -10,6 +10,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"code.hybscloud.com/cove"
@@ -773,6 +774,10 @@ func TestPartialOffer(t *testing.T) {
 }
 
 func TestIndependentLoops(t *testing.T) {
+	synctest.Test(t, runIndependentLoops)
+}
+
+func runIndependentLoops(t *testing.T) {
 	b := owner(t, 2, 2, 2)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -793,15 +798,22 @@ func TestIndependentLoops(t *testing.T) {
 	for i := range 2 {
 		loops.Go(func() {
 			o := b.Origin(i)
-			deadline := time.Now().Add(5 * time.Second)
 			drain := func(want lobby.Decision) bool {
 				var got lobby.Decision
-				for o.Pending() && time.Now().Before(deadline) {
-					if !o.Step(func(d lobby.Decision) bool { got = d; return true }) {
-						time.Sleep(time.Microsecond)
+				accept := func(d lobby.Decision) bool { got = d; return true }
+				for o.Pending() {
+					if o.Step(accept) {
+						continue
+					}
+					// The test clock can advance only once the owner is
+					// waiting again. It must have answered this ticket.
+					time.Sleep(time.Nanosecond)
+					if !o.Step(accept) {
+						t.Logf("origin %d idle with %d of %d tickets answered", i, o.answered.Load(), o.published.Load())
+						return false
 					}
 				}
-				return !o.Pending() && got == want
+				return got == want
 			}
 			for range 16 {
 				s, err := o.Claim(lobby.Player(i + 1))
