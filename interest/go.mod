@@ -7,7 +7,7 @@ require (
 	code.hybscloud.com/framer v0.1.7
 	code.hybscloud.com/iox v0.4.0
 	code.hybscloud.com/locus v0.1.2
-	code.hybscloud.com/urex v0.2.1
+	code.hybscloud.com/urex v0.2.2
 	code.hybscloud.com/uring v0.1.2
 )
 
