@@ -207,7 +207,7 @@ func TestPacketAttemptRetryWithoutWait(t *testing.T) {
 			}
 			if closeEarly {
 				p.Close()
-				p.pump() // Service close while the send CQE is still unobserved.
+				h.rt.pumpDatagrams() // Service close while the send CQE is still unobserved.
 				s, _ := a.Observe()
 				if !s.Done || s.Err != ErrClosed || s.Released {
 					t.Fatalf("close before target completion: %+v", s)
