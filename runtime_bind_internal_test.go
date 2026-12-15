@@ -9,9 +9,12 @@ package urex
 import (
 	"context"
 	"errors"
-	"reflect"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/kont"
@@ -34,9 +37,23 @@ func (h nilFuncHandler) HandleTicked(ctx context.Context, _ int, _ time.Time) bo
 func (h nilFuncHandler) HandleError(ctx context.Context, _ error) { h(ctx) }
 func (h nilFuncHandler) HandleStop(ctx context.Context)           { h(ctx) }
 
-func TestBindRuntimeGraphNilInputs(t *testing.T) {
-	bindRuntimeGraph(nil, &Runtime{})
-	bindRuntimeGraph(NoopHandler{}, nil)
+func validateRuntimeGraph(h any) error { return make(runtimeNodes).inspect(h, nil, nil) }
+
+// Install a test graph without constructing a ring.
+func bindRuntimeGraph(h any, rt *Runtime) {
+	if rt.boundNodes != nil {
+		if err := rt.bindRegistration(h); err != nil {
+			panic(err)
+		}
+		return
+	}
+	nodes := make(runtimeNodes)
+	var order []any
+	if err := nodes.inspect(h, nil, func(v any) { order = append(order, v) }); err != nil {
+		panic(err)
+	}
+	rt.bindRuntimeNodes(order)
+	rt.boundNodes = nodes
 }
 
 func TestRuntimeServiceBinding(t *testing.T) {
@@ -104,6 +121,25 @@ func TestValidateRuntimeGraphRejectsNestedNilHandler(t *testing.T) {
 	if err := validateRuntimeGraph(h); !errors.Is(err, ErrInvalidHandlerGraph) {
 		t.Fatalf("validateRuntimeGraph err = %v, want %v", err, ErrInvalidHandlerGraph)
 	}
+}
+
+func TestRuntimeNodeValues(t *testing.T) {
+	for _, v := range []any{nil, (chan int)(nil), (map[int]int)(nil), []byte(nil), (*ServeMux)(nil), unsafe.Pointer(nil)} {
+		if err := validateRuntimeGraph(v); err != ErrInvalidHandlerGraph {
+			t.Errorf("nil %T: got %v, want ErrInvalidHandlerGraph", v, err)
+		}
+	}
+
+	// Zero values of scalar types and present empty collections are valid.
+	// Non-comparable values must never be used as identity keys.
+	m := new(ServeMux)
+	for _, v := range []any{0, false, map[int]int{}, []byte{}, func() {}} {
+		m.HandleAny(v)
+	}
+	if err := validateRuntimeGraph(m); err != nil {
+		t.Fatal(err)
+	}
+	bindRuntimeGraph(m, new(Runtime))
 }
 
 func TestValidateRuntimeGraphRejectsTypedNilFuncHandler(t *testing.T) {
@@ -249,13 +285,13 @@ func TestSharedConnContextOwner(t *testing.T) {
 	wrap := WithConnContext(m)
 	rt := newDispatchRuntimeForTest(wrap(NoopHandler{}), 1)
 	other := wrap(NoopHandler{})
-	if err := validateAnyRuntime(other, rt, make(map[runtimeNodeID]struct{})); err != nil {
+	if err := make(runtimeNodes).inspect(other, rt, nil); err != nil {
 		t.Fatalf("same runtime rejected a second wrapper: %v", err)
 	}
 	if err := validateRuntimeGraph(other); !errors.Is(err, ErrHandlerBound) {
 		t.Fatalf("new runtime with the same map: got %v, want ErrHandlerBound", err)
 	}
-	if err := validateAnyRuntime(other, new(Runtime), make(map[runtimeNodeID]struct{})); !errors.Is(err, ErrHandlerBound) {
+	if err := make(runtimeNodes).inspect(other, new(Runtime), nil); !errors.Is(err, ErrHandlerBound) {
 		t.Fatalf("late registration in another runtime: got %v, want ErrHandlerBound", err)
 	}
 }
@@ -464,6 +500,108 @@ func TestBindRuntimeGraphBindsAcceptFilterMiddleware(t *testing.T) {
 	}
 }
 
+func TestServeMuxBindingLifetime(t *testing.T) {
+	var root ServeMux
+	rt := new(Runtime)
+	bindRuntimeGraph(&root, rt)
+
+	// The temporary mux disappears. Its registration still counts when
+	// the runtime decides whether a later receiver has already been bound.
+	saved := func(m ServeMux) weak.Pointer[testRuntimeBinder] {
+		node := new(testRuntimeBinder)
+		m.HandleAny(node)
+		return weak.Make(node)
+	}(root)
+	runtime.GC()
+	first := saved.Value()
+	if first == nil {
+		t.Fatal("a recorded binding outlived its receiver")
+	}
+
+	second := new(testRuntimeBinder)
+	root.HandleAny(first)
+	root.HandleAny(second)
+	for _, b := range []*testRuntimeBinder{first, second} {
+		if b.rt != rt || b.binds != 1 {
+			t.Fatalf("receiver %p bound %d times to %p, want once to %p", b, b.binds, b.rt, rt)
+		}
+	}
+}
+
+func checkClonedList[T any](t *testing.T, original, clone []T) {
+	t.Helper()
+	if len(clone) != len(original) || cap(clone) != len(clone) || &clone[0] == &original[0] {
+		t.Fatal("clone must own exactly the visible prefix")
+	}
+}
+
+func TestServeMuxClone(t *testing.T) {
+	var m ServeMux
+	rt := new(Runtime)
+	bindRuntimeGraph(&m, rt)
+	child := new(ServeMux)
+	calls := 0
+	child.OnStop(func(context.Context) { calls++ })
+	m.Handle(child)
+	saved := m
+	m.OnStop(func(context.Context) { t.Error("clone reached a later registration") })
+	c := saved.Clone()
+	checkClonedList(t, saved.registered, c.registered)
+	checkClonedList(t, saved.onAccept, c.onAccept)
+	checkClonedList(t, saved.onConnect, c.onConnect)
+	checkClonedList(t, saved.onData, c.onData)
+	checkClonedList(t, saved.onWritten, c.onWritten)
+	checkClonedList(t, saved.onDisconnect, c.onDisconnect)
+	checkClonedList(t, saved.onClose, c.onClose)
+	checkClonedList(t, saved.onListen, c.onListen)
+	checkClonedList(t, saved.onTicked, c.onTicked)
+	checkClonedList(t, saved.onError, c.onError)
+	checkClonedList(t, saved.onStop, c.onStop)
+	if c.registered[0] != child || c.latest != nil || c.revision != 0 {
+		t.Fatal("clone lost its child or inherited the writer's revision")
+	}
+	next := new(testRuntimeBinder)
+	c.HandleAny(next)
+	c.HandleStop(t.Context())
+	if next.rt != rt || calls != 1 || len(saved.registered) != 1 {
+		t.Fatal("clone changed the binding, delivery or original registration")
+	}
+}
+
+func TestServeMuxRestorePrefix(t *testing.T) {
+	// Give every list a spare cell without relying on the allocator's growth policy.
+	var m ServeMux
+	m.registered = make([]any, 0, 2)
+	m.Handle(NoopHandler{})
+	m.onAccept = slices.Grow(m.onAccept, 1)
+	m.onConnect = slices.Grow(m.onConnect, 1)
+	m.onData = slices.Grow(m.onData, 1)
+	m.onWritten = slices.Grow(m.onWritten, 1)
+	m.onDisconnect = slices.Grow(m.onDisconnect, 1)
+	m.onClose = slices.Grow(m.onClose, 1)
+	m.onListen = slices.Grow(m.onListen, 1)
+	m.onTicked = slices.Grow(m.onTicked, 1)
+	m.onError = slices.Grow(m.onError, 1)
+	m.onStop = slices.Grow(m.onStop, 1)
+	saved := m
+	first, second := new(ServeMux), new(ServeMux)
+	m.Handle(first)
+	extended := m
+	m = saved
+	m.Handle(second)
+	if extended.registered[1] != first || m.registered[1] != second {
+		t.Fatal("restoring an old prefix changed a saved child")
+	}
+	// The restored mux has to detach every list before publishing a callback.
+	if &m.onAccept[1] == &extended.onAccept[1] || &m.onConnect[1] == &extended.onConnect[1] ||
+		&m.onData[1] == &extended.onData[1] || &m.onWritten[1] == &extended.onWritten[1] ||
+		&m.onDisconnect[1] == &extended.onDisconnect[1] || &m.onClose[1] == &extended.onClose[1] ||
+		&m.onListen[1] == &extended.onListen[1] || &m.onTicked[1] == &extended.onTicked[1] ||
+		&m.onError[1] == &extended.onError[1] || &m.onStop[1] == &extended.onStop[1] {
+		t.Fatal("the copies still share a callback slot")
+	}
+}
+
 func TestServeMuxBindsHandlersRegisteredAfterRuntime(t *testing.T) {
 	mux := &ServeMux{}
 	rt := newInternalTestRuntime(t, mux)
@@ -601,11 +739,11 @@ func TestBindAnyRuntimeTraversesBothChildInterfaces(t *testing.T) {
 func TestBindAnyRuntimeDistinguishesSameAddressDifferentTypes(t *testing.T) {
 	rt := &Runtime{}
 	root := new(firstFieldRuntimeContainer)
-	if reflect.ValueOf(root).Pointer() != reflect.ValueOf(&root.leaf).Pointer() {
+	if unsafe.Offsetof(root.leaf) != 0 {
 		t.Fatal("test requires the first field to share its container address")
 	}
 
-	bindAnyRuntime(root, rt, make(map[runtimeNodeID]struct{}))
+	bindRuntimeGraph(root, rt)
 	if root.leaf.binds != 1 || root.leaf.rt != rt {
 		t.Fatalf("first-field leaf = {binds:%d rt:%p}, want {binds:1 rt:%p}", root.leaf.binds, root.leaf.rt, rt)
 	}
@@ -613,13 +751,13 @@ func TestBindAnyRuntimeDistinguishesSameAddressDifferentTypes(t *testing.T) {
 
 func TestValidateAnyRuntimeDistinguishesSameAddressDifferentTypes(t *testing.T) {
 	root := new(firstFieldInvalidContainer)
-	if reflect.ValueOf(root).Pointer() != reflect.ValueOf(&root.child).Pointer() {
+	if unsafe.Offsetof(root.child) != 0 {
 		t.Fatal("test requires the first field to share its container address")
 	}
 
-	err := validateAnyRuntime(root, nil, make(map[runtimeNodeID]struct{}))
+	err := validateRuntimeGraph(root)
 	if !errors.Is(err, ErrInvalidHandlerGraph) {
-		t.Fatalf("validateAnyRuntime err = %v, want %v", err, ErrInvalidHandlerGraph)
+		t.Fatalf("validateRuntimeGraph err = %v, want %v", err, ErrInvalidHandlerGraph)
 	}
 }
 

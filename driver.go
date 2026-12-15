@@ -29,10 +29,12 @@ type DriverOptions struct {
 
 // Driver services protocol state on the Runtime owner, independently of
 // optional Handler event delivery. Mount its Middleware before NewRuntime.
+// Keep the pointer returned by [NewDriver]. Do not copy a Driver.
 // A driver belongs to one runtime for its lifetime. All calls, including Wake,
 // must be serialized on that owner; this is not a cross-goroutine wake queue.
 type Driver struct {
 	options  DriverOptions
+	self     *Driver
 	runtime  *Runtime
 	deadline time.Time
 	ready    bool
@@ -45,7 +47,9 @@ func NewDriver(o DriverOptions) (*Driver, error) {
 	if o.Step == nil {
 		return nil, ErrInvalidParam
 	}
-	return &Driver{options: o, ready: true}, nil
+	d := &Driver{options: o, ready: true}
+	d.self = d
+	return d, nil
 }
 
 // Middleware registers bounded service without changing Handler event order.
@@ -59,7 +63,7 @@ func (d *Driver) Middleware() Middleware {
 // Wake requests service in the next eligible round. Repeated wakes coalesce;
 // a wake issued inside Step survives that step's returned Ready value.
 func (d *Driver) Wake() error {
-	if d.retired {
+	if d.self != d || d.retired {
 		return ErrClosed
 	}
 	d.ready = true

@@ -58,12 +58,14 @@ type DatagramOptions struct {
 }
 
 // Datagrams owns one UDP socket and bounded packet storage on a Runtime owner.
+// Keep the pointer returned by [NewDatagrams]. Do not copy a Datagrams value.
 // Mount Middleware before NewRuntime, then transfer a bound socket with BindFD.
 // It preserves datagram boundaries and never invokes Handler.HandleData.
 // A socket is not a protocol connection; protocol identity and reliability
 // belong to the caller. All operations are owner-goroutine only.
 type Datagrams struct {
 	options                              DatagramOptions
+	self                                 *Datagrams
 	runtime                              *Runtime
 	inputs                               []packetInput
 	records                              []packetRecord
@@ -128,6 +130,7 @@ func NewDatagrams(o DatagramOptions) (*Datagrams, error) {
 	}
 	p := &Datagrams{options: o, fd: -1, head: -1, tail: -1, rxSlot: -1,
 		inputs: make([]packetInput, o.Receives), records: make([]packetRecord, o.Records)}
+	p.self = p
 	if !o.Attempts {
 		// The FIFO head and its writability wait use this one context in turn.
 		p.queuedTX = new(uring.ExtSQE)
@@ -181,11 +184,15 @@ func (p *Datagrams) Retired() bool {
 		p.rxCancel == 0 && p.txCancel == 0 && p.outstanding == 0 && p.dispatchDepth == 0
 }
 
+func (p *Datagrams) active() bool {
+	return p.self == p && p.bound && !p.closing && !p.runtime.isStopping()
+}
+
 // Borrow reserves a writable output record. Capacity pressure returns
 // ErrWouldBlock without transferring or consuming any caller resource.
 // A record retires when its final generation is returned.
 func (p *Datagrams) Borrow(size int) (PacketDraft, error) {
-	if !p.bound || p.closing || p.runtime.isStopping() {
+	if !p.active() {
 		return PacketDraft{}, ErrClosed
 	}
 	if size < 0 || size > p.options.MaxPacket {

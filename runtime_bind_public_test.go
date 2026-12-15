@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
 
 	"code.hybscloud.com/urex"
@@ -42,6 +43,111 @@ type publicRuntimeContainer struct {
 }
 
 func (h *publicRuntimeContainer) RuntimeChildren() []any { return []any{h.child} }
+
+type bindingTrace struct {
+	publicRuntimeBinder
+	name     string
+	events   *[]string
+	children []any
+}
+
+func (h *bindingTrace) RuntimeChildren() []any {
+	*h.events = append(*h.events, "inspect "+h.name)
+	return h.children
+}
+
+func (h *bindingTrace) BindRuntime(rt *urex.Runtime) {
+	*h.events = append(*h.events, "bind "+h.name)
+	h.rt = rt
+}
+
+func TestRuntimeBindsInspectedGraph(t *testing.T) {
+	var events []string
+	first := &bindingTrace{name: "first", events: &events}
+	second := &bindingTrace{name: "second", events: &events, children: []any{first}}
+	mux := new(urex.ServeMux)
+	mux.Handle(first)
+	opts := urex.RuntimeOptions{Options: []uring.OptionFunc{bindingTestRing, func(*uring.Options) {
+		events = append(events, "option")
+		mux.Handle(second)
+	}}}
+	rt, err := urex.NewRuntime(mux, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+	want := []string{"inspect first", "option", "inspect first", "inspect second", "bind first", "bind second"}
+	if !slices.Equal(events, want) || first.rt != rt || second.rt != rt {
+		t.Fatalf("construction events %v, owners %p and %p, want %v and %p", events, first.rt, second.rt, want, rt)
+	}
+
+	events = nil
+	fresh := &bindingTrace{name: "fresh", events: &events}
+	late := &bindingTrace{name: "late", events: &events, children: []any{second, fresh, first, fresh}}
+	fresh.children = []any{late}
+	mux.Handle(late)
+	want = []string{"inspect late", "inspect fresh", "bind late", "bind fresh"}
+	if !slices.Equal(events, want) || late.rt != rt || fresh.rt != rt {
+		t.Fatalf("registration events %v, owners %p and %p, want %v and %p", events, late.rt, fresh.rt, want, rt)
+	}
+
+	events = nil
+	clone := mux.Clone()
+	clone.Handle(fresh)
+	bad := &bindingTrace{name: "bad", events: &events, children: []any{late, nil}}
+	rejectInvalidRegistration(t, clone, bad)
+	if !slices.Equal(events, []string{"inspect bad"}) || bad.rt != nil {
+		t.Fatalf("rejected registration events %v, owner %p", events, bad.rt)
+	}
+}
+
+type interruptedBinder struct{ publicRuntimeBinder }
+
+func (h *interruptedBinder) BindRuntime(rt *urex.Runtime) {
+	if h.rt == nil {
+		h.rt = rt
+		panic(h)
+	}
+}
+
+func TestLateBindingPanic(t *testing.T) {
+	mux := new(urex.ServeMux)
+	rt := newLifetimeRuntime(t, mux)
+	before := &countedConnFinalizer{calls: make(map[urex.Conn]int)}
+	stop := new(interruptedBinder)
+	after := new(publicRuntimeBinder)
+	var events []string
+	root := &bindingTrace{name: "root", events: &events, children: []any{before, stop, after}}
+	func() {
+		defer func() {
+			if got := recover(); got != stop {
+				t.Fatalf("panic = %v, want %p", got, stop)
+			}
+		}()
+		mux.Handle(root)
+	}()
+	closeConn := func() urex.Conn {
+		t.Helper()
+		peer := lifetimePeer(t)
+		conn, err := rt.Connect("tcp4", peer.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.Close(conn); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	closeConn()
+	if len(before.calls) != 0 || after.rt != nil {
+		t.Errorf("interrupted binding installed finalizers %v or owner %p", before.calls, after.rt)
+	}
+	mux.Handle(root)
+	conn := closeConn()
+	if before.calls[conn] != 1 || after.rt != rt {
+		t.Fatalf("retry finalizers %v, last owner %p, want one call and %p", before.calls, after.rt, rt)
+	}
+}
 
 // The two embedded handlers leave only the explicit data callback visible.
 // The subscriber still inherits the mux's child traversal by value.

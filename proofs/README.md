@@ -17,6 +17,36 @@ sh proofs/run.sh lake env lean -DwarningAsError=true Audit.lean
 
 The audit requires the central theorems and inspects every theorem in the imported `Urex` modules. It rejects project-local axioms and permits only `propext`, `Classical.choice` and `Quot.sound` as transitive axioms. The consumer verifier also checks the selected Go source and the separate finite-graph certificates. [Run the verifier](../spec/README.md#run-the-verifier)
 
+## Handler registration
+
+**Where may late inspection stop?** A [binding walk](Urex/Registration.lean) marks each key before expanding its ordered children. If every child of an installed key is installed, `Traversal.Walk.project` deletes those keys from a complete walk while preserving the exact order of first visits to fresh keys. `Walk.unique` makes the resulting order unique. Both results allow cycles. The [runtime](../runtime_bind.go) uses typed pointers as keys and treats value leaves as separate occurrences. It must establish closure and keep the old checks valid. The proof leaves those obligations to the implementation and the caller's binding contract.
+
+Copying a [ServeMux](../serve_mux.go) saves a prefix of the registrations. One registration can add entries to several callback lists. A shared revision lets one copy extend the current prefix in place. A writer at an older revision first limits each list to its visible length. An explicit `Clone` copies the visible lists at full capacity and starts a fresh history.
+
+[Registration](Urex/Registration.lean) models each list as a projection of the same history. `publish` preserves every saved prefix and gives the writer its own entries followed by the new registration. `revision_iff` justifies comparing lengths within one branch. If the current writer must always be allowed to reuse spare space, `distinguish` shows why distinct revisions need distinct reports. Even a list of identical callbacks can expose a conflict when the next callback differs. These results assume a single successful claim per revision and fresh storage after a fork. They do not model the Go memory allocator or the handler graph.
+
+**Which ownership checks can distinguish two registrations?** In the [ownership model](Urex/Registration.lean), a request names a runtime and a graph with a fixed list of owner slots. A check succeeds when every slot is free or belongs to that runtime. A successful claim binds all those slots permanently. An inspection alone leaves them unchanged.
+
+`Ownership.future_iff` characterizes agreement on every finite sequence of grant and refusal decisions. The tables must agree on which requests can succeed now. Among those requests, they must agree on which pairs can succeed together. Each claim can only remove possibilities, so a difference in sharing between already blocked requests is unobservable.
+
+`Ownership.pairs_iff` reduces this comparison to claiming one graph and inspecting another, for every pair of requests. `Ownership.one_insufficient` shows why testing each graph in isolation can miss a wrapper that hides a child. Claiming the child on one runtime exposes the difference when another runtime checks the wrapper. The [Go regression](../mux_registration_test.go) also checks rejection before callback installation. The model assumes the slot lists and observes only the ownership decision. It leaves Go method selection, graph traversal, hook effects and error classification to separate checks.
+
+**When may slots share an ownership decision?** Suppose a mapping preserves each slot's current owner and maps each graph's demands to their image. Draw an edge between two free slots whenever different runtimes can claim them through disjoint graphs of owner slots. `Ownership.merge_iff` proves that any number of slots can be merged at once exactly when every edge keeps distinct endpoints. A collision on an edge would cause a new refusal. Slots already held by the same runtime can share a decision. Sharing a traversal key also has to preserve the actions of the first visit, as [the separate registration result](#room-decisions) explains.
+
+**How many calls can expose a different first error?** Consider a [late registration](../mux_registration_test.go) with a child owned by another runtime and a driver missing from both runtimes. Checking the child first reports `ErrHandlerBound`. Checking the driver first reports `ErrInvalidHandlerGraph`. Both orders reject the registration.
+
+[Diagnostic](Urex/Registration.lean) starts with empty ownership and assigns each constructor and extension a fixed sequence of owner checks and local faults. A service missing from the runtime's schedule contributes its owner check followed by a fault. Only checks before the first fault can report a foreign owner. A successful inspection claims the keys only on publication. An extension before construction or a repeated constructor name receives the same `outside` marker in both models.
+
+`Diagnostic.probes_iff` gives a complete test suite. Test each request alone and after each request on a different runtime, starting fresh each time. For an extension, construct its runtime immediately before requesting the extension. Always request publication. One prior claim suffices to witness a foreign owner. Two successful claims on different runtimes have disjoint keys, so moving a constructor next to its extension preserves all prerequisite grants.
+
+`Diagnostic.four_iff` and `three_insufficient` give the sharp bound of four calls. Two empty constructors, a claim on the child and the late registration above attain it. By `same_grants`, reordering the same checks preserves every acceptance decision. This comparison assumes serialized calls, permanent claims and fixed graphs. It excludes callback effects, changes to the graph between checks and the extraction of checks from Go.
+
+**Can a smaller suite compare every first error?** The following counting argument is separate from the Lean proofs. Count calls, allow fresh starts and observe only registration results. Give each of two runtimes `k` extensions. Left extension `i` claims child `i`. Each right extension checks all children before reaching a missing driver. Form `k²` alternatives by moving child `i` past the driver in just right extension `j`.
+
+On the original implementation, a test rules out alternative `(i, j)` only by inspecting right extension `j` when `i` is the sole claimed child. Any other claimed child still reports a foreign owner. Each call therefore rules out at most one alternative, even if the tester chooses its next call from previous answers. This matches the pair suite's quadratic growth in total calls.
+
+Longer tests can still save setup work. A four-call limit requires a fresh start for every pair. With room for `k + 3` calls, construct both runtimes, claim one child and inspect all `k` right extensions. Repeat for each child. This uses `k² + 3k` calls. Permanent claims prevent one history from visiting two different singleton sets.
+
 ## Room decisions
 
 [Room](Urex/Room.lean) models one owner processing authorized requests in order. Assigning a free seat to an unseated player or releasing a matching pair preserves the player-to-seat and seat-to-player maps as partial inverses. Replaying the last request leaves the current state unchanged, even if a seat has since become available.

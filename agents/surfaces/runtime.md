@@ -20,7 +20,7 @@ Enable Messages for whole-message input through Inbox. Take releases queue capac
 
 Use `ByteStream` when the protocol owns its byte framing. `Framed` and `ByteStream` are mutually exclusive native stream profiles that bypass `HandleData`/`HandleWritten`, reject `Runtime.Send` with `ErrFramedOnly`, and reject `RegisterTimer` and a second listener with `ErrInvalidParam`.
 
-Mount `Driver` for bounded protocol service or `Datagrams` for UDP before constructing the runtime. Each service registers once across [embedded handlers and middleware](../../docs/transports.md). A driver deadline bounds the sleep requested by `Run`.
+Mount `Driver` for bounded protocol service or `Datagrams` for UDP before constructing the runtime. Keep the original pointers throughout setup and use. Each service registers once across [embedded handlers and middleware](../../docs/transports.md). A driver deadline bounds the sleep requested by `Run`.
 
 `Datagrams.BindFD` transfers the UDP socket on success. Each host owns a receive context, so a quiet socket can stay armed while its neighbors receive. [Receive capacity and reply addresses](../recipes/protocol.md#udp-receives-and-replies)
 

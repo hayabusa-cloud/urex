@@ -9,6 +9,8 @@ Choose the transport by what the peer sees on the wire. One runtime owner drives
 | One addressed packet per send or receive | `Datagrams` preserves UDP boundaries and reports path and ECN metadata. |
 | Bounded protocol work triggered by input, capacity or a deadline | Mount a `Driver` alongside the transport. |
 
+Keep the pointers returned by `NewDriver` and `NewDatagrams`. A driver wake targets one scheduled receiver, and each datagram host manages its own packet slots. Copying either struct breaks that identity. `NewRuntime` rejects a copied service with `ErrInvalidHandlerGraph`. A bound `ServeMux` panics with the same error before adding callbacks. [Service identity test](../mux_registration_test.go)
+
 Embedding `*urex.Driver` or `*urex.Datagrams` directly in a handler exposes that service to runtime binding. Use a named field such as `driver *urex.Driver` to hold a reference without registering it. If several handlers or middleware paths expose the same service, its first occurrence determines its place in the service order. A bound `ServeMux` can add handlers that share an existing service. [Driver registration test](../driver_test.go)
 
 ## Raw streams

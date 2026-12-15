@@ -10,11 +10,20 @@ package urex
 
 import (
 	"context"
+	"slices"
+	"sync/atomic"
 	"time"
 )
 
 // ServeMux is an event multiplexer that dispatches events to registered
 // callback functions. The zero value is ready to use.
+//
+// A copy keeps the current registrations and runtime binding. Later
+// registrations affect only the copy being extended. Assignment shares
+// backing arrays, which can keep later entries on another copy alive.
+// Use [ServeMux.Clone] for independent registration storage. The runtime
+// retains handler pointers bound through any copy. Serialize registration
+// with use of the same mux and runtime.
 //
 // Accept, connect, data, and written callbacks run in registration order until
 // an earlier callback closes the connection, including when its descriptor is
@@ -35,10 +44,67 @@ type ServeMux struct {
 	onStop       []func(context.Context)
 	registered   []any
 	rt           *Runtime
+	latest       *atomic.Uint64
+	revision     uint64
 }
 
 // compile-time assertion
 var _ Handler = (*ServeMux)(nil)
+
+// Clone copies the current registrations into independent storage.
+// The clone shares the existing callbacks, handlers and runtime binding.
+func (m *ServeMux) Clone() *ServeMux {
+	c := *m
+	c.detach(true)
+	return &c
+}
+
+// One revision covers every list. Only one copy may append past the
+// published prefix. A stale copy must limit all lists before extending any.
+func (m *ServeMux) beginRegistration() {
+	if m.latest == nil {
+		return
+	}
+	if m.latest.CompareAndSwap(m.revision, m.revision+1) {
+		m.revision++
+		return
+	}
+	m.detach(false)
+}
+
+// Start a new revision history with no writable tail. A stale writer can
+// share the prefix until it appends. Clone also separates the stored entries.
+func (m *ServeMux) detach(clone bool) {
+	m.onAccept = registrationPrefix(m.onAccept, clone)
+	m.onConnect = registrationPrefix(m.onConnect, clone)
+	m.onData = registrationPrefix(m.onData, clone)
+	m.onWritten = registrationPrefix(m.onWritten, clone)
+	m.onDisconnect = registrationPrefix(m.onDisconnect, clone)
+	m.onClose = registrationPrefix(m.onClose, clone)
+	m.onListen = registrationPrefix(m.onListen, clone)
+	m.onTicked = registrationPrefix(m.onTicked, clone)
+	m.onError = registrationPrefix(m.onError, clone)
+	m.onStop = registrationPrefix(m.onStop, clone)
+	m.registered = registrationPrefix(m.registered, clone)
+	m.latest = nil
+	m.revision = 0
+}
+
+func registrationPrefix[T any](list []T, clone bool) []T {
+	if clone {
+		list = slices.Clone(list)
+	}
+	return slices.Clip(list)
+}
+
+// Full lists must grow on the next append. Copies need a shared revision
+// only once there is a writable slot beyond a published prefix.
+func addRegistration[T any](m *ServeMux, list *[]T, entry T) {
+	*list = append(*list, entry)
+	if m.latest == nil && len(*list) < cap(*list) {
+		m.latest = new(atomic.Uint64)
+	}
+}
 
 // Handle registers h for all events under the rules of [ServeMux.HandleAny].
 func (m *ServeMux) Handle(h Handler) {
@@ -46,51 +112,54 @@ func (m *ServeMux) Handle(h Handler) {
 }
 
 // HandleAny registers h for whichever fine-grained handler interfaces it
-// implements. Pass a child provider as a non-nil pointer, even when it
-// inherits child traversal by embedding a *ServeMux or *CodeDispatcher.
+// implements. Pass child providers, binders and finalizers as non-nil
+// pointers, even when their event methods have value receivers. This
+// includes wrappers that inherit traversal from a *ServeMux or
+// *CodeDispatcher. Pass the pointer returned by a built-in constructor.
 //
 // An unbound mux defers graph validation to [NewRuntime]. A bound mux
-// validates before binding or registering any callbacks. It panics with
-// [ErrInvalidHandlerGraph] for an invalid graph as described by [NewRuntime]
-// or for a new service. Existing [Driver] and [Datagrams] services may be shared.
-// A node owned by another runtime causes a panic with [ErrHandlerBound].
+// validates before binding or registering any callbacks. Existing [Driver]
+// and [Datagrams] services may be shared. Validation panics on the first
+// failure with [ErrHandlerBound] for a foreign owner or [ErrInvalidHandlerGraph]
+// for a new service or an invalid graph as described by [NewRuntime].
+// If several checks would fail, callers must not rely on their order.
 func (m *ServeMux) HandleAny(h any) {
 	if m.rt != nil {
-		if err := validateAnyRuntime(h, m.rt, make(map[runtimeNodeID]struct{})); err != nil {
+		if err := m.rt.bindRegistration(h); err != nil {
 			panic(err)
 		}
-		bindRuntimeGraph(h, m.rt)
 	}
-	m.registered = append(m.registered, h)
+	m.beginRegistration()
+	addRegistration(m, &m.registered, h)
 	if v, ok := h.(AcceptHandler); ok {
-		m.OnAccept(v.HandleAccept)
+		addRegistration(m, &m.onAccept, v.HandleAccept)
 	}
 	if v, ok := h.(ConnectHandler); ok {
-		m.OnConnect(v.HandleConnect)
+		addRegistration(m, &m.onConnect, v.HandleConnect)
 	}
 	if v, ok := h.(DataHandler); ok {
-		m.OnData(v.HandleData)
+		addRegistration(m, &m.onData, v.HandleData)
 	}
 	if v, ok := h.(WrittenHandler); ok {
-		m.OnWritten(v.HandleWritten)
+		addRegistration(m, &m.onWritten, v.HandleWritten)
 	}
 	if v, ok := h.(DisconnectHandler); ok {
-		m.OnDisconnect(v.HandleDisconnect)
+		addRegistration(m, &m.onDisconnect, v.HandleDisconnect)
 	}
 	if v, ok := h.(CloseHandler); ok {
-		m.OnClose(v.HandleClose)
+		addRegistration(m, &m.onClose, v.HandleClose)
 	}
 	if v, ok := h.(ListenHandler); ok {
-		m.OnListen(v.HandleListen)
+		addRegistration(m, &m.onListen, v.HandleListen)
 	}
 	if v, ok := h.(TickedHandler); ok {
-		m.OnTicked(v.HandleTicked)
+		addRegistration(m, &m.onTicked, v.HandleTicked)
 	}
 	if v, ok := h.(ErrorHandler); ok {
-		m.OnError(v.HandleError)
+		addRegistration(m, &m.onError, v.HandleError)
 	}
 	if v, ok := h.(StopHandler); ok {
-		m.OnStop(v.HandleStop)
+		addRegistration(m, &m.onStop, v.HandleStop)
 	}
 }
 
@@ -180,52 +249,62 @@ func (m *ServeMux) HandleStop(ctx context.Context) {
 
 // OnAccept registers a callback for connection acceptance events.
 func (m *ServeMux) OnAccept(fn func(context.Context, Conn, Listener)) {
-	m.onAccept = append(m.onAccept, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onAccept, fn)
 }
 
 // OnConnect registers a callback for outbound connection completion events.
 func (m *ServeMux) OnConnect(fn func(context.Context, Conn)) {
-	m.onConnect = append(m.onConnect, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onConnect, fn)
 }
 
 // OnData registers a callback for received data events.
 func (m *ServeMux) OnData(fn func(context.Context, Conn, []byte)) {
-	m.onData = append(m.onData, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onData, fn)
 }
 
 // OnWritten registers a callback for completed write events.
 func (m *ServeMux) OnWritten(fn func(context.Context, Conn, int)) {
-	m.onWritten = append(m.onWritten, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onWritten, fn)
 }
 
 // OnDisconnect registers a callback for disconnection events.
 func (m *ServeMux) OnDisconnect(fn func(context.Context, Conn)) {
-	m.onDisconnect = append(m.onDisconnect, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onDisconnect, fn)
 }
 
 // OnClose registers a callback for fd closure events.
 func (m *ServeMux) OnClose(fn func(context.Context, int32)) {
-	m.onClose = append(m.onClose, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onClose, fn)
 }
 
 // OnListen registers a callback for listener creation events.
 func (m *ServeMux) OnListen(fn func(context.Context, Listener)) {
-	m.onListen = append(m.onListen, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onListen, fn)
 }
 
 // OnTicked registers a callback for timer tick events.
 func (m *ServeMux) OnTicked(fn func(context.Context, int, time.Time) bool) {
-	m.onTicked = append(m.onTicked, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onTicked, fn)
 }
 
 // OnError registers a callback for error events.
 func (m *ServeMux) OnError(fn func(context.Context, error)) {
-	m.onError = append(m.onError, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onError, fn)
 }
 
 // OnStop registers a callback for shutdown events.
 func (m *ServeMux) OnStop(fn func(context.Context)) {
-	m.onStop = append(m.onStop, fn)
+	m.beginRegistration()
+	addRegistration(m, &m.onStop, fn)
 }
 
 // Embedding can promote traversal while hiding a separate binder. Keep

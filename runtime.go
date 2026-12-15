@@ -134,7 +134,7 @@ type Runtime struct {
 	ring                 *uring.Uring
 	handler              Handler
 	opts                 RuntimeOptions
-	boundNodes           map[runtimeNodeID]struct{}
+	boundNodes           runtimeNodes
 	trackingVisits       map[any]*acceptVisit
 	connFinalizers       []ConnFinalizer
 	disconnectFinalizers []connDisconnectFinalizer
@@ -193,8 +193,8 @@ type Runtime struct {
 
 // resolveBindings checks the whole graph without claiming it. ByteStream
 // shares the binding of its underlying Framed storage.
-func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Framed, error) {
-	if err := validateRuntimeGraph(handler); err != nil {
+func (opts RuntimeOptions) resolveBindings(handler Handler, nodes runtimeNodes, record func(any)) (*policyState, *Framed, error) {
+	if err := nodes.inspect(handler, nil, record); err != nil {
 		return nil, nil, err
 	}
 	f := opts.Framed
@@ -256,18 +256,32 @@ func (opts RuntimeOptions) resolveBindings(handler Handler) (*policyState, *Fram
 // BoundRuntime. Reachable [ConnFinalizer] instances are registered for
 // mandatory connection cleanup.
 //
-// [ErrInvalidHandlerGraph] rejects typed nil nodes, nil pointers on the
-// path to a built-in receiver, uninitialized services and child providers
-// passed by value. It also rejects zero-value [EchoHandler], [ForwardHandler],
-// [EffHandler] and [SessionHandler] instances. Pass nil as the runtime to
-// their constructors to defer binding. See [RuntimeChildrenProvider].
+// Pass child providers, binders and finalizers as non-nil pointers.
+// [ErrInvalidHandlerGraph] rejects a value even when only its pointer
+// implements [RuntimeChildrenProvider], [RuntimeBinder] or [ConnFinalizer].
+// It also rejects typed nil nodes, nil pointers on the path to a built-in
+// receiver, uninitialized or copied services and struct values that lose
+// built-in child traversal, runtime binding or a service. Use the original
+// [Driver] and [Datagrams] pointers. Zero-value [EchoHandler], [ForwardHandler],
+// [EffHandler] and [SessionHandler] instances are also invalid. Pass nil
+// as the runtime to their constructors to defer binding. See
+// [RuntimeChildrenProvider].
 // [ErrInvalidParam] rejects conflicting, uninitialized, mismatched, or
 // under-budget Policy, Framed, and Stream options.
 func NewRuntime(handler Handler, opts RuntimeOptions) (result *Runtime, err error) {
 	if handler == nil {
 		handler = NoopHandler{}
 	}
-	policy, storage, err := opts.resolveBindings(handler)
+	nodes := make(runtimeNodes)
+	var local [8]any
+	order := local[:0]
+	record := func(v any) { order = append(order, v) }
+	// Only the final inspection supplies the binding order.
+	first := record
+	if len(opts.Options) != 0 {
+		first = nil
+	}
+	policy, storage, err := opts.resolveBindings(handler, nodes, first)
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +318,8 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (result *Runtime, err erro
 	if len(opts.Options) != 0 {
 		// A caller option can register handlers or construct another runtime.
 		// The ring is still idle and no binding has been published.
-		policy, storage, err = opts.resolveBindings(handler)
+		clear(nodes)
+		policy, storage, err = opts.resolveBindings(handler, nodes, record)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +349,8 @@ func NewRuntime(handler Handler, opts RuntimeOptions) (result *Runtime, err erro
 		tier := TierByBufSize(opts.ReadBufferSize)
 		rt.readPool = NewReadPool(opts.MaxConnections, tier)
 	}
-	bindRuntimeGraph(handler, rt)
+	rt.bindRuntimeNodes(order)
+	rt.boundNodes = nodes
 	if len(rt.datagrams) > 0 {
 		rt.packetRoutes = newBoundedTokenRouteTable[packetRoute](4 * len(rt.datagrams))
 	}

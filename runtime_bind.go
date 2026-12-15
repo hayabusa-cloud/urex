@@ -8,6 +8,7 @@ package urex
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"runtime"
 )
@@ -62,7 +63,8 @@ func validateServiceOwner(owner, rt *Runtime) error {
 // pointers. BoundRuntime returns nil before binding and the assigned Runtime
 // thereafter. BoundRuntime must leave the graph and bindings unchanged.
 // BindRuntime records that Runtime without invoking callbacks or changing
-// the graph. The runtime checks the whole graph before binding it.
+// the graph. The runtime validates the registration before calling any
+// binding hooks. If a hook panics, the runtime cannot undo caller writes.
 //
 // A bound instance belongs to one Runtime for its entire lifetime, including
 // after shutdown. Construct a separate instance for another runtime. Graph
@@ -72,11 +74,18 @@ type RuntimeBinder interface {
 	BindRuntime(*Runtime)
 }
 
+// A binding hook without an owner query is also a registration error.
+type runtimeSetter interface{ BindRuntime(*Runtime) }
+
 // ConnFinalizer retires owned per-connection state independently of Handler
 // event delivery. Implementations must be non-nil pointers reachable through
-// the handler graph. Runtime calls each registered instance once when a
-// connection starts closing, before HandleDisconnect and descriptor reuse,
-// even if a router or middleware suppresses those handler events.
+// the handler graph. When a connection starts closing, Runtime calls each
+// distinct registered pointer once before HandleDisconnect and descriptor
+// reuse, even if a router or middleware suppresses those handler events.
+//
+// A wrapper that promotes FinalizeConn and its embedded child are distinct
+// registrations if both are reachable. To give the child sole responsibility
+// for cleanup, keep it in a named field and expose it via [RuntimeChildrenProvider].
 //
 // FinalizeConn must tolerate a connection for which it holds no state. It must
 // release only its own state, preserve views borrowed by active callbacks until
@@ -189,68 +198,104 @@ type runtimeChildrenProvider interface {
 // inherit child traversal by embedding a *ServeMux or *CodeDispatcher.
 //
 // The graph must be finite. RuntimeChildren must return stable, non-nil
-// children without changing the graph or bindings. After binding, add
-// children only through [ServeMux.HandleAny] or [ServeMux.Handle].
+// children without changing the graph or bindings. After binding, keep
+// receivers and their dependencies in place, including embedded pointers.
+// Add children only through [ServeMux.HandleAny] or [ServeMux.Handle].
+// Late registration can skip providers already installed on that runtime.
 // Serialize registration with runtime use.
 type RuntimeChildrenProvider interface {
 	RuntimeChildren() []any
 }
 
-type runtimeNodeID struct {
-	typ reflect.Type
-	ptr uintptr
+// Keep typed pointers for the runtime's lifetime, even if the mux copy
+// that registered them goes away.
+type runtimeNodes map[any]struct{}
+
+// A value embedding a service pointer can still expose the service.
+// A value embedding the service itself loses its pointer methods.
+func losesRole[Role any](v any, ptr reflect.Type) bool {
+	_, present := v.(Role)
+	return !present && ptr.Implements(reflect.TypeFor[Role]())
 }
 
-// validateRuntimeGraph checks identity and ownership before binding.
-func validateRuntimeGraph(h Handler) error {
-	return validateAnyRuntime(h, nil, make(map[runtimeNodeID]struct{}))
+// A value can forward callbacks even when only its pointer exposes their
+// dependencies. The method set of *T includes both receiver forms. Only
+// structs can promote methods without declaring any of their own.
+func requiresRuntimePointer(v any, t reflect.Type) bool {
+	if t.Kind() != reflect.Struct && t.PkgPath() == "" {
+		return false
+	}
+	ptr := reflect.PointerTo(t)
+	return ptr.Implements(reflect.TypeFor[RuntimeChildrenProvider]()) ||
+		ptr.Implements(reflect.TypeFor[runtimeSetter]()) ||
+		ptr.Implements(reflect.TypeFor[ConnFinalizer]()) ||
+		ptr.Implements(reflect.TypeFor[runtimeChildrenProvider]()) ||
+		losesRole[runtimeBinder](v, ptr) ||
+		losesRole[driverProvider](v, ptr) ||
+		losesRole[datagramProvider](v, ptr)
 }
 
-func validateAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) error {
+// Record first visits in binding order. Installed pointers already cover
+// their descendants. A bound mux installs each addition before publishing it.
+func (seen runtimeNodes) inspect(v any, rt *Runtime, record func(any)) error {
 	if v == nil {
 		return ErrInvalidHandlerGraph
 	}
 	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+	kind := rv.Kind()
+	if kind == reflect.Pointer {
 		if rv.IsNil() {
 			return ErrInvalidHandlerGraph
 		}
-	}
-	// Even an empty provider can gain a cycle when a mux appends it.
-	if rv.Kind() != reflect.Pointer {
-		switch v.(type) {
-		case runtimeChildrenProvider, RuntimeChildrenProvider:
+		if rt != nil {
+			if _, bound := rt.boundNodes[v]; bound {
+				return nil
+			}
+		}
+		if seen.markPointer(v) {
+			return nil
+		}
+	} else {
+		switch kind {
+		case reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.UnsafePointer:
+			if rv.IsZero() {
+				return ErrInvalidHandlerGraph
+			}
+		}
+		if requiresRuntimePointer(v, rv.Type()) {
 			return ErrInvalidHandlerGraph
 		}
-	}
-	if markSeen(v, seen) {
-		return nil
+		// Only a value with a promoted built-in role has work left.
+		switch v.(type) {
+		case runtimeBinder, driverProvider, datagramProvider, connDisconnectFinalizer, connCloseFinalizer:
+		default:
+			return nil
+		}
 	}
 	children, err := inspectBuiltin(v, rt)
 	if err != nil {
 		return err
 	}
-	if b, ok := v.(interface{ BindRuntime(*Runtime) }); ok {
+	if b, ok := v.(runtimeSetter); ok {
 		owner, ok := b.(RuntimeBinder)
-		if !ok || rv.Kind() != reflect.Pointer {
+		if !ok {
 			return ErrInvalidHandlerGraph
 		}
 		if bound := owner.BoundRuntime(); bound != nil && bound != rt {
 			return ErrHandlerBound
 		}
 	}
-	if _, ok := v.(ConnFinalizer); ok && rv.Kind() != reflect.Pointer {
-		return ErrInvalidHandlerGraph
+	if record != nil {
+		record(v)
 	}
 	for _, child := range children {
-		if err := validateAnyRuntime(child, rt, seen); err != nil {
+		if err := seen.inspect(child, rt, record); err != nil {
 			return err
 		}
 	}
 	if cp, ok := v.(RuntimeChildrenProvider); ok {
 		for _, child := range cp.RuntimeChildren() {
-			if err := validateAnyRuntime(child, rt, seen); err != nil {
+			if err := seen.inspect(child, rt, record); err != nil {
 				return err
 			}
 		}
@@ -279,9 +324,11 @@ func inspectBuiltin(v any, rt *Runtime) (children []any, err error) {
 			return nil, ErrHandlerBound
 		}
 	}
+	// Only the constructor's receiver owns the service. A copy can carry
+	// the same runtime pointer without a slot in its service list.
 	if h, ok := v.(driverProvider); ok {
 		d := h.runtimeDriver()
-		if d == nil || d.options.Step == nil {
+		if d == nil || d.self != d {
 			return nil, ErrInvalidHandlerGraph
 		}
 		if err := validateServiceOwner(d.runtime, rt); err != nil {
@@ -290,7 +337,7 @@ func inspectBuiltin(v any, rt *Runtime) (children []any, err error) {
 	}
 	if h, ok := v.(datagramProvider); ok {
 		p := h.runtimeDatagrams()
-		if p == nil || len(p.inputs) == 0 || len(p.records) == 0 {
+		if p == nil || p.self != p {
 			return nil, ErrInvalidHandlerGraph
 		}
 		if err := validateServiceOwner(p.runtime, rt); err != nil {
@@ -303,24 +350,35 @@ func inspectBuiltin(v any, rt *Runtime) (children []any, err error) {
 	return nil, nil
 }
 
-// bindRuntimeGraph binds every reachable runtime-aware node. The graph
-// must have passed validation and remained stable since that walk.
-func bindRuntimeGraph(h any, rt *Runtime) {
-	if h == nil || rt == nil {
-		return
+func (rt *Runtime) bindRegistration(h any) error {
+	nodes := make(runtimeNodes)
+	var local [8]any
+	order := local[:0]
+	err := nodes.inspect(h, rt, func(v any) { order = append(order, v) })
+	if err != nil {
+		return err
 	}
-	if rt.boundNodes == nil {
-		rt.boundNodes = make(map[runtimeNodeID]struct{})
-	}
-	bindAnyRuntime(h, rt, rt.boundNodes)
+	rt.bindRuntimeNodes(order)
+	maps.Copy(rt.boundNodes, nodes)
+	return nil
 }
 
-// The seen set breaks cycles by typed pointer. Different handlers may
-// expose the same service, so each service records its own registration.
-func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
-	if v == nil || markSeen(v, seen) {
-		return
+// Finish caller hooks before installing any internal state. A panic must
+// leave no finalizer or mark for a partially installed subtree.
+func (rt *Runtime) bindRuntimeNodes(order []any) {
+	for _, v := range order {
+		if b, ok := v.(RuntimeBinder); ok {
+			b.BindRuntime(rt)
+		}
 	}
+	for _, v := range order {
+		bindRuntimeNode(v, rt)
+	}
+}
+
+// Different handlers may expose the same service, so each service
+// records its own registration.
+func bindRuntimeNode(v any, rt *Runtime) {
 	if b, ok := v.(runtimeBinder); ok {
 		b.bindRuntime(rt)
 	}
@@ -329,9 +387,6 @@ func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
 	}
 	if h, ok := v.(datagramProvider); ok {
 		h.runtimeDatagrams().register(rt)
-	}
-	if b, ok := v.(RuntimeBinder); ok {
-		b.BindRuntime(rt)
 	}
 	if f, ok := v.(ConnFinalizer); ok {
 		rt.connFinalizers = append(rt.connFinalizers, f)
@@ -342,32 +397,16 @@ func bindAnyRuntime(v any, rt *Runtime, seen map[runtimeNodeID]struct{}) {
 	if f, ok := v.(connCloseFinalizer); ok {
 		rt.closeFinalizers = append(rt.closeFinalizers, f)
 	}
-	if cp, ok := v.(runtimeChildrenProvider); ok {
-		for _, c := range cp.runtimeChildren() {
-			bindAnyRuntime(c, rt, seen)
-		}
-	}
-	if cp, ok := v.(RuntimeChildrenProvider); ok {
-		for _, c := range cp.RuntimeChildren() {
-			bindAnyRuntime(c, rt, seen)
-		}
-	}
 }
 
-// markSeen records typed pointer values to short-circuit graph cycles. The
-// dynamic type distinguishes an enclosing struct from an offset-zero child at
-// the same address. Validation ensures that every node with children can
-// be marked before descent. Only leaves can pass through unmarked.
-func markSeen(v any, seen map[runtimeNodeID]struct{}) bool {
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return false
-	}
-	id := runtimeNodeID{typ: rv.Type(), ptr: rv.Pointer()}
-	if _, ok := seen[id]; ok {
+// markPointer reports a repeat visit to a non-nil pointer.
+// Interface equality distinguishes a container from its offset-zero child,
+// and the pointer keeps the address from being reused while marked.
+func (seen runtimeNodes) markPointer(v any) bool {
+	if _, ok := seen[v]; ok {
 		return true
 	}
-	seen[id] = struct{}{}
+	seen[v] = struct{}{}
 	return false
 }
 
