@@ -9,10 +9,13 @@ package urex
 import (
 	"encoding/binary"
 	"io"
+	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
 )
@@ -97,11 +100,11 @@ func TestDatagramReadReadinessUsesReceiveContext(t *testing.T) {
 	h := newPacketWireHarness(t, false)
 	p := h.host
 	p.rxPoll = true // State after a receive returns EAGAIN.
-	if !p.pump() || p.rxToken == 0 || p.rxToken != loadToken(&p.rxSQE) {
+	if !h.rt.pumpDatagrams() || p.rxToken == 0 || p.rxToken != loadToken(&p.rxSQE) {
 		t.Fatal("readability wait did not use the host receive context")
 	}
 	h.cycle()
-	p.pump()
+	h.rt.pumpDatagrams()
 	if p.rxPoll || p.rxSlot < 0 || p.rxToken != loadToken(&p.rxSQE) {
 		t.Fatal("receive did not rearm on the same context after readability")
 	}
@@ -193,6 +196,84 @@ func TestDatagramOutputGenerationExhaustion(t *testing.T) {
 	p.Close()
 	if !p.Retired() {
 		t.Fatal("final draft return kept the host live")
+	}
+}
+
+func TestDatagramRetirementOrder(t *testing.T) {
+	mux := new(ServeMux)
+	var hosts [5]*Datagrams
+	var rt *Runtime
+	var wakes int
+	for i := range hosts {
+		p, err := NewDatagrams(DatagramOptions{
+			Receives: 1, Records: 1, MaxPacket: 8, Attempts: true,
+			OnWritable: func(_ PacketWait, err error) {
+				wakes++
+				// Hosts 0 and 4 have retired. Host 2 still owns its socket.
+				if n := rt.snapshotWorld().ServiceObligations; err != ErrClosed || n != 3 {
+					t.Errorf("closing wake: %v, live hosts: %d", err, n)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux.Handle(p.Middleware()(NoopHandler{}))
+		hosts[i] = p
+	}
+	rt = newInternalTestRuntime(t, mux)
+	s, err := sock.ListenUDP4(&sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hosts[2].BindFD(int32(s.FD().Raw())); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if _, err := hosts[2].WaitWritable(PacketWaitStorage); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{0, 2, 4} {
+		hosts[i].Close()
+	}
+	if err := rt.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	want := []*Datagrams{hosts[1], hosts[3]}
+	if wakes != 1 || !slices.Equal(rt.datagrams, want) {
+		t.Fatalf("wakes %d, hosts %v, want %v", wakes, rt.datagrams, want)
+	}
+	mux.Handle(hosts[2].Middleware()(NoopHandler{}))
+	if hosts[2].runtime != rt || !slices.Equal(rt.datagrams, want) {
+		t.Fatal("late registration changed a retired host's binding or schedule")
+	}
+}
+
+func TestDatagramRetirementAfterReturn(t *testing.T) {
+	h := newPacketWireHarness(t, false)
+	d, err := h.host.Borrow(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.host.Close()
+	if err := h.rt.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if h.host.fd >= 0 || len(h.rt.datagrams) != 1 || !h.rt.hasDrainWork() || h.rt.shutdownReady() {
+		t.Fatal("socket close lost the outstanding draft")
+	}
+	if err := d.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if h.rt.hasDrainWork() || !h.rt.shutdownReady() {
+		t.Fatal("last return should settle the host before the next poll")
+	}
+	var progress bool
+	if n := FirstUseAllocs(func() { progress = h.rt.pumpDatagrams() }); n != 0 || progress || len(h.rt.datagrams) != 0 {
+		t.Fatalf("retirement: %v allocations, progress %v, hosts %v", n, progress, h.rt.datagrams)
 	}
 }
 

@@ -73,17 +73,46 @@ func (p *Datagrams) report(err error) {
 
 func (r *Runtime) pumpDatagrams() bool {
 	progress := false
-	for _, p := range r.datagrams {
-		if r.isStopping() {
-			p.closing = true
+	for i, p := range r.datagrams {
+		if p.closing || r.isStopping() {
+			return r.pumpDatagramSuffix(i) || progress
 		}
-		if p.pump() {
+		if p.pumpOpen() {
 			progress = true
 		}
 	}
 	return progress
 }
 
+// Only the suffix starting at the first closing host can lose entries.
+// Swap survivors into the gaps so later callbacks still see each host once.
+func (r *Runtime) pumpDatagramSuffix(first int) bool {
+	progress := false
+	n := first
+	for i := first; i < len(r.datagrams); i++ {
+		p := r.datagrams[i]
+		if p.closing || r.isStopping() {
+			p.closing = true
+			if p.drain() {
+				progress = true
+			}
+			if p.Retired() {
+				continue
+			}
+		} else if p.pumpOpen() {
+			progress = true
+		}
+		if i != n {
+			r.datagrams[n], r.datagrams[i] = p, r.datagrams[n]
+		}
+		n++
+	}
+	clear(r.datagrams[n:])
+	r.datagrams = r.datagrams[:n]
+	return progress
+}
+
+// A caller can return the last loan between sweeps.
 func (r *Runtime) datagramsRetired() bool {
 	for _, p := range r.datagrams {
 		if !p.Retired() {
@@ -93,10 +122,7 @@ func (r *Runtime) datagramsRetired() bool {
 	return true
 }
 
-func (p *Datagrams) pump() bool {
-	if p.closing {
-		return p.drain()
-	}
+func (p *Datagrams) pumpOpen() bool {
 	if p.fd < 0 {
 		return false
 	}
