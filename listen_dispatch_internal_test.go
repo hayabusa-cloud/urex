@@ -98,19 +98,9 @@ func TestRuntimeListenRetainsOwnershipOnDeferredShutdownError(t *testing.T) {
 					t.Fatalf("accepted Listen returned a shutdown error: %v", err)
 				}
 			} else {
-				ln, fd := testTCPListenerFD(t)
-				source := iofd.FD(fd)
-				owned, err := source.Dup()
-				if err != nil {
+				ln := testTCPListener(t)
+				if err := rt.ListenFD(ln.FD().Raw()); err != nil {
 					ln.Close()
-					t.Fatal(err)
-				}
-				if err := ln.Close(); err != nil {
-					owned.Close()
-					t.Fatal(err)
-				}
-				if err := rt.ListenFD(int32(owned)); err != nil {
-					owned.Close()
 					t.Fatalf("accepted ListenFD returned a shutdown error: %v", err)
 				}
 			}
