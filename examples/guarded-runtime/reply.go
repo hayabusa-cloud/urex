@@ -9,7 +9,6 @@ import (
 	"errors"
 
 	"code.hybscloud.com/cove"
-	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/takt"
@@ -56,7 +55,17 @@ func observeBytes(h requestHistory, data []byte) requestHistory {
 	return h
 }
 
-func prepareReply(h requestHistory) *kont.Suspension[struct{}] {
+type pendingReply = kont.Suspension[*urex.Receipt]
+
+// This server issues one write. Its operation and result slot stay with
+// the owner until the suspension is discarded or the receipt is returned.
+type wireReply struct {
+	kont.Phantom[*urex.Receipt]
+	body    [2]byte
+	receipt urex.Receipt
+}
+
+func (r *wireReply) prepareReply(h requestHistory) *pendingReply {
 	input := h.Observe()
 	if !input.Right || input.Left.length != 2 {
 		return nil
@@ -66,57 +75,45 @@ func prepareReply(h requestHistory) *kont.Suspension[struct{}] {
 		q[1] = ^q[1]
 		return sess.ExprSendThen(q, sess.ExprCloseDone(struct{}{}))
 	})
-	reply, _ := sess.RunExpr(front, worker)
-	_, pending := takt.Step(kont.ExprPerform(wireReply{body: reply}))
+	r.body, _ = sess.RunExpr(front, worker)
+	_, pending := takt.Step(kont.ExprPerform(r))
 	return pending
-}
-
-type wireReply struct {
-	kont.Phantom[struct{}]
-	body [2]byte
 }
 
 type replyWriter struct {
 	stream   *urex.ByteStream
 	endpoint urex.Endpoint
-	receipt  urex.Receipt
 }
 
 func (w *replyWriter) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	payload := op.(wireReply).body
-	d, err := w.stream.Borrow(w.endpoint, len(payload))
+	reply := op.(*wireReply)
+	d, err := w.stream.Borrow(w.endpoint, len(reply.body))
 	if err != nil {
 		return nil, err
 	}
-	copy(d.Bytes(0), payload[:])
-	r, err := d.Commit(len(payload))
+	copy(d.Bytes(0), reply.body[:])
+	r, err := d.Commit(len(reply.body))
 	if err != nil {
 		return nil, errors.Join(err, d.Abort())
 	}
-	w.receipt, err = w.stream.TrySend(w.endpoint, r)
+	reply.receipt, err = w.stream.TrySend(w.endpoint, r)
 	if err != nil {
 		return nil, errors.Join(err, r.Return())
 	}
-	return struct{}{}, nil
+	return &reply.receipt, nil
 }
 
-// Retain the same operation across a refused borrow. The serialized owner
-// obtains this endpoint's current grant on every attempt.
-func (w *replyWriter) offer(policy *urex.Policy[bool], pending *kont.Suspension[struct{}]) (*kont.Suspension[struct{}], error) {
+// Return the receipt on acceptance. Otherwise the caller still owns
+// the suspension and must check the current grant before any retry.
+func (w *replyWriter) offer(policy *urex.Policy[bool], pending *pendingReply) (*urex.Receipt, *pendingReply, error) {
 	grant, live := policy.Local(w.endpoint)
 	if !live {
-		pending.Discard()
-		return nil, urex.ErrClosed
+		return nil, pending, urex.ErrClosed
 	}
 	view, allowed := cove.CheckSuspensionExpr(*grant, pending, cove.ExprAtom(func(g bool) bool { return g }))
 	if !allowed {
-		pending.Discard()
-		return nil, nil
+		return nil, pending, nil
 	}
-	_, next, err := takt.AdvanceSuspension(w, view)
-	if err != nil && !iox.IsWouldBlock(err) {
-		next.Discard()
-		return nil, err
-	}
-	return next.Suspension, err
+	receipt, next, err := takt.AdvanceSuspension(w, view)
+	return receipt, next.Suspension, err
 }
