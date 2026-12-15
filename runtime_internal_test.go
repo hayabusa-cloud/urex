@@ -747,31 +747,15 @@ func (h *runtimeSendHandler) HandleDisconnect(_ context.Context, conn Conn) {
 	h.disconnected = append(h.disconnected, conn)
 }
 
-func testTCPListenerFD(t *testing.T) (*net.TCPListener, int32) {
+// The caller owns the socket until a successful ListenFD transfers it.
+func testTCPListener(t *testing.T) *sock.TCPListener {
 	t.Helper()
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		t.Skipf("tcp listener unavailable: %v", err)
+		t.Fatalf("ListenTCP4: %v", err)
 	}
-	tcpLn, ok := ln.(*net.TCPListener)
-	if !ok {
-		ln.Close()
-		t.Fatalf("listener type = %T, want *net.TCPListener", ln)
-	}
-	raw, err := tcpLn.SyscallConn()
-	if err != nil {
-		tcpLn.Close()
-		t.Fatalf("SyscallConn: %v", err)
-	}
-	var fd int32
-	if err := raw.Control(func(p uintptr) {
-		fd = int32(p)
-	}); err != nil {
-		tcpLn.Close()
-		t.Fatalf("raw.Control: %v", err)
-	}
-	return tcpLn, fd
+	return ln
 }
 
 func TestRuntimeListenRejectsResolveError(t *testing.T) {
@@ -1053,7 +1037,7 @@ func TestRuntimeListenWildcardReachesAcceptArm(t *testing.T) {
 }
 
 func TestFatalAcceptArmErrorClosesOwnedListener(t *testing.T) {
-	tcpLn, fd := testTCPListenerFD(t)
+	fd := testTCPListener(t).FD().Raw()
 	handler := &runtimeCloseHandler{}
 	rt := &Runtime{
 		handler:       handler,
@@ -1066,10 +1050,9 @@ func TestFatalAcceptArmErrorClosesOwnedListener(t *testing.T) {
 	if _, ok := rt.listeners[Listener(fd)]; ok {
 		t.Fatal("fatal accept arm error retained listener bookkeeping")
 	}
-	if errno := zcall.Close(uintptr(fd)); errno != uintptr(zcall.EBADF) {
-		t.Fatalf("second listener close errno = %d, want EBADF", errno)
+	if _, errno := zcall.Syscall4(iofd.SYS_FCNTL, uintptr(fd), iofd.F_GETFL, 0, 0); errno != uintptr(zcall.EBADF) {
+		t.Fatalf("retired listener F_GETFL errno = %d, want EBADF", errno)
 	}
-	_ = tcpLn.Close()
 }
 
 func TestRuntimeConnectSubmitErrorCleansPendingState(t *testing.T) {
@@ -2974,25 +2957,9 @@ func TestRunResetsIdleBackoffAfterProgress(t *testing.T) {
 	}
 	defer rt.Stop()
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-
-	rawConn, err := ln.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		_ = ln.Close()
-		t.Fatalf("SyscallConn: %v", err)
-	}
-	var fd int32
-	if err := rawConn.Control(func(raw uintptr) {
-		fd = int32(raw)
-	}); err != nil {
-		_ = ln.Close()
-		t.Fatalf("Control: %v", err)
-	}
+	ln := testTCPListener(t)
 	addr := ln.Addr().String()
-	if err := rt.ListenFD(fd); err != nil {
+	if err := rt.ListenFD(ln.FD().Raw()); err != nil {
 		_ = ln.Close()
 		t.Fatalf("ListenFD: %v", err)
 	}

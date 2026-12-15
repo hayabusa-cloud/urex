@@ -290,9 +290,9 @@ func TestStreamDrainUsesNamedCancelResult(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := newInternalTestBackend(t)
 			s := streamBackendFor(b)
-			ln, fd := testTCPListenerFD(t)
+			ln := testTCPListener(t)
 			defer ln.Close()
-			id, err := s.Subscribe(AcceptMultiShotOp{ListenerFD: fd})
+			id, err := s.Subscribe(AcceptMultiShotOp{ListenerFD: ln.FD().Raw()})
 			if err != nil {
 				t.Fatal(err)
 			}
