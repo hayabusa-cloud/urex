@@ -181,7 +181,7 @@ func (p *Datagrams) WaitWritable(kind PacketWaitKind) (PacketWait, error) {
 	if !p.options.Attempts || p.options.OnWritable == nil || kind < PacketWaitStorage || kind > PacketWaitSubmit {
 		return PacketWait{}, ErrInvalidParam
 	}
-	if !p.bound || p.closing || p.runtime.isStopping() {
+	if !p.active() {
 		return PacketWait{}, ErrClosed
 	}
 	if p.waitKind != 0 || p.waitGeneration == ^uint64(0) {

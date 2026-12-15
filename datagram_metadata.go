@@ -41,7 +41,7 @@ type packetBuffer struct {
 // On failure the caller still owns the descriptor, although socket options may
 // have changed. Do not close, rebind or otherwise use it after transfer.
 func (p *Datagrams) BindFD(fd int32) error {
-	if p.runtime == nil || p.closing || p.bound || p.runtime.isStopping() {
+	if p.self != p || p.runtime == nil || p.closing || p.bound || p.runtime.isStopping() {
 		return ErrClosed
 	}
 	if fd < 0 {

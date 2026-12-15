@@ -95,11 +95,10 @@ var (
 
 	// ErrInvalidHandlerGraph indicates a nil node or a nil pointer on a
 	// built-in binding path, an uninitialized runtime-aware handler or
-	// service, a new service added after construction, an uninspectable
-	// RuntimeBinder, or a custom binder, custom finalizer, or child provider
-	// passed by value.
-	// Child providers require typed pointer identity even when traversal
-	// comes from an embedded handler.
+	// service, a copied or late-added service, or a binding hook without
+	// an owner query. It also rejects values in place of child providers,
+	// custom binders or finalizers, and values that hide built-in binding
+	// or service methods. See [NewRuntime].
 	ErrInvalidHandlerGraph = errors.New("urex: invalid handler graph")
 
 	// ErrHandlerBound indicates that a handler graph node, policy, or native

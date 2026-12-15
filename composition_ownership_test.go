@@ -344,8 +344,14 @@ type valueConnFinalizer struct{ urex.NoopHandler }
 func (valueConnFinalizer) FinalizeConn(urex.Conn) {}
 
 func TestRuntimeRejectsUninspectableBindingAndFinalizerIdentity(t *testing.T) {
-	for _, h := range []urex.Handler{new(legacyRuntimeBinder), valueConnFinalizer{}} {
-		rt, err := urex.NewRuntime(h, urex.DefaultRuntimeOptions())
+	for _, h := range []urex.Handler{
+		new(legacyRuntimeBinder), legacyRuntimeBinder{}, publicRuntimeBinder{},
+		valueConnFinalizer{}, countedConnFinalizer{}, publicRuntimeContainer{child: urex.NoopHandler{}},
+	} {
+		opts := urex.RuntimeOptions{Options: []uring.OptionFunc{func(*uring.Options) {
+			t.Fatalf("%T reached ring setup", h)
+		}}}
+		rt, err := urex.NewRuntime(h, opts)
 		if rt != nil {
 			rt.Stop()
 			t.Fatalf("accepted invalid graph node %T", h)
@@ -399,6 +405,30 @@ func TestRuntimeFinalizesReachableStateOnceBeforeEvents(t *testing.T) {
 	}
 	if f.calls[conn] != 1 || late.calls[conn] != 1 || f.calls[remaining] != 1 || late.calls[remaining] != 1 || disconnects != 2 {
 		t.Fatalf("cleanup: initial=%v late=%v disconnects=%d", f.calls, late.calls, disconnects)
+	}
+}
+
+func TestPromotedFinalizerRegistration(t *testing.T) {
+	type wrapper struct{ *countedConnFinalizer }
+	child := &countedConnFinalizer{calls: make(map[urex.Conn]int)}
+	parent := &wrapper{child}
+	mux := new(urex.ServeMux)
+	mux.Handle(parent)
+	rt := newLifetimeRuntime(t, mux)
+	mux.Handle(child)
+	mux.Handle(parent)
+
+	peer := lifetimePeer(t)
+	conn, err := rt.Connect("tcp4", peer.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	// The wrapper and child each register once. Both calls reach child.
+	if got := child.calls[conn]; got != 2 {
+		t.Fatalf("finalizer calls = %d, want 2", got)
 	}
 }
 
