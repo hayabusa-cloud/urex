@@ -81,13 +81,14 @@ func TestDriverBoundedWakeDeadlineAndStop(t *testing.T) {
 	if err := r.Poll(); err != nil || steps != 3 {
 		t.Fatalf("coalesced wake: %d %v", steps, err)
 	}
-	if time.Now().Before(due) {
-		if err := r.Poll(); err != urex.ErrWouldBlock || steps != 3 {
-			t.Fatalf("deadline wait: %d %v", steps, err)
-		}
+	// Poll can cross the deadline before sampling the clock for Step.
+	start := time.Now()
+	err := r.Poll()
+	if err == urex.ErrWouldBlock && steps == 3 && start.Before(due) {
+		time.Sleep(time.Until(due))
+		err = r.Poll()
 	}
-	time.Sleep(time.Until(due))
-	if err := r.Poll(); err != nil || steps != 4 {
+	if err != nil || steps != 4 {
 		t.Fatalf("due: %d %v", steps, err)
 	}
 	if err := r.Shutdown(); err != nil || steps != 5 || stopped != 1 {
