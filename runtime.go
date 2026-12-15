@@ -139,7 +139,7 @@ type Runtime struct {
 	connFinalizers       []ConnFinalizer
 	disconnectFinalizers []connDisconnectFinalizer
 	closeFinalizers      []connCloseFinalizer
-	drivers              []*Driver
+	drivers              []*Driver // live drivers in registration order
 	datagrams            []*Datagrams
 	packetRoutes         *tokenRouteTable[packetRoute]
 
@@ -988,7 +988,7 @@ func (r *Runtime) finishShutdown(ctx context.Context) error {
 }
 
 func (r *Runtime) shutdownReady() bool {
-	if !r.driversRetired() || !r.datagramsRetired() {
+	if len(r.drivers) != 0 || !r.datagramsRetired() {
 		return false
 	}
 	if r.opts.Policy != nil && r.opts.Policy.policyState().residents != 0 {
@@ -1438,7 +1438,7 @@ func (r *Runtime) closeListeners(ctx context.Context) {
 }
 
 func (r *Runtime) hasDrainWork() bool {
-	return r.routes.Len() != 0 || !r.driversRetired() || !r.datagramsRetired()
+	return r.routes.Len() != 0 || len(r.drivers) != 0 || !r.datagramsRetired()
 }
 
 func (r *Runtime) drainStep(ctx context.Context) (bool, error) {

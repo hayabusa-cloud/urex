@@ -38,7 +38,6 @@ type Driver struct {
 	runtime  *Runtime
 	deadline time.Time
 	ready    bool
-	stopping bool
 	retired  bool
 }
 
@@ -93,10 +92,7 @@ func (h *serviceHandler) runtimeChildren() []any { return h.children[:] }
 
 func (r *Runtime) stopDrivers() {
 	for _, d := range r.drivers {
-		if d.stopping || d.retired {
-			continue
-		}
-		d.stopping, d.ready = true, true
+		d.ready = true
 		if d.options.Stop != nil {
 			d.options.Stop()
 		}
@@ -105,31 +101,39 @@ func (r *Runtime) stopDrivers() {
 
 func (r *Runtime) stepDrivers(now time.Time) bool {
 	progress := false
-	for _, d := range r.drivers {
-		if r.stopRequested || d.retired || !d.ready && (d.deadline.IsZero() || now.Before(d.deadline)) {
-			continue
+	retired := 0
+	for i, d := range r.drivers {
+		if !r.stopRequested && (d.ready || !d.deadline.IsZero() && !now.Before(d.deadline)) {
+			d.ready = false
+			next := d.options.Step(now, r.stopped)
+			progress = true
+			if next.Retired {
+				d.deadline = time.Time{}
+				d.retired = true
+				retired++
+				continue
+			}
+			d.ready = d.ready || next.Ready
+			d.deadline = next.Deadline
 		}
-		d.ready, d.deadline = false, time.Time{}
-		next := d.options.Step(now, d.stopping)
-		d.ready = d.ready || next.Ready
-		d.deadline, d.retired = next.Deadline, next.Retired
-		progress = true
+		// Keep the live prefix in order. Swapping leaves each driver
+		// visible exactly once to snapshots taken by later callbacks.
+		if retired != 0 {
+			j := i - retired
+			r.drivers[j], r.drivers[i] = d, r.drivers[j]
+		}
+	}
+	if retired != 0 {
+		n := len(r.drivers) - retired
+		clear(r.drivers[n:])
+		r.drivers = r.drivers[:n]
 	}
 	return progress
 }
 
-func (r *Runtime) driversRetired() bool {
-	for _, d := range r.drivers {
-		if !d.retired {
-			return false
-		}
-	}
-	return true
-}
-
 func (r *Runtime) driverDeadline(deadline time.Time) time.Time {
 	for _, d := range r.drivers {
-		if !d.retired && !d.deadline.IsZero() && (deadline.IsZero() || d.deadline.Before(deadline)) {
+		if !d.deadline.IsZero() && (deadline.IsZero() || d.deadline.Before(deadline)) {
 			deadline = d.deadline
 		}
 	}
