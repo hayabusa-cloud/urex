@@ -14,7 +14,7 @@ In a second terminal, send the bytes `07 35`. OpenBSD netcat’s `-N` closes the
 printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 ```
 
-The client prints `07 ca` and the server exits. The server allows one minute from startup for the exchange and exits with an error if it has not finished by then. Running the command without `-listen` just constructs the handler.
+The client prints `07 ca` and the server exits. The server sets a one-minute deadline for the exchange. If the deadline expires after write admission, the server still collects and returns the receipt before reporting the timeout. Running the command without `-listen` just constructs the handler.
 
 ## Follow one reply
 
@@ -40,6 +40,8 @@ The owner represents that wire operation with `kont.ExprPerform`. Stepping it yi
 
 Before each offer the owner reads the current grant from `Policy.Local`. `cove.CheckSuspensionExpr` checks the requirement in that context and pairs the permitted suspension with the grant. `takt.AdvanceSuspension` then asks the writer to dispatch it on the goroutine driving `Runtime.Poll`. The bytes and EOF already observed stay true while the write waits. Whether sending is permitted can change. [Context-dependent computation](https://doi.org/10.1016/j.entcs.2008.05.029) · [Service loop](main.go)
 
+The result of the write operation is a `*urex.Receipt`. Before acceptance, the owner has a suspension it can retry or discard. After acceptance, it has a receipt it must return. This server issues one write, so it keeps one result slot in the operation. Concurrently outstanding writes would each need their own slot.
+
 | What the owner observes | What it does next | What the TCP client reads |
 |---|---|---|
 | The only record is occupied when `Borrow` is tried | Keep the same suspension. No receipt has been issued. | No reply yet. |
@@ -47,8 +49,8 @@ Before each offer the owner reads the current grant from `Policy.Local`. `cove.C
 | Capacity returns after the grant was revoked | Discard the pending suspension and end output. | EOF without a reply. |
 | The grant is revoked after `TrySend` has accepted the record | Continue observing the existing receipt and return it once the payload is released and the outcome is known. | The accepted reply can still arrive. |
 
-Run the loopback cases to exercise both retry outcomes and requests with too few or too many bytes. [Test cases](reply_test.go)
+Canceling the caller's wait and aborting the endpoint have different effects. Immediately after acceptance, before the first poll, cancellation leaves the reply queued for transmission. An endpoint abort at the same point stops the queued write. Both paths must return the receipt. [Loopback tests](reply_test.go)
 
 ```sh
-go test -v -timeout 120s -run '^TestGuardedPeerReply$' ./examples/guarded-runtime
+go test -v -timeout 120s -run '^TestGuardedPeer(Reply|Interrupted)$' ./examples/guarded-runtime
 ```

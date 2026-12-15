@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"code.hybscloud.com/iox"
-	"code.hybscloud.com/kont"
 	"code.hybscloud.com/tempo"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
@@ -46,6 +45,7 @@ type peerServer struct {
 	policy *urex.Policy[bool]
 	writer replyWriter
 	input  requestHistory
+	reply  wireReply
 }
 
 // This service owns one connection and one output record.
@@ -101,7 +101,7 @@ func (s *peerServer) drive(ctx context.Context, step func() error) error {
 	return ctx.Err()
 }
 
-func (s *peerServer) read(ctx context.Context) (*kont.Suspension[struct{}], error) {
+func (s *peerServer) read(ctx context.Context) (*pendingReply, error) {
 	err := s.drive(ctx, func() error {
 		if s.input.Observe().Right {
 			return nil
@@ -116,28 +116,31 @@ func (s *peerServer) read(ctx context.Context) (*kont.Suspension[struct{}], erro
 	if err != nil {
 		return nil, err
 	}
-	return prepareReply(s.input), nil
+	return s.reply.prepareReply(s.input), nil
 }
 
-func (s *peerServer) finish(ctx context.Context, pending *kont.Suspension[struct{}]) error {
-	if pending != nil {
-		err := s.drive(ctx, func() error {
-			var err error
-			pending, err = s.writer.offer(s.policy, pending)
-			return err
-		})
-		if pending != nil {
-			pending.Discard()
-		}
-		if err != nil {
-			return err
-		}
+func (s *peerServer) admit(ctx context.Context, pending *pendingReply) (*urex.Receipt, error) {
+	if pending == nil {
+		return nil, nil
 	}
-	if _, accepted := s.writer.receipt.Observe(); accepted {
+	var receipt *urex.Receipt
+	err := s.drive(ctx, func() error {
+		var err error
+		receipt, pending, err = s.writer.offer(s.policy, pending)
+		return err
+	})
+	if pending != nil {
+		pending.Discard()
+	}
+	return receipt, err
+}
+
+func (s *peerServer) finish(ctx context.Context, receipt *urex.Receipt) error {
+	if receipt != nil {
 		// The admission deadline cannot revoke a write already owned by the provider.
 		var sendErr error
-		err := s.drive(context.WithoutCancel(ctx), func() error {
-			result, live := s.writer.receipt.Observe()
+		err := s.drive(context.Background(), func() error {
+			result, live := receipt.Observe()
 			if !live {
 				return urex.ErrClosed
 			}
@@ -148,7 +151,7 @@ func (s *peerServer) finish(ctx context.Context, pending *kont.Suspension[struct
 			if sendErr == nil && result.Written != 2 {
 				sendErr = io.ErrShortWrite
 			}
-			return s.writer.receipt.Return()
+			return receipt.Return()
 		})
 		if err := errors.Join(sendErr, err); err != nil {
 			return err
@@ -181,5 +184,9 @@ func serve(ctx context.Context, handler urex.Handler, addr string) (err error) {
 	if err != nil {
 		return err
 	}
-	return s.finish(ctx, pending)
+	receipt, err := s.admit(ctx, pending)
+	if err != nil {
+		return err
+	}
+	return s.finish(ctx, receipt)
 }
