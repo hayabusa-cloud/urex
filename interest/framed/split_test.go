@@ -7,7 +7,6 @@ package framed_test
 
 import (
 	"bytes"
-	"reflect"
 	"testing"
 
 	"code.hybscloud.com/urex/interest"
@@ -88,7 +87,8 @@ func TestSplitRejection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, last, err := framed.Split(tc.event, tc.offset, tc.limit)
-			if err != tc.want || last || !reflect.DeepEqual(got, framed.Fragment{}) {
+			if err != tc.want || last || got.Kind != 0 || got.Position != (interest.Position{}) ||
+				got.Key != 0 || got.Observation != 0 || got.Total != 0 || got.Offset != 0 || got.Data != nil {
 				t.Fatalf("Split returned %+v, %t, %v, want an empty result and %v", got, last, err, tc.want)
 			}
 		})

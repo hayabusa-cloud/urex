@@ -32,16 +32,22 @@ func TestNativeHandleKinds(t *testing.T) {
 		reflect.TypeFor[urex.PacketAttempt](), reflect.TypeFor[urex.PacketWait](),
 		reflect.TypeFor[urex.PacketView](), reflect.TypeFor[urex.PacketLoan](),
 	}
-	for _, from := range handles {
-		for _, to := range handles {
-			if from == to {
-				continue
-			}
-			if from.ConvertibleTo(to) || reflect.PointerTo(from).ConvertibleTo(reflect.PointerTo(to)) {
-				t.Errorf("%v and %v must have distinct handle representations", from, to)
+	// Check both directions. Different entries must also fail if one
+	// handle becomes an alias of another.
+	check := func(types []reflect.Type) {
+		for i, from := range types {
+			for j, to := range types {
+				if i != j && from.ConvertibleTo(to) {
+					t.Errorf("%v must not be convertible to %v", from, to)
+				}
 			}
 		}
 	}
+	check(handles)
+	for i, handle := range handles {
+		handles[i] = reflect.PointerTo(handle)
+	}
+	check(handles)
 }
 
 func nativeFixture(t testing.TB, o urex.FramedOptions, h urex.Handler) (*urex.Runtime, *urex.Framed, *urex.Policy[int]) {

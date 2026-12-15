@@ -8,7 +8,7 @@ package urex_test
 
 import (
 	"context"
-	"reflect"
+	"maps"
 	"testing"
 	"time"
 
@@ -111,12 +111,21 @@ func TestRuntimeWorldPreorder(t *testing.T) {
 
 func TestRuntimeWorldObservation(t *testing.T) {
 	world := urex.RuntimeWorld{
+		Step:      7,
 		OpenConns: map[urex.Conn]struct{}{3: {}},
 		Started:   true,
 	}
 	view := urex.ObserveRuntimeWorld(world, "value")
-	if !reflect.DeepEqual(view.Ask(), world) || view.Extract() != "value" {
+	got := view.Ask()
+	if got.Step != world.Step || !maps.Equal(got.OpenConns, world.OpenConns) ||
+		!got.Started || got.Stopping || got.Stopped || got.ServiceObligations != 0 || view.Extract() != "value" {
 		t.Fatal("runtime world view should preserve world and value")
+	}
+	if got.ClosingConns != nil || got.ReadingConns != nil || got.PendingConns != nil ||
+		got.PendingSubmit != nil || got.PendingRecv != nil || got.SendConns != nil ||
+		got.ConnHasReadBuffer != nil || got.Listeners != nil || got.PendingAccept != nil ||
+		got.Routes != nil || got.Timers != nil || got.PendingTimerReads != nil {
+		t.Fatal("runtime world view populated an absent set")
 	}
 
 	indexed := urex.ObserveIndexedRuntimeWorld(world, 2, 5)
