@@ -199,6 +199,18 @@ func TestDatagramOutputGenerationExhaustion(t *testing.T) {
 	}
 }
 
+func bindDatagramLoopback(t *testing.T, p *Datagrams) {
+	t.Helper()
+	s, err := sock.ListenUDP4(&sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.BindFD(int32(s.FD().Raw())); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+}
+
 func TestDatagramRetirementOrder(t *testing.T) {
 	mux := new(ServeMux)
 	var hosts [5]*Datagrams
@@ -222,14 +234,7 @@ func TestDatagramRetirementOrder(t *testing.T) {
 		hosts[i] = p
 	}
 	rt = newInternalTestRuntime(t, mux)
-	s, err := sock.ListenUDP4(&sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := hosts[2].BindFD(int32(s.FD().Raw())); err != nil {
-		_ = s.Close()
-		t.Fatal(err)
-	}
+	bindDatagramLoopback(t, hosts[2])
 	if _, err := hosts[2].WaitWritable(PacketWaitStorage); err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +254,40 @@ func TestDatagramRetirementOrder(t *testing.T) {
 	mux.Handle(hosts[2].Middleware()(NoopHandler{}))
 	if hosts[2].runtime != rt || !slices.Equal(rt.datagrams, want) {
 		t.Fatal("late registration changed a retired host's binding or schedule")
+	}
+}
+
+func TestDatagramRetirementPreservesReceiveProgress(t *testing.T) {
+	mux := new(ServeMux)
+	var hosts [2]*Datagrams
+	for i := range hosts {
+		p, err := NewDatagrams(DatagramOptions{Receives: 1, Records: 1, MaxPacket: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux.Handle(p.Middleware()(NoopHandler{}))
+		hosts[i] = p
+	}
+	rt := newInternalTestRuntime(t, mux)
+	first, live := hosts[0], hosts[1]
+	bindDatagramLoopback(t, live)
+	first.Close()
+	if err := rt.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first host has no socket to close. Only posting the receive advances this poll.
+	if err := rt.Poll(); err != nil {
+		t.Fatalf("first receive: %v", err)
+	}
+	if !first.Retired() || len(rt.datagrams) != 1 || rt.datagrams[0] != live || live.rxToken == 0 {
+		t.Fatalf("retired %v, hosts %v, receive token %d", first.Retired(), rt.datagrams, live.rxToken)
+	}
+	if err := rt.Poll(); err != ErrWouldBlock {
+		t.Fatalf("poll with receive pending: got %v, want ErrWouldBlock", err)
+	}
+	if err := rt.Shutdown(); err != nil {
+		t.Fatal(err)
 	}
 }
 
