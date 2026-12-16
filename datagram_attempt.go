@@ -171,12 +171,14 @@ type PacketWait struct {
 }
 
 // WaitWritable registers one owner notification for an attempt-mode host.
-// OnWritable must be configured. Registration precedes the capacity recheck in
-// the next Runtime poll, so a producer may park even if capacity already returned.
-// The callback consumes the wait and receives nil when ready, ErrClosed on host
-// closure, or a readiness failure. Readiness is advisory, not a reservation.
-// A second pending registration returns ErrWouldBlock. Callbacks may Wake a
-// Driver; blocked producers should not keep DriverState.Ready set.
+// OnWritable must be configured. WaitWritable returns before OnWritable runs.
+// The runtime rechecks capacity when it next services the host. A wait
+// registered in OnPacket can fire later in the same [Runtime.Poll].
+//
+// The host consumes the wait before calling OnWritable with nil when ready,
+// [ErrClosed] on host closure, or a readiness error. Readiness reserves no
+// capacity. A second registration while a wait is pending returns [ErrWouldBlock].
+// OnWritable can call [Driver.Wake]. Keep DriverState.Ready clear while blocked.
 func (p *Datagrams) WaitWritable(kind PacketWaitKind) (PacketWait, error) {
 	if !p.options.Attempts || p.options.OnWritable == nil || kind < PacketWaitStorage || kind > PacketWaitSubmit {
 		return PacketWait{}, ErrInvalidParam

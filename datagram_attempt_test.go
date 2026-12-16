@@ -242,6 +242,50 @@ func TestPacketWaitCapacityGenerationAndClose(t *testing.T) {
 	}
 }
 
+func TestPacketWaitPollOrder(t *testing.T) {
+	var host *urex.Datagrams
+	var wait urex.PacketWait
+	arm := func() {
+		t.Helper()
+		var err error
+		wait, err = host.WaitWritable(urex.PacketWaitStorage)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	received := false
+	wakes := 0
+	rt, p, peer, dest := packetFixture(t, "udp4", urex.DatagramOptions{
+		Attempts: true, Records: 1,
+		OnPacket: func(urex.PacketView) {
+			arm()
+			received = true
+		},
+		OnWritable: func(w urex.PacketWait, err error) {
+			if !received || w != wait || err != nil {
+				t.Fatalf("received=%v matching wait=%v err=%v", received, w == wait, err)
+			}
+			wakes++
+			if wakes == 1 {
+				arm()
+			}
+		},
+	})
+	host = p
+	if _, err := peer.WriteToUDP([]byte{1}, dest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Storage is available throughout. Stop at the poll that delivered the packet.
+	pollLifetimeUntil(t, rt, func() bool { return received })
+	if wakes != 1 {
+		t.Fatalf("receive poll delivered %d wakes, want 1", wakes)
+	}
+	if err := rt.Poll(); err != nil || wakes != 2 {
+		t.Fatalf("poll after rearming: wakes=%d err=%v", wakes, err)
+	}
+}
+
 func TestPacketWaitRequestCapacityWithoutInput(t *testing.T) {
 	wakes := 0
 	steps := 0
