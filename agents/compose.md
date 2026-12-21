@@ -14,6 +14,8 @@ Select an [execution surface](surfaces/INDEX.md) first. Add a protocol, computat
 
 Evaluate a changing guard when its protected action runs. After disposing of a suspension, the owner still services any accepted I/O. `sess.Send` and `sess.Recv` exchange values between endpoints. The protocol must map them to socket bytes. Started on accept, `EffHandler` and `EffMiddleware` interpret send, receive, close, and `ThrowProtocol` on the ambient connection. Dial and accept require acquisition authority.
 
+In the [guarded TCP reply](../examples/guarded-runtime/README.md#follow-one-reply), `tempo.Both` combines the request length and input EOF. Two local `sess` roles compute the answer once. A `kont` suspension keeps the write pending while `ByteStream.Borrow` reports `iox.ErrWouldBlock`. Each attempt uses a fresh `cove` check before `takt.AdvanceSuspension` dispatches the write. A successful `TrySend` gives the owner a receipt to observe and return. [Retry a write](skills/retry-a-write.md)
+
 The [native workflow emitter](../examples/workflow/README.md) accepts a finite set of Inbox and Framed operations. Arbitrary `kont` closures and `sess` protocols require their own interpreters. The generated program counter selects the cleanup call because all paths reaching an instruction agree on which kind of handle the frame owns. `Step` checks eligibility before ordinary work and continues mandatory cleanup after eligibility ends. A receipt return still checks current provider readiness. [Workflow contract](../spec/workflow.md)
 
 In the [room exchange](../examples/match/protocol_test.go), a code or a path suffices. Aliases share an action's middleware instance. Check the [wire vocabulary](../examples/match/codec.go) before entering the chain. An extra table alias can otherwise spend an allowance. The [TCP binding](../examples/lobbytcp/server.go) checks the live grant as a `cove` requirement after validation and exact lookup, before coalescing even an identical retry.
@@ -21,8 +23,6 @@ In the [room exchange](../examples/match/protocol_test.go), a code or a path suf
 On a hit, submit the command once outside that chain. The two `sess` endpoints exchange it and its decision through `kont` expressions. `tempo.Both` lets each player recognize its own reply. The [origin](../lobby/bridge/origin.go) coalesces identical pending requests and the lobby replays a settled decision by session, sequence and command.
 
 Install [placement middleware](../examples/match/README.md#choosing-a-room) once per lobby owner. `Require` filters rooms and `Prefer` adds costs. Bind one fixed operation with `RequireOp` or `PreferOp`. Use `RequireEffects` or `PreferEffects` for a program that can ask further questions. Each match resumes once under the remaining clauses. Keep queries pure, bounded and free of loans or session obligations. They can be skipped or discarded. Forward each committed `Change` once, including retirement, so `History` sees the same roster as the owner. A replay skips the policy.
-
-If a local write must wait, keep the reply. In the [guarded TCP example](../examples/guarded-runtime/reply.go), `kont` holds the write. Before each offer, the owner checks the current endpoint grant with `cove`. If it passes, `takt.AdvanceSuspension` dispatches the write. A refused borrow leaves the operation pending on `iox.ErrWouldBlock`. When `ByteStream.TrySend` accepts the sealed record, the owner tracks completion on the returned receipt.
 
 ## Ordered Middleware
 

@@ -1,17 +1,19 @@
 # Room visibility
 
-One owner installs each change at a new revision. The actor list stays fixed. A seat change can reveal an actor without moving it. An update can move an actor and hide it at the same instant.
+A player can come into view as soon as they join a room, even if nobody moves. This example combines room membership, position and each actor’s value at one revision. An update can move an actor and hide it at the same instant. [Follow two stationary players](../../../examples/testdata/roomview/README.md)
+
+One owner manages the world, its views and their permissions. The actor list stays fixed. Each change gets a new revision.
 
 1. Construct the world with distinct actor keys. Check `CanSeat` on the admission turn. Record only effective joins and departures. Reserve one revision per live seat for departure.
-2. Attach one view per live observer. Use a new membership identity for every admission. Provisioning allocates. Retry a blocked watch through `Step` without changing the seat.
+2. Attach one view per live observer. Use a fresh membership identity for each admission. Setup allocates storage. If a watch has to wait, retry it through `Step` with the same seat.
 3. Authorize each disclosure. A permit must remain valid through the callback and immediate application. Deny named removals or anonymous resets separately when necessary.
-4. Keep the pointer returned by `Attach`. Compare `Position` only within that view. Finish reading borrowed values before stepping again. On departure, close the returned view until cancellation completes. Close the world after all seats and views have retired.
+4. Keep the pointer returned by `Attach`. Compare `Position` only within that view. Finish reading borrowed values before the next step. When a player leaves, keep calling `Close` on the view until cancellation completes. Close the world once all seats and views have retired.
 
 ## Retiring a view
 
 A player can leave and rejoin before the old view finishes closing. `Leave` ends access immediately and returns the player’s current view, if any. A terminal error from `Step` also ends access, while the player keeps the seat. In either case, call `Close` on the original pointer until it succeeds. Closing an older view leaves its replacement alone.
 
-Each actor can have one live view. Every outstanding view holds a slot, even before its first `Step`. With two slots, a retired view and its live replacement fill the world’s view capacity. Another player can take a seat, but `Attach` returns `iox.ErrWouldBlock` until a slot is returned. A duplicate attachment for a live view returns `interest.ErrInvalid` even at capacity. World shutdown waits for all seats and views. [Retirement tests](retirement_test.go)
+Each actor can have one live view. Every outstanding view holds a slot, even before its first `Step`. With two slots, a retired view and its live replacement fill the world’s view capacity. Another player can take a seat, but `Attach` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) until a slot is returned. A duplicate attachment for a live view returns `interest.ErrInvalid` even at capacity. World shutdown waits for all seats and views. [Retirement tests](retirement_test.go)
 
 The actor records its live slot, so departure never scans the other views. Provisioning a view and clearing its private image still depend on the actor count. [Seat turnover benchmark](benchmark_test.go)
 
@@ -35,6 +37,6 @@ Suppose a teammate moves into range and back out while you are catching up. If t
 
 If a player leaves and rejoins while a removal waits, the next attempt still asks for permission to remove the old observation. The sender supplies the observation number. Only the changed actor can leave a fixed view, so the view saves just that actor’s previous membership and value version until the sender releases the revision.
 
-With history depth `H`, a view exactly `H` revisions behind can still read its next change. A larger gap requires a reset and a fresh baseline. A slow watch can also fill the separate Locus history. If a move returns `iox.ErrWouldBlock`, service the watches and retry. The refused move consumes no revision.
+With history depth `H`, a view exactly `H` revisions behind can still read its next change. A larger gap requires a reset and a fresh baseline. A slow watch can also fill the separate Locus history. If a move returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), service the watches and retry. The refused move consumes no revision.
 
 For `N` actors and `V` view slots, the head and private images take `N(V + 1)` seats and as many values. A ring of `H` changes lets a reader advance from its private image. To reconstruct the retained images from the head, only value updates among the newest `H − 1` changes need a saved payload. That gives a total of `N(V + 1) + H − 1` value slots of up to `Payload` bytes each. Locus, sender and receiver storage are separate. [History tests](history_test.go)

@@ -1,12 +1,18 @@
 # A room with stationary players
 
-[The owner](direct_test.go) observes actual membership changes between commands. It can settle a request immediately while another observer waits. Players A and B overlap in space from the start. A sees B enter when B joins, lose visibility on departure and acquire a new observation on reentry.
+Players A and B are already within sight of each other. When B joins A’s room, B appears in A’s view. Leaving the room removes B from that view. Rejoining gives B a new observation number. Neither player has moved. [Stationary players test](direct_test.go)
+
+The [lobby owner](../../lobbytcp/README.md) can decide the next request while a player’s view is still catching up. These tests compare the membership changes with the [scene](../../../interest/examples/scene/README.md) each player eventually sees.
+
+## Catching up after a membership change
 
 In `TestRetainedReplayWindow`, A misses two changes that both fit in history. If B joined and left, the first missed checkpoint would show a seat that has already expired. A resets. If B left and rejoined, A can remove the seat it already saw, then observe B’s new seat in the same view generation.
 
 In `TestDeparturePermissionAfterRejoin`, B rejoins while A waits for permission to name the departure. The retry identifies B’s old seat. When permission is denied, A receives an anonymous reset and a fresh view of the room.
 
-The root and interest modules can be released independently. This integration test intentionally lives under `testdata` so standalone module consumers need no checkout overrides. Select it explicitly from the repository root on a supported Linux host.
+## Run the integration tests
+
+The root and `interest` modules can be released independently. The integration tests live under `testdata` so that callers can use either module without local replacements. From the repository root, create a temporary Go workspace for both modules and select the tests explicitly.
 
 ```sh
 work=$(mktemp -d)
@@ -15,6 +21,8 @@ GOWORK="$work/go.work" go test -mod=readonly -timeout 120s ./examples/testdata/r
 GOWORK="$work/go.work" go test -mod=readonly -race -timeout 120s ./examples/testdata/roomview
 GOWORK="$work/go.work" go test -mod=readonly -run '^$' -bench RoomRoundTrip -benchmem -timeout 120s ./examples/testdata/roomview
 ```
+
+## Compare the direct and TCP paths
 
 The [loopback tests](native_test.go) assign one player to each of two listeners. Both loops send commands to a single room owner. In `TestTwoLoops`, A joins, then the owner closes the room to new players. B gets the same refusal when retrying under the other spelling after the room reopens. A fresh request lets B join.
 
@@ -26,4 +34,4 @@ In `TestRoomRoundTrip` and the benchmark, A stays in the room. B asks to join, u
 
 The direct case calls the lobby owner with a typed request. The owner returns the decision directly, so the decision and reply share a timestamp. The TCP cases also include the client, encoding, code dispatch, permission checks, cross-loop handoff and polling delays. Each interval starts at issue and ends at owner return, reply read or convergence of the local views. The owner services views after the reply. Checking the resulting publication counts toward total time per operation and throughput, outside the three sampled intervals. Percentiles cover the last 4,096 turns or the entire sample if shorter.
 
-Setup includes both claims. The first player joins before a 100 ms idle interval that measures CPU time for the whole process. On an idle poll each TCP loop uses `iox.Backoff` with a 20 µs base and a 100 µs cap before jitter. Progress resets the delay. The delayed TCP case pauses the owner for at least 200 µs after each timed client write and reports the actual pause. For two actors, two views and three retained revisions, the scene reserves eight rows with one payload byte each. [Scene storage](../../../interest/examples/scene/README.md)
+Setup includes both claims. The first player joins before a 100 ms idle interval that measures CPU time for the whole process. On an idle poll each TCP loop uses [`iox.Backoff`](https://code.hybscloud.com/iox) with a 20 µs base and a 100 µs cap before jitter. Progress resets the delay. The delayed TCP case pauses the owner for at least 200 µs after each timed client write and reports the actual pause. For two actors, two views and three retained revisions, the scene reserves eight rows with one payload byte each. [Scene storage](../../../interest/examples/scene/README.md)

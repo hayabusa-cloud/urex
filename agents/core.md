@@ -20,9 +20,9 @@ Keep admission, progress, completion and release separate. Interpret errors unde
 | Runtime.Send returns nil | Copied send accepted; completion is asynchronous. |
 | Runtime.Send returns `iox.ErrWouldBlock` under submission pressure | Copy accepted. Drive Runtime. Never replay the logical send. |
 | Runtime.Send returns `ErrSendQueueFull` | Rejected before copying. A payload within the byte limit can be retried after HandleWritten. A larger payload can never fit. |
-| `Framed.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. Retry the borrow when capacity permits. |
-| `Framed.TrySend` succeeds | The runtime owns the record and retries kernel submission as needed. Return the receipt once `Done` and `Released` are both true. |
-| `Framed.TrySend` returns an error | A valid sealed record stays with the caller. On `ErrNotConnected`, retry after the outbound connection opens or return the record. |
+| `Framed.Borrow` or `ByteStream.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. [Retry the borrow](skills/retry-a-write.md) when capacity permits. |
+| `Framed.TrySend` or `ByteStream.TrySend` succeeds | The runtime owns the record and retries kernel submission as needed. Return the receipt once `Done` and `Released` are both true. |
+| `Framed.TrySend` or `ByteStream.TrySend` returns an error | A valid sealed record stays with the caller. On `ErrNotConnected`, retry after the outbound connection opens or return the record. |
 | Inbox.Take returns a Message | Queue position freed; Message ownership and backing remain until Return. |
 | One-shot completion carries `iox.ErrWouldBlock` | The attempt ended. A direct caller can resubmit, and `takt.Loop` retries its suspension. Use the token returned by the new submission. |
 | Stream event has `More == true` | Route remains live independently of `HasValue` and `EventErr`. |

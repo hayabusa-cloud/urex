@@ -1,13 +1,26 @@
 # Echo one chunk, then close
 
-This handler echoes one TCP chunk and then closes the connection. Closing is the last operation in the program, so a partial socket write can finish before the handler closes the descriptor. Use this as the body of the per-connection function passed to `NewEffHandler`.
+This server echoes the first group of bytes it reads from each client and then closes that connection. The server keeps listening for new clients.
+
+Start with the [TCP echo program](../echo/README.md#run-the-server). In `main.go`, import [`"code.hybscloud.com/kont"`](https://code.hybscloud.com/kont) and replace the body of `serve`.
 
 ```go
-return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
-	return urex.SendThen(conn, data, urex.PerformClose(conn))
+echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.SendThen(conn, data, urex.PerformClose(conn))
+	})
 })
+return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
 ```
 
-`RecvBind` supplies the received bytes. On a successful exchange, `SendThen` waits for its own local write to finish before `PerformClose` runs. With this handler installed in the TCP server, send a short request and keep the client open. The server sends back the first chunk it read, then the client sees EOF. [Handler construction](main.go) · [Complete TCP server](../echo/README.md#run-the-server)
+Start the server with `go run .`. In a second terminal, use OpenBSD netcat to send one byte.
+
+```sh
+printf 'x' | nc 127.0.0.1 9000 | wc -c
+```
+
+`printf` sends a single byte, `x`, without a newline. The server echoes it and closes the connection. When the reply ends, `wc -c` prints the number of bytes it received, `1`. Run the command again to see that the server still accepts new connections. Press Ctrl+C in the server terminal when you finish.
+
+`RecvBind` passes the incoming bytes to the function. `SendThen` waits for the local write to finish before `PerformClose` runs, even if the socket writes only part of the data at first. [Handler construction](main.go)
 
 A TCP read can end partway through a message. If the exchange should echo one whole line before closing, put line framing ahead of the handler. [Newline-delimited input](../framed-stream/README.md)

@@ -1,8 +1,16 @@
 # urex examples
 
-Start with the TCP echo server. Send it a line and read the same bytes back. To give those bytes meaning, change one function so the server recognizes lines and replies in uppercase. To use length prefixes instead, run the framed peers and send an empty message over the wire. [Run the echo server](echo/README.md#run-the-server) · [Reply to a line](request-reply/README.md) · [Exchange framed messages](native-framed/README.md)
+To try `urex` for the first time, start with the [TCP echo server](echo/README.md#run-the-server). Copy the complete program into your own Go module. You’ll use two terminals on one machine. Run the server in one and type into the client in the other.
 
-Run the bundled examples from the repository root on supported Linux. [Build requirements](../README.md#installation)
+| Try this in order | What to do | What to look for |
+|---|---|---|
+| [Echo bytes](echo/README.md#run-the-server) | Type `hello` and press Enter. | The client receives `hello`. |
+| [Count lines](../docs/middleware/README.md#count-and-echo-lines) | Send `hello`, a blank line and `bye`. Stop the server with Ctrl+C. | The server prints `lines=3`. |
+| [Reply in uppercase](request-reply/README.md) | Send `hello` and `bye` on the same connection. | The client receives `HELLO` and `BYE` in order. |
+
+Each step keeps the same `main` function. Change the imports and the body of `serve` as shown in each guide.
+
+If you already have a checkout, try the [framed TCP peers](native-framed/README.md) directly from the repository root on [supported Linux](../README.md#installation). They exchange an empty message and a 16 KiB payload in each direction.
 
 ## Run a server or drive a loop
 
@@ -10,12 +18,12 @@ Run the bundled examples from the repository root on supported Linux. [Build req
 |---|---|
 | [Framed TCP messages](native-framed/README.md) | Run both peers, observe message boundaries and see when one output record can be reused. |
 | [A guarded TCP reply](guarded-runtime/README.md) | Send a two-byte request, half-close the connection and read the response. |
-| [Automatic runtime lifecycle](echo/README.md) | Run the complete echo server. A smaller example shows how a context deadline stops an idle loop. |
-| [Manual runtime lifecycle](discard/README.md) | Start the runtime, poll once and stop it from your own loop. |
+| [TCP echo server](echo/README.md) | Run the complete program in your module. The separate `go run ./examples/echo` command shows how a deadline stops an idle runtime. |
+| [Manual polling](discard/README.md) | Start the runtime, poll once and stop it from your own loop. |
 
 ## Build a handler
 
-These examples construct handlers you can pass to `ListenAndServe`. The [TCP echo server](../README.md#a-tcp-echo-server) shows where to plug one in.
+These examples show how to build a handler for `ListenAndServe`. The [echo program](echo/README.md#run-the-server) supplies the listener and shutdown logic.
 
 | Example | What the handler does |
 |---|---|
@@ -24,9 +32,9 @@ These examples construct handlers you can pass to `ListenAndServe`. The [TCP ech
 | [One exchange, then close](effect-protocol/README.md) | Express a receive, send and close in order. |
 | [Newline-delimited input](framed-stream/README.md) | Deliver complete lines even when reads divide a line. |
 | [Ordered middleware](middleware-chain/README.md) | Filter empty data events before another handler sees them. |
-| [Local session echo](session-workflow/README.md) | Exchange Go values with a `sess` peer for a connection. |
+| [Local session echo](session-workflow/README.md) | Exchange Go values with a [sess](https://code.hybscloud.com/sess) peer for a connection. |
 
-[Follow one reply](guarded-runtime/README.md#follow-one-reply) from a two-byte TCP request to a local session exchange and a socket write. If the write has to wait, the server keeps the reply and rechecks permission before trying again.
+The [guarded server](guarded-runtime/README.md#follow-one-reply) connects a local session to a TCP socket. Try the [sensor lookup](../README.md#run-the-lookup-service) to see how a reply can keep its original value while the server checks permission again on each send attempt.
 
 ## Admit a player to a room
 
@@ -43,7 +51,7 @@ Run the movement examples and the room tests in memory.
 GOWORK=off go test -v -timeout 120s -run '^(Example|ExampleRoutes_Action|TestSingleNameReplay|TestLostReply)$' ./dispatch ./examples/match
 ```
 
-[Show the room to its players](../interest/examples/scene/README.md) with Locus. Two players can stand still and become visible to each other when they join the same room. [Compare the checkpoints](testdata/roomview/README.md) for direct calls and requests from [two TCP loops](lobbytcp/README.md).
+Two players can stand still and become visible to each other when they join the same room. Follow the change from [room membership to a visible scene](../interest/examples/scene/README.md), then [compare the checkpoints](testdata/roomview/README.md) produced by direct calls and by [two TCP loops](lobbytcp/README.md).
 
 ## Follow one operation through completion
 

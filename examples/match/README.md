@@ -45,7 +45,7 @@ Install cheap preferences first. Suppose the best room costs 10 and another room
 
 If the policy asks one fixed question, use `RequireOp` or `PreferOp`. In the [latency example](../../lobby/example_test.go), `PreferOp` selects the first handler for `latency` at setup. Each time a room needs a price, that handler reads the room's round-trip time in microseconds from an application snapshot. Keep the snapshot stable during a decision.
 
-Use `RequireEffects` or `PreferEffects` when the operation varies or one reply determines the next question. In the [invitation example](../../lobby/example_test.go), a `kont.Expr[bool]` asks how many players are seated, then asks for an invitation only if someone is already seated. `History` answers from a `tempo` residual local to this lobby. `Handle` receives a `cove.View` pairing the candidate with the invitation query. If your application already builds a `kont.Eff[bool]`, call `kont.Reify` inside the check to capture a fresh continuation for each candidate.
+Use `RequireEffects` or `PreferEffects` when the operation varies or one reply determines the next question. In the [invitation example](../../lobby/example_test.go), a [`kont.Expr[bool]`](https://code.hybscloud.com/kont) asks how many players are seated, then asks for an invitation only if someone is already seated. `History` answers from a [tempo](https://code.hybscloud.com/tempo) residual local to this lobby. `Handle` receives a [`cove.View`](https://code.hybscloud.com/cove) pairing the candidate with the invitation query. If your application already builds a [`kont.Eff[bool]`](https://code.hybscloud.com/kont), call [`kont.Reify`](https://code.hybscloud.com/kont) inside the check to capture a fresh continuation for each candidate.
 
 An unanswered requirement denies the candidate. An unanswered preference contributes `math.MaxUint64`, so a room can still win when all prices are unknown.
 
@@ -59,7 +59,7 @@ GOWORK=off go test -timeout 120s ./lobby -run '^(Example(Policy|RequireEffects|P
 
 ## Retry under another name
 
-Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a `cove` requirement. The [TCP example](../lobbytcp/server.go) passes the session and looks up permission only after the message and its exact name are valid.
+Claim a fresh session for each authenticated player. With `New`, pass the session and its current grant to `Decode` on every attempt. If checking the grant requires a callback, use `NewGuarded` with a [cove](https://code.hybscloud.com/cove) requirement. The [TCP example](../lobbytcp/server.go) passes the session and looks up permission only after the message and its exact name are valid.
 
 Pass the request to `Lobby.Decide` only on `dispatch.Hit`. If a local write has to wait, keep the decision for delivery. A new attempt from the client goes through `Decode` again. Once authorized, an exact repeat of the last request in the same live session returns the saved decision and an empty `lobby.Change`.
 
@@ -82,7 +82,7 @@ Keep one request pending per session. For each decoded reply, update the client 
 
 The reply omits the operation. `Step` checks the session and sequence, then uses the pending request to interpret the result. A successful `Join` must name the exact room incarnation. A successful `Fill` can name any room in the requested pool.
 
-In the test, `sess.RunExpr` returns the decision to the client and the roster change to the owner. `tempo.Both` tracks the two pending requests. Delivering player 7’s reply leaves player 8 waiting, even though both used sequence 1.
+In the test, [`sess.RunExpr`](https://code.hybscloud.com/sess) returns the decision to the client and the roster change to the owner. [`tempo.Both`](https://code.hybscloud.com/tempo) tracks the two pending requests. Delivering player 7’s reply leaves player 8 waiting, even though both used sequence 1.
 
 ## Wire format
 
@@ -185,6 +185,6 @@ Each [cycle](../../lobby/benchmark_test.go) fills one seat, replays the request 
 
 - `Decision` starts with eight empty rooms of four seats.
 - `LastGrant` leaves seat 15 free in each of 64 rooms. Occupancy ties, so the first 63 rooms refuse before the last one admits the player.
-- `Policy` checks 64 prospective rooms. Only the first and last need the second price. The last wins. Compare plain functions (`direct`), prepared `kont` expressions (`effect`) and the same operations bound at setup (`bound`). The `ms` prices of 2 and 1 represent the same delays as `us` prices of 2,000 and 1,000. Passing large integers through `kont.Resumed` can allocate. Binding keeps the reply typed. Compare `B/op` and `allocs/op` as well as time.
+- `Policy` checks 64 prospective rooms. Only the first and last need the second price. The last wins. Compare plain functions (`direct`), prepared [kont](https://code.hybscloud.com/kont) expressions (`effect`) and the same operations bound at setup (`bound`). The `ms` prices of 2 and 1 represent the same delays as `us` prices of 2,000 and 1,000. Passing large integers through [`kont.Resumed`](https://code.hybscloud.com/kont) can allocate. Binding keeps the reply typed. Compare `B/op` and `allocs/op` as well as time.
 - `PreferredRoom` gives each of 1, 64 or 4,096 rooms three seats. The last room has two occupants and all others have one. Only the last room admits this player. It comes first in [preference order](../../proofs/README.md#room-decisions), so one eligibility check suffices. Filling and leaving also remove and reinsert the winner in the index.
 - `LastSeat` keeps only the highest seat free in a single room. At 32 seats the [seat index](../../proofs/README.md#room-decisions) reads one word to find it. At 1,024, 32,768 and 32,769 seats it reads two. In the two largest rooms, lower seats can be a level deeper.

@@ -1,8 +1,14 @@
 # One lobby across two loops
 
-Construct the bridge over a fresh lobby with your [room selection policy](../match/README.md#choosing-a-room). Give each loop a `Server` with exclusive use of one `bridge.Origin`. The lobby owner calls `Step` until idle, waits on `Ready` and repeats. Drive each server's `Start` and `Poll` on its own goroutine. During idle periods retry within 200 µs. A local driver rechecks blocked output and remote returns even when no packet arrives.
+Two TCP servers can place players in the same room even when they run on separate event loops. Each server sends requests through its own `bridge.Origin`. One lobby owner makes the placement decisions and sends them back to the originating loops. [Follow two clients](../testdata/roomview/README.md)
+
+## Set up the loops
+
+Create a bridge over a fresh lobby with your [room selection policy](../match/README.md#choosing-a-room). Give each loop a `Server` with exclusive use of its origin. The lobby owner calls `Step` until idle, waits on `Ready` and repeats. Call each server’s `Start` and `Poll` on its own goroutine. During idle periods, poll again within 200 µs so the local driver can check blocked output and replies from the lobby even when no new data arrives.
 
 In [bridge.New](../../lobby/bridge/owner.go), choose `slots` for concurrent sessions and `depth` for outstanding claims and commands per loop. A reply waiting for output still uses one credit. Retirement has its own reservation even when all credits are busy.
+
+### Ticket order and slot reuse
 
 Both loops read the same [ticket order](../../lobby/bridge/order.go). A claim or command names its exchange. Retirement names the session slot directly, so the exchange can serve another session while retirement waits. The ring holds `depth + slots` tickets. Each takes one byte through 256 positions, two through 65,536 and at most five.
 
@@ -10,9 +16,13 @@ An origin uses the same [selection rule](../../lobby/internal/vacancy/tree.go) a
 
 [BenchmarkClaim](../../lobby/bridge/benchmark_test.go) measures a grant through retirement acknowledgment with one slot free out of 1 or 4,097. Setup and network I/O are excluded.
 
+## Deliver a reply
+
 Each driver step calls `Origin.StepReady` to read at most one return and offer at most one reply. If a connection's send queue is full, its reply waits. A write notification calls `Origin.Wake` for that session alone. The reply joins behind those already due a turn. Repeated notifications preserve its place.
 
 If a notification never comes, a 200 µs timer gives all waiting replies another turn. Traffic on another connection cannot postpone an armed deadline. If every queue stays full and no new work arrives, the next interval starts after the last refusal. Even a slow offer leaves the full interval for the queue to drain. [BenchmarkWake](../../lobby/bridge/wake_test.go) compares waking one session with rechecking every reply.
+
+## Authorize requests and retries
 
 The example assumes an authenticated, integrity-protected path. Supply the player from the connection binding and check a live grant on each request and output attempt. A raw TCP address alone cannot establish player identity.
 
@@ -27,6 +37,8 @@ A player can retry a seat request, receive the original grant and immediately le
 Each waiting command belongs to a different outstanding retry. The server therefore needs only `Origin.Depth()` waiting slots even when it serves many more players. Disconnecting a player frees the waiting slot immediately. The session itself stays reserved until the owner acknowledges retirement.
 
 Each [waiting slot](successor.go) uses 40 bytes. The last transferred decision fixes the next sequence number. A leave still needs the entire seat supplied by the client, even if the owner will refuse it. Since that seat must have a nonzero session generation, zero can identify the shorter commands. A separate operation code in those commands distinguishes `Fill` for pool zero from `Status`.
+
+## Shut down both loops
 
 Call `Seal` to close input on each loop. A successor already waiting behind a retry can still enter the bridge. Poll while `Pending` and within the grace interval. When `Pending` clears, an idle player can still hold a grant and a local copy can still be in flight.
 

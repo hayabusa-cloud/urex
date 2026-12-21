@@ -1,6 +1,6 @@
 # Compose handlers with middleware
 
-A TCP read can split a line or deliver several at once. Wrap a handler with a line decoder to give it one complete line per `HandleData` call.
+A TCP read can split a line or deliver several at once. A line decoder collects the bytes until it finds a newline. The handler behind it, called `next` here, then receives one `HandleData` call per complete line.
 
 ```go
 handler := urex.Apply(next, urex.MessageBoundaryMiddleware(urex.LineBoundary()))
@@ -10,28 +10,31 @@ Given `"he"` followed by `"llo\n"`, `next` receives `"hello\n"` once. It may use
 
 ## Count and echo lines
 
-Add `"fmt"` to the TCP server’s imports and replace its `serve` function with this one. The mux calls the counter first, then passes the same line to the echo handler. [TCP server and setup](../../examples/echo/README.md#run-the-server)
+Start with the [TCP echo program](../../examples/echo/README.md#run-the-server). Add `"fmt"` to the imports in `main.go` and replace the body of `serve` with the code below. The counter and the echo handler share a `ServeMux`. Each time `splitLines` delivers a complete line, the mux calls the counter first and the echo handler second.
 
 ```go
-func serve(ctx context.Context) error {
-	echo := urex.NewEchoHandler(nil)
-	var lines int
-	mux := new(urex.ServeMux)
-	mux.OnData(func(context.Context, urex.Conn, []byte) { lines++ })
-	mux.Handle(echo)
-	handler := urex.Apply(mux, urex.MessageBoundaryMiddleware(urex.LineBoundary()))
+echo := urex.NewEchoHandler(nil)
+var lines int
+mux := new(urex.ServeMux)
+mux.OnData(func(context.Context, urex.Conn, []byte) { lines++ })
+mux.Handle(echo)
+splitLines := urex.MessageBoundaryMiddleware(urex.LineBoundary())
+handler := urex.Apply(mux, splitLines)
 
-	err := urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", handler)
-	fmt.Printf("lines=%d\n", lines)
-	return err
-}
+err := urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", handler)
+fmt.Printf("lines=%d\n", lines)
+return err
 ```
 
-Start the server with `go run .` and connect with `nc 127.0.0.1 9000`. Send `hello`, a blank line, and `bye`, pressing Enter after each. Once all three echoes arrive, stop the server with Ctrl+C. It prints `lines=3`. To count only nonblank lines, put the filter after the decoder. [Filtering lines](../../examples/middleware-chain/README.md#filter-after-finding-the-line)
+Run `go run .` in the server terminal and `nc 127.0.0.1 9000` in the client terminal. Send `hello`, a blank line and `bye`, pressing Enter after each. A blank line contains one newline, so it counts too.
+
+Once all three echoes arrive, press Ctrl+C in the server terminal. `ListenAndServe` returns and the next line of Go code prints `lines=3`. If the client is still waiting for input, press Ctrl+C in its terminal too.
+
+To count only nonblank lines, put the filter after the decoder. [Filtering lines](../../examples/middleware-chain/README.md#filter-after-finding-the-line)
 
 ## Give a handler its own state
 
-A reusable counter needs only the `DataHandler` method. Register the value with `mux.HandleAny(counter)` or the method with `mux.OnData(counter.HandleData)`.
+To reuse the counter in other servers, give it a `HandleData` method. Add this type and method to `main.go` outside `serve`.
 
 ```go
 type lineCounter struct{ lines int }
@@ -41,7 +44,13 @@ func (c *lineCounter) HandleData(context.Context, urex.Conn, []byte) {
 }
 ```
 
-Replace the inline counter with `counter := new(lineCounter)` and register it before the echo handler. Read `counter.lines` after the loop returns. Embed `urex.NoopHandler` if the type also needs to satisfy the full `Handler` interface. [Handler interfaces](../../handler.go) · [Mux registration](../../serve_mux.go)
+In `serve`, make three changes.
+
+1. Replace `var lines int` with `counter := new(lineCounter)`.
+2. Replace the `mux.OnData` call with `mux.HandleAny(counter)` or `mux.OnData(counter.HandleData)`. Keep it before `mux.Handle(echo)`.
+3. Pass `counter.lines` to `fmt.Printf` in place of `lines`.
+
+Try the same three lines again. The output is still `lines=3`. The count now belongs to a value that you can pass to other code. Embed `urex.NoopHandler` if the type also needs to satisfy the full `Handler` interface. [Handler interfaces](../../handler.go) · [Mux registration](../../serve_mux.go)
 
 ## Matching the wire format
 

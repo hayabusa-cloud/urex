@@ -1,25 +1,31 @@
 # Protocol transports
 
-Choose the transport by what the peer sees on the wire. One runtime owner drives the socket, handles completions and runs callbacks. The application decides when a peer has acknowledged a message and whether the protocol permits a retry.
+Choose a transport by the unit your protocol exchanges. One goroutine owns the runtime, drives socket I/O and runs callbacks. Your protocol defines how peers acknowledge messages and when a retry is safe.
 
 | What the protocol needs | Use |
 |---|---|
-| A TCP byte stream with application-defined encoding | `ByteStream` delivers arbitrary fragments and adds no prefix on output. |
-| Length-delimited TCP messages | `Framed` delivers BinaryStream chunks or complete messages. [Native framed streams](native.md) |
-| One addressed packet per send or receive | `Datagrams` preserves UDP boundaries and reports path and ECN metadata. |
-| Bounded protocol work triggered by input, capacity or a deadline | Mount a `Driver` alongside the transport. |
+| A TCP stream with your own encoding | [`ByteStream`](#raw-streams) delivers byte ranges as they arrive and adds no prefix on output. |
+| Length-delimited TCP messages | [`Framed`](native.md) decodes `framer.BinaryStream` into chunks or complete messages. |
+| One addressed packet per send or receive | [`Datagrams`](#addressed-datagrams) preserves UDP boundaries and reports path and ECN metadata. |
+| Work triggered by input, available capacity or a deadline | Run a [`Driver`](#bounded-protocol-service) alongside the transport. |
 
-Keep the pointers returned by `NewDriver` and `NewDatagrams`. A driver wake targets one scheduled receiver, and each datagram host manages its own packet slots. Copying either struct breaks that identity. `NewRuntime` rejects a copied service with `ErrInvalidHandlerGraph`. A bound `ServeMux` panics with the same error before adding callbacks. [Service identity test](../mux_registration_test.go)
-
-Embedding `*urex.Driver` or `*urex.Datagrams` directly in a handler exposes that service to runtime binding. Use a named field such as `driver *urex.Driver` to hold a reference without registering it. If several handlers or middleware paths expose the same service, its first occurrence determines its place in the service order. A bound `ServeMux` can add handlers that share an existing service. [Driver registration test](../driver_test.go)
+For example, a TCP client can send a request, close its write side and keep reading. The [guarded server](../examples/guarded-runtime/README.md#follow-one-reply) uses the end of input to check the request length. The [framed peers](../examples/native-framed/README.md) use length prefixes to exchange several messages before closing.
 
 ## Raw streams
 
-Bind `RuntimeOptions.Stream` to a `ByteStream` and supply a policy with the same resident capacity; `Stream` and `Framed` are mutually exclusive. `OnData` and `OnReceipt` replace `HandleData` and `HandleWritten` while lifecycle handlers still run, `Runtime.Send` returns `ErrFramedOnly`, and the profile supports one listener and rejects application timers. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes read-only until `Return`. Reads may split or combine application messages.
+Create a `ByteStream` with `NewByteStream`, assign it to `RuntimeOptions.Stream` and supply a [policy](policy.md) with the same resident capacity. Choose either `Stream` or `Framed`. A raw stream supports one listener and no application timers.
 
-`OnOpen(endpoint, admission)` receives the actual connection once transport setup succeeds. It runs after the accept or connect handler returns, even if middleware suppressed downstream notification, and before input delivery. If the handler closes the connection, stops the runtime or the admission expires, activation is skipped. Initialize provisioned state or wake a driver here. Perform guarded protocol startup and sends in `Driver.Step`. Keep `OnOpen` free of runtime or policy calls and application callbacks. Receive retries do not repeat it. A finalizer may see a connection that never opened, and a handler that ends input during accept or connect can trigger `OnEnd` before `OnOpen`. [Guarded two-byte reply](../examples/guarded-runtime/README.md)
+`OnData` and `OnReceipt` take the place of `HandleData` and `HandleWritten`. The usual connection lifecycle handlers still run. Use the stream for output because `Runtime.Send` returns `ErrFramedOnly`.
 
-Use `Borrow`, `Commit` and `TrySend` for output. An empty record completes in FIFO order without writing a byte. A successful send transfers the record and returns a receipt. `End(Output)` drains accepted output before half-close, so the peer can continue sending. [Receipt ownership](native.md#output) · [Stream examples in the tests](../byte_stream_test.go)
+Each read may split a message or combine several. In `OnData`, parse `chunk.Bytes()` before returning or call `chunk.Retain()` during the callback. The returned `InputLoan` keeps those bytes valid and read-only until `Return`.
+
+For output, `Borrow` a buffer, fill it, call `Commit` and offer the record with `TrySend`. Success transfers the record to the runtime and gives you a receipt. An empty record completes in queue order without writing a byte. `End(endpoint, urex.Output)` drains accepted output before closing the write side. The peer can still send data. [Receipt ownership](native.md#output) · [Stream tests](../byte_stream_test.go)
+
+### Opening a stream
+
+`OnOpen(endpoint, admission)` identifies the connection after transport setup succeeds. It runs after the accept or connect handler returns and before input delivery, even if middleware suppressed the downstream notification. Use it to initialize state or wake a driver. Keep runtime calls, policy calls and application callbacks out of `OnOpen`. Start guarded work and send data in `Driver.Step`.
+
+The runtime skips activation if the handler closes the connection, requests a stop or lets the admission expire. Retrying a receive never repeats `OnOpen`. A finalizer can see a connection that never opened. If a handler ends input during accept or connect, `OnEnd` can run before `OnOpen`.
 
 ## Bounded protocol service
 
@@ -31,11 +37,15 @@ Create a `Driver` with `NewDriver` and mount its `Middleware()` before `NewRunti
 | `Deadline` | Run when this absolute local time comes due. A zero time clears the deadline. |
 | `Retired` | Stop calling this driver. Set this flag only after all obligations the driver owns have settled. |
 
-Call `Wake` on the runtime owner. Repeated wakes coalesce, and a wake issued inside a step survives that step's return. `Run` includes driver deadlines in its wait. Manual pollers must continue polling. Shutdown invokes the optional `Stop` callback once for a live driver, then runs stopping steps until retirement. A blocked stopping driver needs a wake or deadline to finish when the remaining work becomes runnable.
+Call `Wake` on the runtime goroutine. Repeated wakes coalesce, and a wake issued during a step survives its return. `Run` includes driver deadlines when deciding how long to wait. If you drive the loop yourself, keep calling `Poll`.
+
+Shutdown calls the optional `Stop` callback once for a live driver, then runs stopping steps until the driver retires. If a stopping driver has to wait, arrange a wake or deadline so it can finish.
 
 ## Addressed datagrams
 
-Create the host with `NewDatagrams`, mount its `Middleware()`, construct the runtime with `NewRuntime`, then call `BindFD` with a bound IPv4 or IPv6 UDP descriptor. Success transfers the descriptor to the host for its lifetime. On failure the caller still owns it, although socket options may have changed. Each host takes one socket. `OnPacket` receives packets directly.
+Create the host with `NewDatagrams`, install its `Middleware()`, then call `NewRuntime`. Pass a bound IPv4 or IPv6 UDP descriptor to `BindFD`. Each host takes one socket. Success transfers ownership of the descriptor to the host. On failure you still own it, although socket options may have changed.
+
+`OnPacket` delivers one datagram per callback, including empty packets. Read `view.Bytes()` for the payload and `view.Info().Peer` for the sender. Check [truncation and loan lifetimes](#input-and-host-retirement) before keeping the data. [Loopback exchange](../examples/README.md#observe-packet-boundaries)
 
 Each host owns one request context for receiving or waiting for readability. Both send modes can therefore receive while all ordinary request contexts are in use. A receive needs a free input slot and space in the shared submission queue. `DatagramOptions.Receives` sets the number of input slots.
 
@@ -69,3 +79,9 @@ When `WaitWritable` succeeds, mark the producer as waiting before returning cont
 Check `view.Info()` before parsing. `Truncated` signals discarded payload, and `ControlTruncated` signals lost ancillary data. On a wildcard bind, including `::ffff:0.0.0.0`, `LocalKnown` requires a complete packet-info message. `ECNKnown` also distinguishes a received zero marking from absent metadata. `LocalAddr()` preserves the numeric zone of a scoped IPv6 bind. Packet paths carry the interface index in `Interface`. An empty UDP payload is a valid datagram.
 
 Payload and control bytes are borrowed for `OnPacket`. Call `Retain` during that callback to hold both until `PacketLoan.Return`. Each callback can issue one loan. Holding every input slot pauses receiving. `Close` stops admission and requests cancellation. Keep polling or drive `Shutdown`, abort drafts and return sealed packets, receipts, attempts and input loans. `Retired()` requires socket closure, settlement of targets and cancellations, and all caller returns. [Packet lifecycle tests](../datagram_test.go)
+
+## Registering drivers and datagram hosts
+
+Keep the pointers returned by `NewDriver` and `NewDatagrams`. A driver wake targets one scheduled receiver, and each datagram host manages its own packet slots. Copying either struct breaks that identity. `NewRuntime` rejects a copied service with `ErrInvalidHandlerGraph`. A bound `ServeMux` panics with the same error before adding callbacks. [Service identity test](../mux_registration_test.go)
+
+Embedding `*urex.Driver` or `*urex.Datagrams` directly in a handler exposes that service to runtime binding. Use a named field such as `driver *urex.Driver` to hold a reference without registering it. If several handlers or middleware paths expose the same service, its first occurrence determines its place in the service order. A bound `ServeMux` can add handlers that share an existing service. [Driver registration test](../driver_test.go)

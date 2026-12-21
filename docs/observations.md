@@ -1,15 +1,19 @@
 # Owner observations
 
-Set `PolicyOptions.Observations` to the number of events the owner should retain between drains. With a zero capacity, `Policy.Stats()` still reports admitted and rejected connections, stops, retirements, expiries and current occupancy. Enabling the ring adds counters for target completions, cancel completions, released blocks and capacity pressure. Enable `ObservationClock` to include monotonic time elapsed since policy construction in each retained record.
+For a connection count, start with `policy.Stats()`. It reports admissions, rejections, stops, retirements, expirations and current occupancy even when event recording is off.
+
+To see why a stopped connection still occupies a slot, set `PolicyOptions.Observations` to the number of events to retain between drains. Match the stop and retirement by `Slot` and `Generation`. With `ObservationClock` enabled, the difference between their `Elapsed` values gives the time from stop to retirement. Each timestamp measures monotonic time since policy construction.
+
+Enabling the ring also adds counters for target completions, cancellation completions, released blocks and capacity pressure.
 
 | Observation | What happened |
 |---|---|
-| `AdmittedObservation` / `RejectedObservation` | Admission was published, refused or rolled back. A rejection before identity acquisition has `Slot == -1`. |
-| `StoppedObservation` / `RetiredObservation` | Stop revoked new ordinary work. Retirement freed the resident after host operations settled and outstanding resources were returned. |
+| `AdmittedObservation` / `RejectedObservation` | The policy admitted a connection, refused it or rolled back setup. A rejection before slot assignment has `Slot == -1`. |
+| `StoppedObservation` / `RetiredObservation` | Stop prevents new ordinary work. Retirement frees the slot once operations settle and callers return outstanding resources. |
 | `TargetObservation` / `CancelObservation` | The owner consumed a native connection target or cancellation completion. Listener and timer completions are outside these counts. |
 | `ReleaseObservation` | `Count` provider blocks became reusable. Returning a quota ticket is a separate operation. |
 | `ExpiredObservation` / `PressureObservation` | A deadline stopped an endpoint, or an attempt encountered capacity pressure. Retrying can count again. |
 
-Call `n := policy.DrainObservations(dst)` on the runtime owner. It removes the oldest records and copies them into `dst[:n]`. The records carry scalar values, including the endpoint slot and generation. If an exporter reads that slice asynchronously, wait until it finishes reading before reusing the storage.
+Call `n := policy.DrainObservations(dst)` on the goroutine that drives the runtime. It copies the oldest records into `dst[:n]` and frees their ring slots. An asynchronous exporter can read that slice while the runtime continues. Wait for the exporter to finish before reusing the slice.
 
 A full ring drops the incoming record and increments `Stats().Dropped`. Totals continue to count events and cleanup proceeds. After a drop, the drained records give an incomplete history. `Stats().Overflow` means a counter saturated. [Policy guide](policy.md) · [Measurement guide](performance.md)

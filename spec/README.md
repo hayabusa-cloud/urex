@@ -4,7 +4,7 @@ When can an owner reuse a buffer after cancelling a request? The kernel can comp
 
 ## Run the verifier
 
-From the `urex` root, set `TEMPO_SRC` to the absolute path of a compatible `tempo` checkout. The verifier uses its standalone model checker and proof library, the Go toolchain required by urex, and the Lean toolchain selected by the proof project. The CI workflow identifies a compatible revision. [Installation](../README.md#installation) · [Lean toolchain](../proofs/lean-toolchain) · [CI workflow](../.github/workflows/ci.yml)
+From the `urex` root, set `TEMPO_SRC` to the absolute path of a compatible [tempo](https://code.hybscloud.com/tempo) checkout. The verifier uses its standalone model checker and proof library, the Go toolchain required by urex, and the Lean toolchain selected by the proof project. The CI workflow identifies a compatible revision. [Installation](../README.md#installation) · [Lean toolchain](../proofs/lean-toolchain) · [CI workflow](../.github/workflows/ci.yml)
 
 ```sh
 output=$(mktemp -d)

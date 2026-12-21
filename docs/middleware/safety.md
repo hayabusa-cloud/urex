@@ -36,12 +36,12 @@ The handler checks the original connection again after a successful guard, befor
 
 ## Error outcomes
 
-For a nonempty raw `Runtime.Send`, the return value determines who owns the retry.
+For a nonempty TCP write, check the result of `Runtime.Send` before deciding whether to retry. The runtime can accept a copy even when the kernel submission has to wait.
 
 | Result | Caller action |
 |---|---|
-| `nil` or submission-pressure `ErrWouldBlock` | The runtime accepted a copy. Continue driving it. Sending the bytes again can duplicate the write. |
-| `ErrSendQueueFull` | The runtime refused the bytes before copying. Retry a payload that fits after `HandleWritten` and check the result. Split a payload larger than `MaxPendingSendBytes`. |
+| `nil` or `iox.ErrWouldBlock` | The runtime accepted a copy. Keep driving the loop. On submission pressure, `Poll` retries while the connection stays open. Resending the bytes can duplicate the write. |
+| `ErrSendQueueFull` | The runtime refused the bytes before copying. For a payload that fits, retry after `HandleWritten` on this connection and check the result. Split a payload larger than `MaxPendingSendBytes`. |
 | Terminal error | Handle the reported failure. A local write completion alone cannot establish peer delivery. |
 
-A handler retaining refused bytes from `HandleData` needs its own bounded copy. Native `Framed.TrySend` has a different transfer point. [Framed output](../native.md#output)
+If you plan to retry bytes borrowed from `HandleData`, save a bounded copy before returning from the callback. With `ByteStream` and `Framed`, a failed `TrySend` leaves the record with you. You can retry that record or release it. [Record ownership](../native.md#output) · [Retry a write](../../agents/skills/retry-a-write.md)
