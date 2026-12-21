@@ -16,7 +16,7 @@ In the example, `urex.Chain(nonEmpty, urex.MiddlewareIdentity)(urex.DiscardHandl
 
 ## Filter after finding the line
 
-Suppose the service should count and echo only nonblank lines. In the counting server, replace the line that constructs `handler` with the following. [Counting server](../../docs/middleware/README.md#count-and-echo-lines)
+Suppose the service should count and echo only nonblank lines. Start with the [counting server](../../docs/middleware/README.md#count-and-echo-lines). Keep `splitLines` and replace only the `handler :=` line with this code. The filter runs after the decoder, so an empty line consists of exactly one newline.
 
 ```go
 skipBlank := urex.DataMiddleware(func(next urex.Handler) func(context.Context, urex.Conn, []byte) {
@@ -27,8 +27,9 @@ skipBlank := urex.DataMiddleware(func(next urex.Handler) func(context.Context, u
 		next.HandleData(ctx, conn, line)
 	}
 })
-decode := urex.MessageBoundaryMiddleware(urex.LineBoundary())
-handler := urex.Apply(mux, decode, skipBlank)
+handler := urex.Apply(mux, splitLines, skipBlank)
 ```
 
-With input chunks `"ab"`, `"\n"`, `"\n"`, and `"c\n"`, the decoder produces three lines. The filter forwards `"ab\n"` and `"c\n"` to the mux, so the counter records two lines and the peer receives both. If you reverse the wrappers, the filter drops both isolated newlines before the decoder sees them. The mux then receives a single line, `"abc\n"`. The order changes the protocol the peer observes.
+Run the server again and send `ab`, a blank line and `c`. The client receives `ab` and `c`. Stop the server with Ctrl+C to see `lines=2`.
+
+The order of the two steps matters. Imagine the input arrives in four pieces, `"ab"`, `"\n"`, `"\n"` and `"c\n"`. With `splitLines` first, the filter sees three complete lines and drops the blank one. If you reverse the steps, the filter drops both isolated newlines before the decoder sees them. The two remaining pieces then form a single line, `"abc\n"`.

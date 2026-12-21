@@ -1,12 +1,16 @@
 # Native framed streams
 
-Use `Framed` for bounded TCP messages in the BinaryStream wire format. Bind it through `RuntimeOptions.Framed` with a `Policy[S]` of the same resident capacity. The runtime owner drives I/O and all callbacks. `OnChunk` or an `Inbox` delivers input, and `OnReceipt` reports output. Lifecycle handlers still apply. `Runtime.Send` returns `ErrFramedOnly`. For an application-defined wire format, use a [raw byte stream](transports.md#raw-streams).
+Use `Framed` when both TCP peers exchange length-prefixed messages in the `framer.BinaryStream` format. For example, an empty message occupies one byte on the wire. The receiver can distinguish that message from the end of the stream. [Run both peers](../examples/native-framed/README.md) · [Compare wire formats](middleware/README.md#matching-the-wire-format)
 
-The profile supports one listener, big-endian BinaryStream headers and payloads up to 16 KiB. Its decoder and socket operations share 8 KiB provider blocks. Kernel socket copies still apply. Use policy deadlines for expiry. This profile rejects application timers and a second listener. [Two-direction TCP example](../examples/native-framed/README.md)
+Set `RuntimeOptions.Framed` and supply a [`Policy[S]`](policy.md) with the same resident capacity. One goroutine drives I/O and runs the callbacks. Choose `OnChunk` for [incremental input](#input-and-termination) or an `Inbox` for [whole messages](#whole-message-input). Use `OnReceipt` to track output. Connection lifecycle handlers still run. `Runtime.Send` returns `ErrFramedOnly`. For an application-defined wire format, use a [raw byte stream](transports.md#raw-streams).
+
+This configuration supports one listener, big-endian headers and payloads up to 16 KiB. The decoder and socket operations share 8 KiB blocks. The kernel still copies socket data. Use policy deadlines for expiry. The runtime rejects application timers and a second listener.
 
 ## Output
 
-`Borrow` lends up to two segments of reusable storage. Initialize every byte in the prefix you commit and finish using all writable views before `Commit` or `Abort`. This helper returns a receipt on acceptance and releases its storage on rejection.
+Sending a frame takes three steps. `Borrow` lends up to two writable segments. Fill the prefix you intend to send, then call `Commit` to seal it as a record. `TrySend` offers that record to the runtime. Finish using all writable views before `Commit` or `Abort`.
+
+This helper copies the payload into the segments and returns a receipt on success. If the runtime refuses the record, the helper returns the storage and the caller still has the original payload.
 
 ```go
 func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (urex.Receipt, error) {
@@ -29,19 +33,25 @@ func sendFrame(frames *urex.Framed, endpoint urex.Endpoint, payload []byte) (ure
 }
 ```
 
-`Borrow` returning `ErrWouldBlock` acquires nothing. Once a callback requests runtime shutdown, new borrows on every endpoint return `ErrClosed`, including empty drafts. If you seal a draft you already hold, `TrySend` returns `ErrClosed` and you still own the record.
+A refused `Borrow` leaves you with no draft to release. If `TrySend` fails, you still own the record. The helper above releases it immediately. Another option is to keep the record for a later attempt. For example, if `TrySend` returns `ErrNotConnected` during an outbound connection attempt, retry that record once the connection succeeds. Calling `record.Return()` invalidates every copy of the handle, even if the slot is reused.
 
-`TrySend` transfers ownership only on success. While an outbound connection is pending, it returns `ErrNotConnected`. You can return the record or retry the same handle once the connection succeeds. Returning the record invalidates every copy of its handle, even if the slot later holds another sealed record.
+Once a callback requests shutdown, new borrows on every endpoint return `ErrClosed`, including requests for empty drafts. You can still seal a draft you already hold. In that case `TrySend` returns `ErrClosed` and you must return the record.
 
-The owner queues whole records in the order `TrySend` accepts them, including empty messages, and handles submission pressure and partial writes. A runtime shutdown request ends further send submissions, including retries of an unwritten suffix. An already submitted range can still reach the peer. If the connect fails, its error is visible through the inbox during `HandleError`, and further sends return `ErrClosed`.
+### Track an accepted write
+
+The runtime sends whole records in the order `TrySend` accepts them, including empty messages. It handles partial writes and retries submission when space becomes available. Keep the receipt and call `result, live := receipt.Observe()` as you poll. A false `live` indicates a stale handle.
 
 | `receipt.Observe()` | What the caller can do |
 |---|---|
-| `Done` | Read the final local `Err`. `Written` counts observed payload bytes and excludes the header. Even with zero payload bytes written, part or all of the header may have been sent. |
-| `Released` | The host has finished using the backing. The final `Written` includes payload bytes already credited at the shutdown request, plus any payload bytes later credited to the SEND outstanding at that point. A header-only SEND contributes zero. |
-| `Done && Released` | Call `receipt.Return()` once to free the record slot and its original reservation. |
+| `Done` | Read the final local outcome in `Err`. `Written` counts payload bytes only. A zero count is possible even if the peer received some or all of the header. |
+| `Released` | The runtime has finished using the underlying storage. The final `Written` includes any payload bytes credited after shutdown to a send already in flight. A send containing only the header contributes zero. |
+| `Done && Released` | Save the result and call `receipt.Return()` once to free the record slot and its reservation, even on failure. |
 
-`OnReceipt` can run again when release follows an earlier outcome. A terminal send failure stops the endpoint before the callback. The caller can still return other completed receipts and previously taken messages. A draft borrowed before stop stays writable until `draft.Abort()` or `draft.Commit(n)` succeeds. If you commit it after stop, return the sealed record. `HandleError` receives the initiating error even if the callback calls `Framed.Abort`. Peer acknowledgment requires an application protocol.
+`OnReceipt` can run again if the runtime releases the storage after reporting the outcome. An early call to `receipt.Return()` returns `ErrWouldBlock`. The write is already accepted. Keep polling and retry only the return once both flags are set. [One slot for two sends](../examples/native-framed/README.md#how-one-record-serves-both-sends)
+
+Shutdown stops new send submissions, including retries of an unwritten suffix. Bytes already submitted can still reach the peer. Only an application acknowledgment can confirm that the peer processed the message. If an outbound connection fails, its error is available through the inbox during `HandleError`. Further sends return `ErrClosed`.
+
+A terminal send failure stops the endpoint before the receipt callback. You can still return other completed receipts and messages you took earlier. A draft borrowed before stop stays writable until `draft.Abort()` or `draft.Commit(n)` succeeds. If you commit it after stop, return the sealed record. `HandleError` receives the initiating error even if the callback calls `Framed.Abort`.
 
 ## Input and termination
 

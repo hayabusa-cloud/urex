@@ -4,6 +4,7 @@ For a request, stream, or service, start with its [recipe](../recipes/INDEX.md).
 
 | Task | Result |
 |------|--------|
+| [Retry a write](retry-a-write.md) | Decide who retries under pressure and who returns the receipt after acceptance. |
 | [Analyze requirements](analyze-requirements.md) | Map each requirement to an API, an owner, and a check. |
 | [Lift a formal system](lift-formal-system.md) | Express a Go operation as a judgment with explicit resource transitions. |
 | [Reason formally](reason-formally.md) | Reduce a claim under its assumptions or identify the branch that violates it. |

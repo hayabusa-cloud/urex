@@ -1,12 +1,14 @@
 # Spatial interest
 
-`code.hybscloud.com/urex/interest` maintains the values visible to one observer. Each application revision combines a spatial version with the eligibility and payload of each entity. An entity can leave the observer's view while standing still if its eligibility changes.
+Package `interest` (`code.hybscloud.com/urex/interest`) maintains each observer’s view of a changing world. Two players can stand still and become visible to each other when they join the same room. Visibility depends on both position and eligibility. [Room example](examples/scene/README.md)
 
-A `Sender` offers complete `Enter`, `Update` and `Leave` events followed by a `Checkpoint`. A `Receiver` stages the changes and publishes them together at that checkpoint. Reentry gets a fresh observation number. An empty cut still has a checkpoint.
+A *cut* pairs a spatial version with the eligibility and values of the entities at one application revision. A `Sender` describes the changes with `Enter`, `Update` and `Leave` events. A `Checkpoint` marks the end of the cut, even when nothing changed. A `Receiver` stages the edits and publishes them together at that checkpoint. An entity that leaves a published view and reenters gets a fresh observation number.
 
 ## Applying a cut
 
-A sender and receiver can exchange events directly in memory. Both objects have a single owner. One call to `Step` may advance the source or offer one event.
+In the [receiver example](example_test.go), an `Enter` event supplies the value `orchard` for key 17. A lookup still reports the key as absent. After the checkpoint for revision 12, the same lookup returns observation 1 and the value `orchard`.
+
+You can connect a sender and receiver directly in memory. Give each object one owner. A call to `Step` may advance the source and calls the receiving function at most once.
 
 ```go
 err := sender.Step(func(o interest.Offer) error {
@@ -14,11 +16,21 @@ err := sender.Step(func(o interest.Offer) error {
 })
 ```
 
-Return `nil` from the sink once it accepts the whole event. If it accepts a prefix, keep the next offset and return `iox.ErrMore`. `Step` reports progress and offers the same event again. Returning `iox.ErrWouldBlock` from the sink accepts zero bytes. An edit or checkpoint keeps its source cut pinned across either retry. An adapter must copy any bytes it keeps after the call and preserve event order. If a reset interrupts a prefix, the adapter must be able to represent that reset or end delivery.
+The receiving function tells the sender how much of the event it accepted.
 
-The source and sink can wrap their error signals with `%w`. Call `Step` again after progress. When `Step` returns `iox.ErrWouldBlock`, resume when the source or sink can advance. The offer's entity ID and spatial version are local context for admission. An application can choose its own encoding, scheduling and transport.
+| Callback result | What the receiver accepted | What to do next |
+|---|---|---|
+| `nil` | The whole event | Call `Step` again to advance. |
+| [`iox.ErrMore`](https://code.hybscloud.com/iox) | A prefix | Save the next offset. When offered the same whole event, continue at that offset. |
+| [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) | No bytes | Wait until the receiver can make progress before retrying. |
 
-`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so staging can proceed while the application still holds the published bytes. [Executable example](example_test.go)
+A pending edit or checkpoint keeps its source cut pinned across retries. Preserve event order and copy any bytes you keep after the callback. If a reset interrupts a partial transfer, the adapter must communicate the reset or end delivery.
+
+The source and callback may wrap their signals with `%w`. A `nil` result from `Step` means progress, which can include internal work. Call it again. If `Step` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), wait until the source or receiver can advance. The offer’s entity ID and spatial version provide local context for admission. Your application chooses the encoding, scheduling and transport.
+
+## Reading the published view
+
+`Lookup` reads the last published view. Its bytes are read-only until the next checkpoint, reset or `End`. `NewReceiver` reserves two value slots per entity so the receiver can stage an update while the application reads the published value.
 
 A checkpoint publishes all edits in constant time, even when every key changes. On the first edit to a row, the receiver saves its old value descriptor and links. Lookups follow the last published revision until the checkpoint advances it. A reset drops both roots. The [key index](rows.go) visits at most 65 rows per lookup, one for the root and one per key bit.
 
@@ -48,7 +60,7 @@ For an entity that stays visible, the sender uses `Value.Version` to decide whet
 
 During normal delivery, a source history gap (`ErrGap`) or a denied offer (`ErrDenied`) starts recovery. `Step` releases any pinned cut before returning. Calling `Sender.Reset` explicitly also releases the cut immediately. A subsequent `Step` offers an anonymous reset.
 
-Applying the reset clears the receiver's view. The next baseline may repeat the last published revision or advance to a later one. Only a published checkpoint raises this lower bound. If recovery fails, end the receiver and close the sender. Retry `Close` when cancellation returns `iox.ErrWouldBlock`. [Source and event contract](interest.go) · [Projection and publication laws](../proofs/Urex/Interest.lean)
+Applying the reset clears the receiver's view. The next baseline may repeat the last published revision or advance to a later one. Only a published checkpoint raises this lower bound. If recovery fails, end the receiver and close the sender. Retry `Close` when cancellation returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox). [Source and event contract](interest.go) · [Projection and publication laws](../proofs/Urex/Interest.lean)
 
 ## Measuring checkpoints
 

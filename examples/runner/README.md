@@ -1,6 +1,6 @@
 # Run one operation and drain its owner
 
-This runner submits a no-op to a `takt.Loop` backed by `io_uring` and prints the result. The same owner can also run cancellable operations. A computation can finish before its outstanding kernel requests settle, so the runner drives both lifetimes.
+This runner submits a no-op to a [`takt.Loop`](https://code.hybscloud.com/takt) backed by `io_uring` and prints the result. The same owner can also run cancellable operations. A computation can finish before its outstanding kernel requests settle, so the runner drives both lifetimes.
 
 Run it from the repository root on supported Linux. [Build requirements](../../README.md#installation)
 

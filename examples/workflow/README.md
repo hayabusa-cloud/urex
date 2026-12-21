@@ -23,7 +23,7 @@ Enable whole-message input with `FramedOptions.Messages` on the `Framed` instanc
 
 Keep the same binding and endpoint until the frame finishes. Give the frame exclusive access to its inbox and receipts. A receipt callback can arrive before the payload storage is released, so keep visiting frames that hold a receipt or are waiting for input or output capacity.
 
-After an idle round, use bounded pauses and adaptive `iox.Backoff`. Bound the whole pause, including jitter, by `Policy.NextDeadline` and the chosen idle ceiling. Let callbacks and pure operations finish. Reset a frame only after a terminal `Step` result and the end of any borrows into its state. [Owner service](../../spec/service.md#resuming-a-finite-workflow)
+After an idle round, use bounded pauses and adaptive [`iox.Backoff`](https://code.hybscloud.com/iox). Bound the whole pause, including jitter, by `Policy.NextDeadline` and the chosen idle ceiling. Let callbacks and pure operations finish. Reset a frame only after a terminal `Step` result and the end of any borrows into its state. [Owner service](../../spec/service.md#resuming-a-finite-workflow)
 
 ## Ownership across a retry
 
@@ -50,4 +50,4 @@ GOWORK=off go -C tools/workflow test -timeout 120s ./...
 
 The emitter checks its output with a restricted-Go recognizer before writing it. The separate `-check` command reads an existing file without invoking the emitter. It compares bindings, instructions, branch operands, ordered guards and ownership-specific cleanup with the graph, and rejects extra executable declarations. Compile and test the resulting code against the selected dependencies. [Recognized Go fragment and assumptions](../../spec/workflow.md)
 
-For a cost comparison, the direct implementation and interpreter use the same native operations, polling schedule, single-node steps and return rules as the generated code. The interpreter reads the graph and advances suspensions through `takt.AdvanceSuspension`. The benchmark measures a 32-byte round trip. [Direct implementation](../../workflow_direct_test.go) · [Interpreter](../../workflow_interpreted_test.go) · [Benchmarks](../../docs/performance.md)
+For a cost comparison, the direct implementation and interpreter use the same native operations, polling schedule, single-node steps and return rules as the generated code. The interpreter reads the graph and advances suspensions through [`takt.AdvanceSuspension`](https://code.hybscloud.com/takt). The benchmark measures a 32-byte round trip. [Direct implementation](../../workflow_direct_test.go) · [Interpreter](../../workflow_interpreted_test.go) · [Benchmarks](../../docs/performance.md)
