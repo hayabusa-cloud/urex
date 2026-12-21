@@ -436,7 +436,7 @@ for _, grant := range []bool{true, false} {
 
 対応アーキテクチャは amd64、arm64、riscv64、loong64 です。arm64 のデフォルトビルドには FEAT_LSE2 が必要です。本番用ビルドとベンチマークには、`atomix` の組み込み関数でアトミック操作をインライン化する Go コンパイラを使用します。[コンパイラのリリース](https://github.com/hayabusa-cloud/go/releases)
 
-デフォルト設定のリング一つにつき、64 MiB のメモリをロックできるようにしてください。同じアカウントでフレームを送受信する二つのプロセスを動かす場合は、合わせて 128 MiB 必要です。[ベンチマークの設定と測定](docs/performance.md)
+デフォルトでは、リングごとに 64 MiB のバッファを登録します。ロック可能なメモリの上限（`RLIMIT_MEMLOCK`）は、同じアカウントで同時に使うすべてのリングのバッファとカーネルのキューが収まるように設定してください。[メモリの設定例とベンチマーク](docs/performance.md#locked-memory)
 
 本プロジェクトは [sox](https://code.hybscloud.com/sox) に着想を得ています。
 

@@ -1,6 +1,12 @@
 # Measuring performance
 
-Run from the repository root on native Linux 6.18+ with `io_uring` enabled and the Go compiler with `atomix` intrinsics. Allow 64 MiB of locked memory per default ring, or 128 MiB for two default rings under one account. For comparisons, keep the compiler, target CPU, kernel, power settings and `GOMAXPROCS` consistent. The public workflow runs on amd64 and arm64. [Installation](../README.md#installation) · [Benchmark workflow](../.github/workflows/benchmarks.yml)
+Run from the repository root on native Linux 6.18+ with `io_uring` enabled and the Go compiler with `atomix` intrinsics. For comparisons, keep the compiler, target CPU, kernel, power settings and `GOMAXPROCS` consistent. The public workflow runs on amd64 and arm64. [Installation](../README.md#installation) · [Benchmark workflow](../.github/workflows/benchmarks.yml)
+
+## Locked memory
+
+By default, a ring registers 512 buffers of 128 KiB each (64 MiB total). Linux can also count the submission and completion queues toward the locked-memory limit (`RLIMIT_MEMLOCK`). Include all rings running under the same account, even in separate processes.
+
+As a starting point, allow 80 MiB (81920 KiB) for one default ring or 160 MiB (163840 KiB) for two. If startup fails with `fd: no memory`, check the soft and hard limits in each shell. In Bash, `ulimit -Sl` and `ulimit -Hl` display those limits in KiB.
 
 ## Choose a workload
 
