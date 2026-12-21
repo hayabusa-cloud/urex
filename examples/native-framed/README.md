@@ -2,7 +2,9 @@
 
 Two TCP peers each send an empty message followed by a 16 KiB message, then close their write side. In the `framer.BinaryStream` format, the empty message is the byte `00` and the 16 KiB payload begins after the three-byte prefix `fe 40 00` (hex). The receiver can read both messages before it sees EOF. [Matching the wire format](../../docs/middleware/README.md#matching-the-wire-format)
 
-Each peer starts a ring with 64 MiB of registered buffers. If both processes run under one account, allow 128 MiB of locked memory for the pair. In Bash, `ulimit -l` displays the limit in KiB. From the repository root, start the listener in one terminal.
+Each peer registers 64 MiB of buffers. If both run under the same account, the [locked-memory limit](../../docs/performance.md#locked-memory) must cover 128 MiB of buffers plus both rings’ queues. For example, allow 160 MiB (163840 KiB) for the pair. In Bash, check the limit in both terminals with `ulimit -l`.
+
+From the repository root, start the listener in one terminal.
 
 ```sh
 go run ./examples/native-framed -listen 127.0.0.1:9000

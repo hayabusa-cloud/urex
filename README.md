@@ -436,7 +436,7 @@ When `TrySend` succeeds, the runtime takes ownership of the record and returns a
 
 Supported architectures are amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. For production builds and benchmarks, use the Go compiler with `atomix` intrinsics to inline atomic operations. [Compiler releases](https://github.com/hayabusa-cloud/go/releases)
 
-Allow 64 MiB of locked memory per default ring, or 128 MiB for two framed peers running under the same account. [Benchmark setup and measurements](docs/performance.md)
+Each ring registers 64 MiB of buffers by default. Set the locked-memory limit (`RLIMIT_MEMLOCK`) high enough to cover the buffers and kernel queues for all rings running under the same account. [Sizing examples and benchmarks](docs/performance.md#locked-memory)
 
 Inspired by [sox](https://code.hybscloud.com/sox).
 

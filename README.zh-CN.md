@@ -436,7 +436,7 @@ for _, grant := range []bool{true, false} {
 
 支持的架构包括 amd64、arm64、riscv64 和 loong64。默认的 arm64 构建要求 FEAT_LSE2。生产构建和基准测试使用支持 `atomix` 内建函数的 Go 编译器，以便内联原子操作。[编译器发行版](https://github.com/hayabusa-cloud/go/releases)
 
-每个默认配置的环需要 64 MiB 的可锁定内存。同一账户下运行分帧示例的两端时，共需 128 MiB。[基准测试配置与测量](docs/performance.md)
+每个环默认注册 64 MiB 的缓冲区。设置可锁定内存上限（`RLIMIT_MEMLOCK`）时，请将同一账户下所有活跃环的缓冲区和内核队列占用的内存都计算在内。[内存配置示例与基准测试](docs/performance.md#locked-memory)
 
 本项目的设计受到 [sox](https://code.hybscloud.com/sox) 的启发。
 

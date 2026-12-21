@@ -436,7 +436,7 @@ Cuando `TrySend` tiene éxito, el runtime se hace cargo del registro y devuelve 
 
 Las arquitecturas compatibles son amd64, arm64, riscv64 y loong64. La compilación predeterminada para arm64 requiere FEAT_LSE2. Para producción y pruebas de rendimiento, usa el compilador de Go con intrínsecos de `atomix`, que inserta las operaciones atómicas en el punto de llamada. [Versiones del compilador](https://github.com/hayabusa-cloud/go/releases)
 
-Reserva 64 MiB de memoria bloqueable por cada anillo con la configuración predeterminada, o 128 MiB para ejecutar los dos extremos del ejemplo con tramas bajo una misma cuenta. [Configuración y mediciones de rendimiento](docs/performance.md)
+De forma predeterminada, cada anillo registra 64 MiB de búferes. El límite de memoria bloqueable (`RLIMIT_MEMLOCK`) debe cubrir los búferes y las colas del núcleo de todos los anillos que uses a la vez con la misma cuenta. [Ejemplos de configuración y pruebas de rendimiento](docs/performance.md#locked-memory)
 
 El proyecto se inspira en [sox](https://code.hybscloud.com/sox).
 

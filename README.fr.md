@@ -436,7 +436,7 @@ Lorsque `TrySend` réussit, le moteur prend en charge l’enregistrement et renv
 
 Les architectures prises en charge sont amd64, arm64, riscv64 et loong64. Sur arm64, la compilation par défaut exige FEAT_LSE2. Pour la production et les mesures de performance, utilisez le compilateur Go doté des intrinsèques `atomix`, qui insère les opérations atomiques au point d’appel. [Versions du compilateur](https://github.com/hayabusa-cloud/go/releases)
 
-Prévoyez 64 Mio de mémoire verrouillable par anneau dans la configuration par défaut, soit 128 Mio pour exécuter les deux pairs de l’exemple à trames sous le même compte. [Configuration et mesures de performance](docs/performance.md)
+Par défaut, chaque anneau enregistre 64 Mio de tampons. Fixez la limite de mémoire verrouillable (`RLIMIT_MEMLOCK`) de façon à couvrir les tampons et les files d’attente du noyau pour tous les anneaux actifs sous le même compte. [Exemples de dimensionnement et mesures de performance](docs/performance.md#locked-memory)
 
 Le projet s’inspire de [sox](https://code.hybscloud.com/sox).
 
