@@ -1,17 +1,28 @@
-# One-Shot Request
+# Submit a one-shot request
 
-Use the [Backend card](../surfaces/backend.md). Add [LoopBackend](../surfaces/loop-backend.md) only for general continuation interpretation.
+Use [Backend](../surfaces/backend.md) for typed completions. With [LoopBackend](../surfaces/loop-backend.md), let `takt.Loop` read all one-shot replies.
 
-1. Name the operation, caller-owned fd and operand storage. Keep all buffer/iovec/registered-table backing valid through the target completion. Choose a bounded in-flight request budget and reusable completion slab.
-2. Submit once. On failure there is no accepted token; handle pressure or failure before retry. On success record the returned token and its resources.
-3. Poll on the owner. Match every returned token to its request before invoking a callback that can submit work. Interpret each result by operation and check `Completion.Err`. A successful `AcceptOp` or `OpenAtOp` transfers an fd, including zero. Assign it an owner or close it. For completion-level would-block, account for progress and record the token of any accepted retry. An idle `(0, nil)` needs an external wait or backoff policy.
-4. If canceling, target the original token. Keep cancel and target requests distinct and continue driving completion, including successful acquisitions that win the cancellation race. A returned result does not release unrelated or still-live backing.
-5. Retire request resources only with the required terminal evidence. Follow [shutdown](shutdown.md) before fd/ring retirement, including failures in the interpreter or application.
+## Submit and poll
 
-Check SQ exhaustion, partial progress, kernel error with its raw result, cancellation races, stale tokens and no leaked resources. If sharing a ring with streams, check both bounded queues drain. Measure first-use and warmed costs separately under [verification](../verify.md).
+1. Call `b, err := urex.NewBackend(urex.DefaultBackendOptions())` and check `err`. Bound in-flight requests and reuse a nonempty `[]urex.Completion` as `dst`.
+2. Choose an [operation](../refs/operation-surface.md) and call `tok, err := b.Submit(op)`. Only on success, record `tok` with the operands. Keep buffers, iovecs, registered tables and their backing valid through target completion.
+3. Call `n, err := b.Poll(dst)` and check `err`. Match every `c.Token` in `dst[:n]` to its request before invoking any handler. A handler can submit and reuse a token from later in the batch.
+4. For each reply `c`, check `c.Err` and interpret the raw `c.Value.Res` by operation. Account for any selected buffer. Adopt or close every [acquired fd](../refs/resource-ownership.md#acquired-results), including fd zero and any fds in Unix control data.
 
-For elapsed time use `TimeoutOp`. For a read deadline use the raw linked-pair recipe. Separate `Backend.Submit` calls cannot form the pair. [Timer and pair tests](../../deadline_test.go) · [Raw pair](https://github.com/hayabusa-cloud/uring/blob/v0.1.1/README.md#deadline-composition)
+## Decide what to retry
 
-Use the public [Backend tests](../../backend_test.go) for executable API usage and the [operation inventory](../refs/operation-surface.md) for operand-specific contracts. A compile check alone does not execute those cases.
+Check [where `iox.ErrWouldBlock` came from](../core.md#admission-and-outcomes).
 
-The [temporal completion example](../../examples/temporal-completion/main.go) composes a timeout and its cancellation with `tempo`. It keeps both completion obligations visible and drains them before stopping the ring. Run `go run ./examples/temporal-completion` on Linux; `tempo` describes the state while the caller performs submission, polling and teardown.
+- From `Submit`, wait for capacity before offering the request again.
+- From `Poll` on a [shared ring](../refs/completion-routing.md#sharing-one-ring), drive `StreamBackend.Poll`. Even `(0, nil)` can mean stream events were queued. Wait or back off if both queues are idle.
+- From `c.Err`, the attempt ended. To retry, submit again and record the returned token even if its number repeats.
+
+## Cancel and finish
+
+To cancel a live target, submit `urex.CancelOp{Target: tok}`. Collect the target result even if cancellation fails. An accepted cancellation has its own token. Either reply can arrive first. Follow [shutdown](shutdown.md#one-shot-requests) on every exit path.
+
+Use `TimeoutOp` for elapsed time. A [linked read deadline](../refs/operation-surface.md#deadlines) requires a raw ring. Separate `Backend.Submit` calls cannot form the pair. [Timer and pair tests](../../deadline_test.go)
+
+Run `go run ./examples/temporal-completion` on Linux. The [example](../../examples/temporal-completion/main.go) prints `drained: {true true}` when `tempo` has observed both replies. The first flag tracks the timeout and the second tracks its cancellation.
+
+Check submission pressure, partial progress, raw kernel errors, both cancellation orders, stale tokens and resource release in the [Backend tests](../../backend_test.go#L89). For a shared ring, check both queues drain. Measure first-use and warmed costs separately under [verification](../verify.md).

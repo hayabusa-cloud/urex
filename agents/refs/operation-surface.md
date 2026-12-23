@@ -12,7 +12,9 @@ Choose the operation by who owns the request. `Backend` submits one-shot request
 | Data transfer | `SpliceOp`, `TeeOp` |
 | Control and polling | `NopOp`, `CancelOp`, `TimeoutOp`, `LinkTimeoutOp`, `PollAddOp`, `PollRemoveOp` |
 
-`TimeoutOp` measures elapsed time alone and expires with raw `-ETIME`. A standalone `LinkTimeoutOp` on Backend has no linked predecessor and completes with `-EINVAL`. For a linked deadline, queue both SQEs on an exclusively driven raw ring before polling. Track the accepted prefix and both terminal results. [Released raw pair](https://github.com/hayabusa-cloud/uring/blob/v0.1.1/README.md#deadline-composition)
+### Deadlines
+
+`TimeoutOp` measures elapsed time alone and expires with raw `-ETIME`. A standalone `LinkTimeoutOp` on Backend has no linked predecessor and completes with `-EINVAL`. For a linked deadline, queue both SQEs on an exclusively driven raw ring before polling. Track the accepted prefix and both terminal results. [Linked deadline example](https://github.com/hayabusa-cloud/uring/blob/v0.1.4/README.md#deadline-composition)
 
 ## File positions
 
@@ -36,4 +38,4 @@ In a runtime-bound `EffHandler` or `EffMiddleware`, a matching `ThrowProtocol` r
 
 The direct backend borrows caller-owned buffers until completion. `Runtime.Send` keeps a bounded copy until completion or terminal cleanup. If submission pressure makes it return `iox.ErrWouldBlock`, the runtime has accepted the copy and owns the retry. Repeating the call can duplicate the send. [Runtime implementation](../../runtime.go)
 
-The socket send, receive and multishot receive operations pass their descriptor directly to uring. `ReceiveMsgOp` uses a `PollFd` stored in its extended submission entry.
+The socket send, receive and multishot receive operations pass their descriptor directly to uring. `ReceiveMsgOp` uses a `PollFd` stored in its extended submission entry. For `SCM_RIGHTS`, see [receiving descriptors and retrying short sends](resource-ownership.md#unix-socket-messages).
