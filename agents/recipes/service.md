@@ -1,11 +1,11 @@
-# Connection Service
+# Serve connections with Runtime
 
-Use the [Runtime card](../surfaces/runtime.md) and [composition](../compose.md). Keep service policy and codecs in the application or protocol package.
+Use [Runtime](../surfaces/runtime.md) for connection callbacks. Keep codecs and service policy in the application or protocol package.
 
-1. Define the handler graph and middleware order. Expose custom runtime-aware children and finalizers. Select finite send, effect-input and framing bounds; use connection-admission middleware when needed instead of interpreting pool size as an admission limit.
-2. Construct `Runtime` and admit listeners and connections through its APIs. `ListenFD` transfers the listener fd on success. A setup error leaves it with the caller. If setup succeeds and callback-requested shutdown later fails, `HandleError` receives that failure and the runtime retains ownership. Keep lifecycle, callbacks, and retirement on one owner.
-3. Choose Run for the built-in idle policy, or Start/Poll for external scheduling. An idle caller-driven Poll requires readiness integration or backoff. Cross-goroutine cancellation signals the owner; it does not authorize concurrent lifecycle calls.
-4. Borrow Data for the callback. Both `nil` and `ErrWouldBlock` from `Runtime.Send` mean the runtime accepted a copy. Earlier writers can have priority even when a slot is free. Keep polling without replay. `ErrSendQueueFull` rejects before copying. A payload over the byte limit can never fit. For a payload within the limit, retry after `HandleWritten` and check the result. `HandleWritten` reports local completion. Remote application success needs protocol evidence.
-5. Request Close/Shutdown through Runtime, preserve outstanding ownership on ErrDrainTimeout, and retry shutdown on the owner. Suppressed handler notifications must not prevent owned middleware state from retiring.
+1. [Compose the handler graph](../compose.md) before `urex.NewRuntime`. Expose custom runtime-aware children and finalizers. Bound queued sends, effect input and framing storage. `MaxConnections` sizes the read pool. Use `MaxConnectionsMiddleware` to limit admission.
+2. Call `Listen`, `ListenFD` or `Connect`. A successful `ListenFD` transfers the fd to the runtime. Setup failure leaves it with you. If a callback requests shutdown after setup, `ListenFD` still returns `nil`. `HandleError` receives any shutdown error.
+3. Use `Run(ctx)` for built-in waiting or `Start(ctx)` and `Poll()` for external scheduling. Wait for readiness or back off on idle turns. Other goroutines can cancel the context. Keep lifecycle calls and callbacks on one goroutine.
+4. Borrow `HandleData` input only until return. Save a bounded copy of any bytes you need later. If `Runtime.Send` returns `nil` or `iox.ErrWouldBlock`, keep polling without replay. On `ErrSendQueueFull`, [check the byte limit](../skills/retry-a-write.md#sending-from-a-handler) before waiting for `HandleWritten`. That callback reports local completion. Your protocol supplies peer acknowledgment.
+5. Request `Close` or [shutdown](shutdown.md#runtime) through the runtime. On `ErrDrainTimeout`, retain the runtime and retry shutdown on the same goroutine. Finalize middleware state even if a handler suppresses a notification.
 
-Check accepted-send backpressure versus rejection, buffer retention, callback reentry, descriptor replacement, suppressed Disconnect/Close and shutdown retry. Use the [echo service](../../examples/echo/main.go) and the [example scope index](../../examples/README.md); finish with [verification](../verify.md).
+The [echo example](../../examples/echo/main.go) shows construction and timed shutdown. Check accepted sends under pressure, rejection, buffer retention, callback reentry, fd reuse, suppressed disconnect or close callbacks and shutdown retry. [Examples](../../examples/README.md) · [Verification](../verify.md)

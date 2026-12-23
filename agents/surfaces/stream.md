@@ -6,23 +6,28 @@ Choose route-indexed multishot accept or receive. `StreamBackend` implements `ta
 
 ## Owns
 
-The backend owns route and generation tables plus bounded completion queues. The caller owns polling, ring lifetime and resources used by active operations. Serialize Subscribe, Poll, Cancel and shared Backend operations on one owner. When both surfaces are used, service both queues.
+The backend owns route and generation tables plus bounded completion queues. The caller owns polling, ring lifetime and resources used by active operations. Serialize `Subscribe`, `Poll`, `Cancel` and shared `Backend` operations on one owner. Service both queues on a shared ring.
 
 ## Admission
 
-`Subscribe(op)` accepts supported multishot operations and returns a `takt.RouteID` containing token and generation. An error returns no live route. `ReceiveMultiShotOp.Buf` must be nil: configure the provided-buffer facility required by that operation rather than supplying an ordinary receive slice.
+`Subscribe(op)` accepts `AcceptMultiShotOp` or `ReceiveMultiShotOp` and returns a `takt.RouteID` containing token and generation. An error leaves no live route. For receive, set `Buf` to `nil` and configure provided buffers.
 
 ## Observations
 
-`More` controls route liveness. `HasValue` qualifies `Value` and `EventErr` carries the event’s error. A receive error with a selected buffer sets both `HasValue` and `EventErr`. Use `Value.BufGroup` and `Value.BufID` to locate the slot. While `Value.BufferMore` is true, the kernel can use it again. A route error may coexist with `More=true`. Poll-level errors return no ready events.
+`Poll` skips unknown routes and returns queued events before another ring wait. A poll error returns no ready events. On a [shared ring](../refs/completion-routing.md#sharing-one-ring), `(0, nil)` can mean one-shot replies were queued or a cancellation reply was consumed. On `(0, iox.ErrWouldBlock)`, service the one-shot queue.
 
-Every successful accept event creates a caller-owned fd in `Value.Res`, including zero. Process it even when `More=false` or cancellation has been requested. Ending the route does not close previously accepted descriptors. Selected-buffer metadata grants no independent payload copy; follow the buffer's ownership contract.
-
-Unknown routes are skipped. Generation identity prevents a retired route handle from canceling a replacement. Queued events are returned before another ring wait; bounded foreign queues can require service through the other poll surface.
+| Field | Caller action |
+|---|---|
+| `HasValue` | Inspect `Value` when set. Adopt or close each successful accept fd in `Value.Res`, including fd zero on a final event. |
+| `EventErr` | Handle the error independently. A receive error can also deliver a selected buffer. |
+| `Value.HasBuffer` | Locate the slot by `BufGroup` and `BufID`. Keep it while `BufferMore` is true or any borrower still uses it. Copying the metadata leaves the payload in place. |
+| `More` | Keep servicing the route while true, even after an error. When false, retire the route after processing this event. |
 
 ## Retirement
 
-`Cancel(id)` requests cancellation. The route ends at its event with `More=false`. If that event arrives first, continue driving `Poll` so it can consume the cancellation completion internally and release the target token for reuse. A direct one-shot owner uses `SubmitCancel(id)` and matches the returned token. When a `takt.Loop` owns one-shot replies, submit `CancelExpr(id)` to the loop and receive its signed result there. After sealing admission, `Drain()` retries unserved routes and returns nil when every stream terminal and shared token-addressed control has been consumed. Service both pollers on `iox.ErrWouldBlock` and settle independent one-shots and raw work separately. Selected-buffer reuse still requires the corresponding buffer-release evidence, including partial consumption. Apply [shutdown](../recipes/shutdown.md) before releasing target backing, fds or the ring.
+Use the complete `RouteID` so a stale handle cannot cancel a replacement. [Choose who reads the cancel reply](../recipes/shutdown.md#stream-routes) with `Cancel`, `SubmitCancel` or `CancelExpr`. Keep collecting late results. Ending a route leaves acquired fds and selected buffers with you.
+
+Stop new subscriptions before calling `Drain`. On `iox.ErrWouldBlock`, service both pollers and retry. A `nil` result means all stream routes and shared token-addressed controls have settled. Settle independent one-shots and raw work before releasing the ring.
 
 ## Costs
 

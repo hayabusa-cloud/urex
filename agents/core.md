@@ -1,56 +1,57 @@
-# Contract Core
+# Caller contracts
 
-These contracts apply to every [execution surface](surfaces/INDEX.md); each card supplies its additional duties.
+Choose [who drives the I/O](surfaces/INDEX.md). For each call, decide whether it accepted work, who acts next and when storage can be reused.
 
 ## Ownership
 
-Serialize submission, polling and ring lifecycle, including shared adapters. Runtime lifecycle and callbacks stay on its owning goroutine. `MultiIssuers` accommodates Go task migration without making backend state concurrent.
+Serialize submission, polling and ring shutdown across adapters. Keep `Runtime` lifecycle calls and callbacks on its owning goroutine. `MultiIssuers` allows Go task migration. It does not synchronize backend state.
 
-Name the owner, transfer point and release evidence for every fd, buffer, token, route, endpoint and suspension. Keep typed backing reachable throughout external use. Retaining callback data requires a copy or explicit transfer; borrowed fd identities confer no ownership.
+Keep backing storage reachable and address-stable during external use. To keep callback data, copy it or retain an explicit loan. A `Conn` in `HandleAccept` is borrowed. `Runtime` owns the fd.
 
-Successful `Backend` accept/open results and each `StreamBackend` accept event with `HasValue` give the caller an fd, including fd zero. Transfer or close each acquired fd exactly once, even when `More` is false or cancellation is pending. A binding that can abandon delivery must arrange to collect and dispose of undelivered successes. In `HandleAccept`, Runtime owns the fd and the handler borrows its `Conn`. See [acquired results by surface](refs/resource-ownership.md#acquired-results).
+Direct accept and open operations transfer fds to the caller, including fd zero. A [Unix socket receive](refs/resource-ownership.md#unix-socket-messages) can deliver several fds with zero payload bytes. Adopt or close every [acquired fd](refs/resource-ownership.md#acquired-results), even during cancellation or on a final stream event. If a continuation can be discarded, arrange for its owner to collect undelivered results.
 
 ## Admission and Outcomes
 
-Keep admission, progress, completion and release separate. Interpret errors under the operation's acceptance contract.
+Before retrying, check which call returned `iox.ErrWouldBlock`. Use a nonempty destination for direct polls.
 
-| Observation | Required action |
-|-------------|-----------------|
-| Backend Submit / StreamBackend Subscribe error | No accepted token/route; retain operands and follow retry/failure policy. |
-| Runtime.Send returns nil | Copied send accepted; completion is asynchronous. |
-| Runtime.Send returns `iox.ErrWouldBlock` under submission pressure | Copy accepted. Drive Runtime. Never replay the logical send. |
-| Runtime.Send returns `ErrSendQueueFull` | Rejected before copying. A payload within the byte limit can be retried after HandleWritten. A larger payload can never fit. |
-| `Framed.Borrow` or `ByteStream.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. [Retry the borrow](skills/retry-a-write.md) when capacity permits. |
-| `Framed.TrySend` or `ByteStream.TrySend` succeeds | The runtime owns the record and retries kernel submission as needed. Return the receipt once `Done` and `Released` are both true. |
-| `Framed.TrySend` or `ByteStream.TrySend` returns an error | A valid sealed record stays with the caller. On `ErrNotConnected`, retry after the outbound connection opens or return the record. |
-| Inbox.Take returns a Message | Queue position freed; Message ownership and backing remain until Return. |
-| One-shot completion carries `iox.ErrWouldBlock` | The attempt ended. A direct caller can resubmit, and `takt.Loop` retries its suspension. Use the token returned by the new submission. |
-| Stream event has `More == true` | Route remains live independently of `HasValue` and `EventErr`. |
+| Call or result | What to do next |
+|---|---|
+| `Backend.Submit` or `StreamBackend.Subscribe` fails | No token or route was accepted. Keep the operands if you plan to retry. |
+| Direct `Poll(dst)` returns `(0, nil)` | Keep outstanding requests live. The call may have queued other results or consumed a stream cancellation reply. |
+| Direct `Poll(dst)` returns `(0, iox.ErrWouldBlock)` on a shared ring | [Drain the other queue](refs/completion-routing.md#sharing-one-ring) before polling again. |
+| `Completion.Err` is `iox.ErrWouldBlock` | This attempt ended. Account for progress and record the token of any new submission. `takt.Loop` retries its own suspensions. |
+| `Runtime.Poll` returns `iox.ErrWouldBlock` | Finish the current callback on reentry. On an idle turn, wait for work or back off. |
+| `Runtime.Send` returns `nil` or `iox.ErrWouldBlock` | The runtime accepted a copy. Keep polling without replaying the send. |
+| `Runtime.Send` returns `ErrSendQueueFull` | Nothing was copied. [Save borrowed bytes](skills/retry-a-write.md#sending-from-a-handler) you need after callback return. If the payload exceeds `MaxPendingSendBytes`, split or reject it without waiting. Otherwise retry after `HandleWritten` on that connection and check the result. |
+| `Framed.Borrow` or `ByteStream.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. Retry the borrow when capacity returns. |
+| `Framed.TrySend` or `ByteStream.TrySend` fails | Keep or return the valid sealed record. On `ErrNotConnected`, wait for the outbound connection to open before retrying. |
+| `TrySend` succeeds on either profile | The runtime owns the record and retries submission. [Return the receipt](refs/resource-ownership.md#native-records-and-receipts) once both `Done` and `Released` are true, even on failure. |
+| `Inbox.Take` yields a `Message` | The queue slot is free. Call `Return` after the last use of the message. |
 
-Preserve `nil`, `iox.ErrWouldBlock`, `iox.ErrMore` and failure. `StreamCompletion.EventErr` describes the event. `CQEResult.BufferMore` describes selected-buffer use. Only `StreamCompletion.More` determines route liveness. The `sess` transport admits only nil/would-block.
+For a stream event, inspect `HasValue` and `EventErr` independently. A receive error can carry a selected buffer. `More` says whether the route stays live. `Value.BufferMore` says whether the kernel can still use the selected buffer. [Stream recipe](recipes/stream.md)
 
-For a framed send, `Done` fixes `Err`. At that point `Written` counts locally observed payload bytes, excluding the header, and can still increase until `Released`. A peer application acknowledges delivery through its protocol.
+Preserve the distinction between `nil`, `iox.ErrWouldBlock`, `iox.ErrMore` and failure. The `sess` transport admits only `nil` and would-block. Local write completion leaves acknowledgment to the peer protocol.
 
 ## Identity and Retirement
 
-Route by token and stream generation. Reject unknown or retired tokens. A live `RouteID` can report the same fd number in two successive acquisitions if the first fd was closed. Process each report once. A binding that accepts copied reports and promises to reject stale claims must distinguish the individual acquisitions.
+Match the entire one-shot batch to its owners before invoking callbacks that can submit. A new submission can reuse a token from later in the batch. Reject unknown or retired tokens. On a stream, check the generation too. The same `RouteID` can deliver the same fd number again after close. Distinguish individual acquisitions when checking copied reports for stale claims.
 
-Stop admission, then cancel or drain the operations using a connection, listener or timer. Observe each target’s terminal completion before closing its fd. For a `Framed` or `ByteStream` connection, Runtime also waits for every accepted cancellation reply for that fd. An outstanding cancellation pins its target’s request context. Payload backing stays live until host use and caller borrows end. [Ownership laws](refs/resource-ownership.md#ownership-laws)
+Stop admitting work and [drain accepted requests](recipes/shutdown.md). Keep operands live through target completion. An accepted cancellation pins the target’s request context until the owner consumes both replies. For `Framed` and `ByteStream`, `Runtime` also keeps the connection fd open through those replies. Release payload storage only after host use and caller borrows end. [Ownership laws](refs/resource-ownership.md#ownership-laws)
 
-Settle the identity of an ordinary terminal completion before its callbacks. `takt.Loop.Drain` can leave `Pending() == 0` while a native request is still live, so its owner must continue polling. After `ErrDrainTimeout`, retry shutdown on the same owner.
+After `takt.Loop.Drain`, [reap outstanding native requests](surfaces/loop-backend.md#retirement) even when `Pending() == 0`. After `ErrDrainTimeout`, retry shutdown on the same owner.
 
 ## Bounds and Waiting
 
-For every pending frame, identify the retained handle, what can unblock its next operation, and how the owner will revisit it. A coalescing wake needs enough saved information to find every frame due for service. [Finite workflow service](../spec/service.md#resuming-a-finite-workflow)
+For each pending frame, keep its handle and identify what wakes it. If wakes coalesce, preserve enough state to revisit every due frame. [Finite workflow service](../spec/service.md#resuming-a-finite-workflow)
 
-Bound payload bytes, queued items, routes and deferred input. Define how each queue rejects or defers excess work and how the owner can still submit cleanup and reap completions under saturation. Progress also depends on kernel completion and return of outstanding loans. Service both poll surfaces serially when one-shot and stream work share a ring.
+Bound payload bytes, queued items, routes and deferred input. Define how to reject or defer excess work. Leave room to submit cleanup and reap completions under pressure. Progress also requires kernel completions and the return of outstanding loans. Service both pollers serially on a shared ring.
 
-Keep handlers nonblocking. Balance CPU efficiency and tail latency: bounded pause, then readiness or adaptive backoff; reset on progress. Avoid unbounded polling, repeated scheduler yields and sleeping under locks. Pause hints neither disable preemption nor establish deadlines. Runtime.Run supplies a wait policy; Poll does not.
+Keep handlers nonblocking. `Runtime.Run` supplies a wait policy. With `Poll`, bound any spin, then wait for readiness or back off and reset on progress. Avoid repeated scheduler yields and sleeping under locks. Pause hints neither disable preemption nor establish deadlines.
 
 ## Composition and Evidence
 
-Preserve middleware order, borrows and authority. Resolve fixed composition before execution where justified; retain checks on changing inputs. Protocol packages own wire semantics and recovery. Context snapshots neither grant authority nor refresh themselves.
+Preserve middleware order, borrows and authority. Resolve fixed composition before serving and recheck changing conditions at use. Context snapshots confer no authority and do not refresh themselves. Protocol packages own wire semantics and recovery.
 
-Compare with direct code under the same contract, copies, checks and cleanup. `LoopBackend` can box values; `Runtime.Send` copies payloads. Defunctionalization or pooling alone proves no cost theorem. Follow [verification](verify.md).
+Compare costs with direct code under the same contract, copies, checks and cleanup. `LoopBackend` can box values and `Runtime.Send` copies payloads. Measure the full path, including any pooling or defunctionalization. [Verification](verify.md)
 
-Detailed contracts: [code rules](guide/code-rules.md), [ownership](refs/resource-ownership.md), [completion routing](refs/completion-routing.md), [composition](compose.md).
+[Code rules](guide/code-rules.md) · [Ownership](refs/resource-ownership.md) · [Completion routing](refs/completion-routing.md) · [Composition](compose.md)

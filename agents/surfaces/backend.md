@@ -2,27 +2,28 @@
 
 ## Use When
 
-Choose typed one-shot I/O when the caller owns the polling loop and resource lifetimes. `Backend` is not a synchronous `takt.Dispatcher`; accepted operations round-trip through io_uring. Use [StreamBackend](stream.md) for multishot operations and [LoopBackend](loop-backend.md) for the general interpreter.
+Use [one-shot requests](../recipes/request.md) when you own the polling loop and want typed results. `Backend` submits to `io_uring` and does not implement synchronous `takt.Dispatcher`. For multishot operations use [StreamBackend](stream.md). For continuations use [LoopBackend](loop-backend.md).
 
 ## Owns
 
-Backend owns its completion slab and internal queues. The caller serializes Submit, Poll and ring lifecycle, keeps operation operands valid through terminal completion, and owns `Ring().Stop`. `NewBackend` creates and starts the ring; it forces successful-completion notification and `MultiIssuers` for task migration.
+`NewBackend` starts the ring, enables successful completion notifications and sets `MultiIssuers` for task migration. The backend owns its completion slab and queues. You serialize `Submit`, `Poll` and `Ring().Stop` and keep the operands live.
 
 ## Admission
 
-`Submit(op)` returns the kernel user_data token on success. An error returns no accepted token. Unsupported multishot operations are rejected. `CancelOp.Target` and `PollRemoveOp.Target` identify the original submission token, not its fd.
+A successful `Submit(op)` returns the kernel `user_data` token. Use that token as `CancelOp.Target` or `PollRemoveOp.Target`. An error leaves no accepted request. `Submit` rejects multishot operations.
 
 ## Observations
 
-`Poll([]Completion)` returns typed `CQEResult` values, including raw negative results and selected-buffer evidence. Scalar metadata survives slab reuse; copying it does not copy payloads or duplicate resource ownership. Interpret `Completion.Err` separately. An idle poll returns `(0,nil)`; a poll error returns no ready completions. Queued completions precede a new ring wait.
+Call `n, err := b.Poll(dst)` with a nonempty `[]urex.Completion`. Match all `dst[:n]` to their owners before a callback can submit and reuse a token. Queued replies come first. A poll error returns no ready completions.
 
-For successful `AcceptOp` or `OpenAtOp`, `Value.Res` is a caller-owned fd, including fd zero. Consume or close it under the [acquired-result contract](../refs/resource-ownership.md#acquired-results); request retirement does not close it.
-
-When obtained through `StreamBackend.Backend`, drive both poll surfaces serially. A poll-level `ErrWouldBlock` may mean the other surface must drain its bounded queue. A completed one-shot EAGAIN result may retire its token; retry the logical operation with a fresh submission according to its progress contract.
+- Inspect `Completion.Err` separately from `Value.Res`, which preserves negative results. Check `Value.HasBuffer` even on error. Copying the value preserves scalar metadata without copying payloads or duplicating ownership.
+- Adopt or close each [acquired fd](../refs/resource-ownership.md#acquired-results). A successful `AcceptOp` or `OpenAtOp` returns the fd in `Value.Res`. A successful `ReceiveMsgOp` can deliver fds in [Unix control data](../refs/resource-ownership.md#unix-socket-messages) even with zero payload bytes.
+- On completion-level `iox.ErrWouldBlock`, the attempt ended. To retry, submit again and record the returned token.
+- On a [shared ring](../refs/completion-routing.md#sharing-one-ring), drive both pollers serially. `(0, nil)` can mean stream events were queued. `(0, iox.ErrWouldBlock)` means `StreamBackend.Poll` must drain its queue.
 
 ## Retirement
 
-Keep buffers, iovecs, registered-buffer tables and referenced storage valid until the corresponding target completes. Track the target and each accepted `CancelOp` or `PollRemoveOp` separately. The backend reuses the target's numeric token only after the owner polls all their terminal completions. Settle requests before closing their fds or stopping the owned ring. [Shutdown recipe](../recipes/shutdown.md)
+Keep buffers, iovecs, registered tables and referenced storage valid through target completion. The backend can reuse a target's token only after you collect its terminal reply and every accepted `CancelOp` or `PollRemoveOp` reply naming it. [Settle requests](../recipes/shutdown.md#one-shot-requests) before closing their fds or stopping the ring.
 
 ## Costs
 

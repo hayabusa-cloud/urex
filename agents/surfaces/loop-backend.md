@@ -4,13 +4,13 @@
 
 Choose `NewLoopBackend(b)` to run one-shot continuations through `takt.Loop`. Use [Backend](backend.md) directly for typed completions. A [StreamBackend](stream.md) owns multishot routes and delivers their events. Its `CancelExpr(id)` lets the one-shot loop observe a cancellation result.
 
-For a computation returning `int32`, use `takt.NewLoop[*urex.LoopBackend, int32](adapter, capacity, options...)`. Supply positive local capacity. Submit admits a computation locally; Poll offers its reached operation and retains proven nonaccepting backpressure. The caller still owns native retirement. The separate [runner example](../../examples/runner/README.md) demonstrates a bounded native owner with held cleanup capacity; it does not change this adapter.
+For an `int32` result, construct `takt.NewLoop[*urex.LoopBackend, int32](adapter, capacity, options...)` with positive capacity. `Loop.SubmitExpr` and `Loop.Submit` can finish immediately or queue a suspension. On local `iox.ErrWouldBlock`, the computation has yet to run. Retry when the loop has capacity. `Loop.Poll` offers queued operations to the backend. The returned slice is borrowed. Copy results you need beyond the next `Poll`, `Run` or `Drain`.
 
-`Loop.Drain` counts discarded continuations, including operations awaiting admission. An accepted read can still write into its buffer afterward. A fresh loop can admit an expression refused at local admission. [Retiring accepted reads](#retirement)
+`Loop.Drain` counts discarded continuations, including those awaiting submission. An accepted read can still write into its buffer afterward. [Retiring accepted reads](#retirement) · [Bounded runner example](../../examples/runner/README.md)
 
 ## Owns
 
-The adapter owns a reusable polling slab and one slot for a local reply. The caller owns the Backend and ring. While the loop owns one-shot replies, let it be their sole reader. Before handing native polling to a direct reader, settle pending loop replies or explicitly transfer the native requests. A pending local reply can be collected only through its adapter.
+The adapter owns a reusable polling slab and one slot for a local reply. The caller owns the `Backend` and ring. While the loop owns one-shot replies, let it be their sole reader. Before handing native polling to a direct reader, settle pending loop replies or explicitly transfer the native requests. A pending local reply can be collected only through its adapter.
 
 ## Admission
 
@@ -20,7 +20,9 @@ The adapter owns a reusable polling slab and one slot for a local reply. The cal
 
 With a nonempty destination, `LoopBackend.Poll` delivers a queued local reply first. The next nonempty poll services the native backend before the adapter can accept another missing-route reply. [Missing-route test](../../direct_drain_test.go#L136)
 
-For a native completion, the adapter puts the signed `int32` result or the selected-buffer `CQEResult` into `takt.Completion.Value`. Scalar metadata survives subsequent polls. A successful accept or open transfers a descriptor. `takt.Loop` requeues a suspension on completion-level `iox.ErrWouldBlock` without passing that completion to its continuation. Choose direct `Backend.Poll` from the outset if the caller needs to inspect `Value.HasBuffer` on such a completion. The loop rejects completion-level `iox.ErrMore`. [Acquired results](../refs/resource-ownership.md#acquired-results) · [Multishot streams](stream.md)
+For a native completion, the adapter puts the signed `int32` result or the selected-buffer `CQEResult` into `takt.Completion.Value`. Scalar metadata survives subsequent polls. A successful accept or open transfers a descriptor. For a successful `ReceiveMsgOp`, the scalar counts payload bytes. Keep the header to collect any [received descriptors](../refs/resource-ownership.md#unix-socket-messages) even if the loop exits early.
+
+`takt.Loop` requeues a suspension on completion-level `iox.ErrWouldBlock` without passing that completion to its continuation. Choose direct `Backend.Poll` from the outset if the caller needs to inspect `Value.HasBuffer` on such a completion. The loop rejects completion-level `iox.ErrMore`. [Acquired results](../refs/resource-ownership.md#acquired-results) · [Multishot streams](stream.md)
 
 A `ReceiveOp{FD: fd, Buf: nil}` continuation can receive selected-buffer metadata, scalar EOF, or a scalar failure. The expression below maps the two value types to one result when the loop resumes the continuation.
 

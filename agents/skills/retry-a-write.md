@@ -8,7 +8,12 @@ On `nil` or `iox.ErrWouldBlock` from `Runtime.Send`, the runtime owns a copy. Le
 
 If you adapt `Runtime.Send` to `takt.AdvanceSuspension`, treat both results as acceptance. Forwarding `iox.ErrWouldBlock` leaves the suspension pending. Dispatching it again can duplicate the reply.
 
-On `ErrSendQueueFull`, the call copied nothing. To retry borrowed data, save a bounded copy before returning from `HandleData`. For payloads within `MaxPendingSendBytes`, retry after `HandleWritten` on that connection and check the result. Split larger payloads. [Send limits](../../runtime.go)
+On [`ErrSendQueueFull`](../../runtime.go), the call copied nothing. Save a bounded copy of any borrowed bytes you need after `HandleData` returns.
+
+- If the payload exceeds `MaxPendingSendBytes`, waiting cannot make it fit. Split it if the protocol allows, or reject it.
+- If the payload fits the limit, retry after `HandleWritten` for an earlier send on that connection. Check the result again.
+
+In the [send queue test](../../runtime_internal_test.go), the limit is four bytes. Sending `abcde` on an empty queue leaves no callback to wait for. Send `abcd` immediately. If sending `e` returns `ErrSendQueueFull`, retry only `e` when `HandleWritten` reports four bytes.
 
 ## Dispatching a guarded write
 

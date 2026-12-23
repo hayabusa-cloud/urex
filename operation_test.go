@@ -17,6 +17,7 @@ import (
 
 	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/kont"
+	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
@@ -468,5 +469,59 @@ func TestFileSpliceAndTee(t *testing.T) {
 	}
 	if data, err := io.ReadAll(src); err != nil || string(data) != "nop" {
 		t.Fatalf("tee source = %q, %v, want nop", data, err)
+	}
+}
+
+func TestBackendReceiveMsgRights(t *testing.T) {
+	pair, err := sock.UnixConnPair("unixgram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pair[0].Close()
+		pair[1].Close()
+	})
+	tx, rx := pair[0].FD(), pair[1].FD()
+	rights := sock.UnixRights(tx.Fd(), tx.Fd())
+	send := uring.Msghdr{Control: &rights[0], Controllen: uint64(len(rights))}
+	control := make([]byte, sock.CmsgSpace(4))
+	payload := byte(0xa5)
+	iov := uring.IoVec{Base: &payload, Len: 1}
+	recv := uring.Msghdr{Iov: &iov, Iovlen: 1, Control: &control[0]}
+	var pin runtime.Pinner
+	t.Cleanup(pin.Unpin)
+	for _, p := range []any{&send, &rights[0], &recv, &iov, &payload, &control[0]} {
+		pin.Pin(p)
+	}
+	b := newTestBackend(t)
+
+	// Both completions report zero payload bytes. The padding in CmsgSpace
+	// can hold a second descriptor when the full buffer is offered.
+	for _, tc := range []struct {
+		offered, wantFDs int
+		wantTruncated    bool
+	}{
+		{sock.CmsgLen(4), 1, true},
+		{len(control), 2, false},
+	} {
+		if n := completeFileOp(t, b, urex.SendMsgOp{FD: tx.Raw(), Msg: &send}); n != 0 {
+			t.Fatalf("empty datagram send = %d, want 0", n)
+		}
+		recv.Controllen = uint64(tc.offered)
+		n := completeFileOp(t, b, urex.ReceiveMsgOp{FD: rx.Raw(), Msg: &recv})
+		installed := sock.ParseUnixRights(control[:recv.Controllen])
+		for _, fd := range installed {
+			if errno := zcall.Close(uintptr(fd)); errno != 0 {
+				t.Errorf("close received fd %d: %v", fd, zcall.Errno(errno))
+			}
+		}
+		if n != 0 || payload != 0xa5 {
+			t.Fatalf("empty datagram receive = %d, payload = %#x", n, payload)
+		}
+		truncated := recv.Flags&sock.MSG_CTRUNC != 0
+		if len(installed) != tc.wantFDs || truncated != tc.wantTruncated {
+			t.Fatalf("offered %d control bytes: got %d fds, MSG_CTRUNC=%t, want %d, %t",
+				tc.offered, len(installed), truncated, tc.wantFDs, tc.wantTruncated)
+		}
 	}
 }
