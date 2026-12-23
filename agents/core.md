@@ -22,7 +22,7 @@ Before retrying, check which call returned `iox.ErrWouldBlock`. Use a nonempty d
 | `Completion.Err` is `iox.ErrWouldBlock` | This attempt ended. Account for progress and record the token of any new submission. `takt.Loop` retries its own suspensions. |
 | `Runtime.Poll` returns `iox.ErrWouldBlock` | Finish the current callback on reentry. On an idle turn, wait for work or back off. |
 | `Runtime.Send` returns `nil` or `iox.ErrWouldBlock` | The runtime accepted a copy. Keep polling without replaying the send. |
-| `Runtime.Send` returns `ErrSendQueueFull` | Nothing was copied. To retry, [save borrowed data](skills/retry-a-write.md#sending-from-a-handler) before callback return. Retry after `HandleWritten` on that connection. Split payloads over `MaxPendingSendBytes` first. |
+| `Runtime.Send` returns `ErrSendQueueFull` | Nothing was copied. [Save borrowed bytes](skills/retry-a-write.md#sending-from-a-handler) you need after callback return. If the payload exceeds `MaxPendingSendBytes`, split or reject it without waiting. Otherwise retry after `HandleWritten` on that connection and check the result. |
 | `Framed.Borrow` or `ByteStream.Borrow` returns `iox.ErrWouldBlock` | No draft was issued. Retry the borrow when capacity returns. |
 | `Framed.TrySend` or `ByteStream.TrySend` fails | Keep or return the valid sealed record. On `ErrNotConnected`, wait for the outbound connection to open before retrying. |
 | `TrySend` succeeds on either profile | The runtime owns the record and retries submission. [Return the receipt](refs/resource-ownership.md#native-records-and-receipts) once both `Done` and `Released` are true, even on failure. |

@@ -520,7 +520,10 @@ func TestRuntimeSendRejectsBeforeCopyAtConfiguredBounds(t *testing.T) {
 	t.Parallel()
 
 	const conn = Conn(75)
+	handler := &runtimeSendHandler{}
+	starts := 0
 	rt := withTestSendStorage(&Runtime{
+		handler: handler,
 		opts: RuntimeOptions{
 			MaxPendingSendBytes: 4,
 			MaxPendingSends:     1,
@@ -529,23 +532,40 @@ func TestRuntimeSendRejectsBeforeCopyAtConfiguredBounds(t *testing.T) {
 		closing:  make(map[Conn]struct{}),
 		sends:    make(map[Conn]*connSendState),
 		sendStarter: func(Conn) error {
+			starts++
 			return nil
 		},
 	})
 
-	first := []byte("abcd")
-	if err := rt.Send(conn, first); err != nil {
+	data := []byte("abcde")
+	if err := rt.Send(conn, data); !errors.Is(err, ErrSendQueueFull) {
+		t.Fatalf("oversized Send on idle connection = %v, want %v", err, ErrSendQueueFull)
+	}
+	if starts != 0 || rt.sends[conn].items != 0 {
+		t.Fatalf("oversized Send started %d writes and queued %d items", starts, rt.sends[conn].items)
+	}
+
+	if err := rt.Send(conn, data[:4]); err != nil {
 		t.Fatalf("first Send: %v", err)
 	}
-	if err := rt.Send(conn, []byte("e")); !errors.Is(err, ErrSendQueueFull) {
+	if err := rt.Send(conn, data[4:]); !errors.Is(err, ErrSendQueueFull) {
 		t.Fatalf("second Send err = %v, want %v", err, ErrSendQueueFull)
 	}
-	first[0] = 'x'
+	data[0] = 'x'
 	if got := string(rt.sends[conn].remaining()); got != "abcd" {
 		t.Fatalf("accepted send copy = %q, want %q", got, "abcd")
 	}
 	if rt.sends[conn].bytes != 4 || rt.sends[conn].items != 1 {
 		t.Fatalf("send accounting = (%d bytes,%d items), want (4,1)", rt.sends[conn].bytes, rt.sends[conn].items)
+	}
+
+	rt.onSend(t.Context(), &uring.CQEView{Res: 4}, int32(conn))
+	if err := rt.Send(conn, data[4:]); err != nil {
+		t.Fatalf("retry after HandleWritten: %v", err)
+	}
+	rt.onSend(t.Context(), &uring.CQEView{Res: 1}, int32(conn))
+	if starts != 2 || !slices.Equal(handler.written, []int{4, 1}) {
+		t.Fatalf("starts = %d, written = %v, want 2 and [4 1]", starts, handler.written)
 	}
 }
 
