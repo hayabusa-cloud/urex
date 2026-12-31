@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -274,17 +277,19 @@ func framedSource(root string, hashes map[string]string) (framedProgram, error) 
 	if err = json.Unmarshal(framedShape, &reviewed); err != nil {
 		return p, err
 	}
-	for name, want := range reviewed {
+	var mismatches []error
+	for _, name := range slices.Sorted(maps.Keys(reviewed)) {
 		decl := decls[name]
 		if decl == nil {
-			return p, fmt.Errorf("missing framed declaration %s", name)
+			mismatches = append(mismatches, fmt.Errorf("missing framed declaration %s", name))
+			continue
 		}
 		got := fmt.Sprintf("%x", sha256.Sum256([]byte(syntax(decl))))
-		if got != want {
-			return p, fmt.Errorf("%s differs from the reviewed framed declaration (normalized SHA-256 %s)", name, got)
+		if got != reviewed[name] {
+			mismatches = append(mismatches, fmt.Errorf("%s differs from the reviewed framed declaration (normalized SHA-256 %s)", name, got))
 		}
 	}
-	return p, nil
+	return p, errors.Join(mismatches...)
 }
 
 func (p framedProgram) lean() string {

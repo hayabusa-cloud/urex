@@ -70,6 +70,42 @@ func TestControlRejection(t *testing.T) {
 	}
 }
 
+func copyProofSources(t *testing.T, files []string, target string, edit func(string) string) (string, map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	hashes := make(map[string]string)
+	for _, name := range files {
+		b, err := os.ReadFile(filepath.Join("..", "..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == target {
+			b = []byte(edit(string(b)))
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		hashes["urex/"+name] = fmt.Sprintf("%x", sha256.Sum256(b))
+	}
+	return dir, hashes
+}
+
+func TestFramedSourceReportsBothEndpointChecks(t *testing.T) {
+	dir, hashes := copyProofSources(t, framedFiles, "policy.go", func(src string) string {
+		const refusal = " {\n\t\treturn nil, false"
+		src = strings.Replace(src, "!p.state.live(e)"+refusal, "p.state.lookup(e) == nil"+refusal, 1)
+		return strings.Replace(src, "e.owner.live(e)", "e.owner.lookup(e) != nil", 1)
+	})
+	_, err := framedSource(dir, hashes)
+	if err == nil {
+		t.Fatal("accepted lookup without liveness checks")
+	}
+	lines := strings.Split(err.Error(), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "*Policy[S].Local differs") || !strings.HasPrefix(lines[1], "*Runtime.Endpoint differs") {
+		t.Fatalf("expected both changed declarations in name order, got %v", err)
+	}
+}
+
 func TestReceiptSource(t *testing.T) {
 	const guard = "if !x.result.Done || !x.result.Released {\n\t\treturn ErrWouldBlock\n\t}"
 	const reclaim = guard + "\n\td.owner.returnRecord(c, d.slot)"
@@ -104,24 +140,12 @@ func TestReceiptSource(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			hashes := make(map[string]string)
-			for _, name := range receiptFiles {
-				b, err := os.ReadFile(filepath.Join("..", "..", name))
-				if err != nil {
-					t.Fatal(err)
+			dir, hashes := copyProofSources(t, receiptFiles, tc.file, func(src string) string {
+				if strings.Count(src, tc.before) != 1 {
+					t.Fatalf("expected one mutation site in %s", tc.file)
 				}
-				if name == tc.file {
-					if strings.Count(string(b), tc.before) != 1 {
-						t.Fatalf("expected one mutation site in %s", name)
-					}
-					b = []byte(strings.Replace(string(b), tc.before, tc.after, 1))
-				}
-				if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
-					t.Fatal(err)
-				}
-				hashes["urex/"+name] = fmt.Sprintf("%x", sha256.Sum256(b))
-			}
+				return strings.Replace(src, tc.before, tc.after, 1)
+			})
 			p, err := receiptSource(dir, hashes)
 			if tc.want == (receiptProgram{}) {
 				if err == nil {
