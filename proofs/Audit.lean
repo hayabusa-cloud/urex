@@ -76,7 +76,7 @@ run_cmd do
     `Urex.Registration.Ownership.one_insufficient, `Urex.Registration.Ownership.merge_iff,
     `Urex.Registration.Diagnostic.probes_iff, `Urex.Registration.Diagnostic.four_iff,
     `Urex.Registration.Diagnostic.same_grants, `Urex.Registration.Diagnostic.three_insufficient,
-    `Urex.Room.Accept.exact_iff, `Urex.Room.Accept.minimum,
+    `Urex.Room.Accept.marked_exact_iff, `Urex.Room.Accept.exact_iff, `Urex.Room.Accept.minimum,
     `Urex.Room.Accept.future_iff, `Urex.Room.Accept.sharing_iff, `Urex.Room.Accept.same_future_iff,
     `Urex.Room.Fanout.exact_iff, `Urex.Room.Fanout.minimum, `Urex.Room.Fanout.regroup,
     `Urex.Room.Borrow.exists_iff, `Urex.Room.Borrow.alive_iff,

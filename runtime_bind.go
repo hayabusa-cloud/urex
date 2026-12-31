@@ -122,37 +122,29 @@ func (h *connMiddleware) inputLive(conn Conn) bool {
 	return !h.registered || borrowAdmission(h.rt.get(), conn).live()
 }
 
-// Poll excludes nested accepts on one runtime, so only the last visit
-// can repeat. Clear it on retirement before the descriptor can be reused.
-type acceptVisit struct {
-	last Conn
-	seen bool
-}
+// A buffered path can revisit A after B has started. Keep each mark
+// until its own retirement, even if the role finishes or a row is removed.
+type acceptVisits map[Conn]struct{}
 
-func (v *acceptVisit) first(conn Conn) bool {
-	if v.seen && v.last == conn {
+func (v acceptVisits) first(conn Conn) bool {
+	if _, seen := v[conn]; seen {
 		return false
 	}
-	v.last, v.seen = conn, true
+	v[conn] = struct{}{}
 	return true
 }
 
-func (v *acceptVisit) retire(conn Conn) {
-	if v.last == conn {
-		v.seen = false
-	}
-}
-
 type protocolRuntime struct {
-	rt         *Runtime
-	visit      acceptVisit
-	registered bool
+	rt     *Runtime
+	visits acceptVisits // nil until registered with the runtime graph
 }
 
 func (p *protocolRuntime) bindRuntime(rt *Runtime) {
 	if p != nil {
 		p.rt = rt
-		p.registered = true
+		if p.visits == nil {
+			p.visits = make(acceptVisits)
+		}
 	}
 }
 
@@ -188,16 +180,30 @@ type protocolTurn[T any] struct {
 	admission *connSendState
 }
 
-func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTurn[T], bool) {
-	if p.registered {
-		// The graph remembers visits even after immediate completion.
-		if !p.visit.first(conn) {
-			return protocolTurn[T]{}, false
+// A repeated live path can forward the accept without starting another role.
+// A retired path must do neither, even if it never saw the original accept.
+type protocolAccept uint8
+
+const (
+	ignoreAccept protocolAccept = iota
+	repeatAccept
+	startProtocol
+)
+
+func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTurn[T], protocolAccept) {
+	rt := p.get()
+	admission := connAdmission(rt, conn)
+	if p.visits != nil {
+		if admission == nil || !admission.live() {
+			return protocolTurn[T]{}, ignoreAccept
+		}
+		if !p.visits.first(conn) {
+			return protocolTurn[T]{}, repeatAccept
 		}
 	} else if _, exists := roles[conn]; exists {
-		return protocolTurn[T]{}, false
+		return protocolTurn[T]{}, repeatAccept
 	}
-	return enterProtocol(p.get(), conn, roles, connAdmission(p.get(), conn)), true
+	return enterProtocol(rt, conn, roles, admission), startProtocol
 }
 
 func enterProtocol[T any](rt *Runtime, conn Conn, roles map[Conn]*T, admission *connSendState) protocolTurn[T] {
@@ -226,7 +232,7 @@ func (t protocolTurn[T]) leave() bool {
 
 func (p *protocolRuntime) retireAccept(conn Conn) {
 	if p != nil {
-		p.visit.retire(conn)
+		delete(p.visits, conn)
 	}
 }
 

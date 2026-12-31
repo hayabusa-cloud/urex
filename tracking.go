@@ -40,27 +40,30 @@ type trackingHandler[T any] struct {
 	connMiddleware
 	ps        *Participants[T]
 	newState  func(Conn) T
-	visit     *acceptVisit
+	visits    acceptVisits
 	secondary bool
 }
 
 func (h *trackingHandler[T]) bindRuntime(rt *Runtime) {
 	h.connMiddleware.bindRuntime(rt)
-	// Installations share a collection across paths, possibly even across
-	// runtimes. Resolve its owner-local visit once, including late mux paths.
+	// Each runtime shares one visit set across all paths to this collection,
+	// including paths added to a mux after startup.
 	if rt.trackingVisits == nil {
-		rt.trackingVisits = make(map[any]*acceptVisit)
+		rt.trackingVisits = make(map[any]acceptVisits)
 	}
-	h.visit, h.secondary = rt.trackingVisits[h.ps]
+	h.visits, h.secondary = rt.trackingVisits[h.ps]
 	if !h.secondary {
-		h.visit = new(acceptVisit)
-		rt.trackingVisits[h.ps] = h.visit
+		h.visits = make(acceptVisits)
+		rt.trackingVisits[h.ps] = h.visits
 	}
 }
 
 func (h *trackingHandler[T]) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	if h.visit == nil || h.visit.first(conn) {
-		admission := borrowAdmission(h.rt.get(), conn)
+	admission := borrowAdmission(h.rt.get(), conn)
+	if !admission.live() {
+		return
+	}
+	if h.visits == nil || h.visits.first(conn) {
 		state := h.newState(conn)
 		if !admission.live() {
 			return
@@ -74,9 +77,7 @@ func (h *trackingHandler[T]) FinalizeConn(conn Conn) {
 	if h.secondary {
 		return
 	}
-	if h.visit != nil {
-		h.visit.retire(conn)
-	}
+	delete(h.visits, conn)
 	h.ps.Remove(conn)
 }
 

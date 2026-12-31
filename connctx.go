@@ -197,6 +197,9 @@ type acceptFilterHandler struct {
 func (h *acceptFilterHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
 	rt := h.rt.get()
 	admission := borrowAdmission(rt, conn)
+	if !admission.live() {
+		return
+	}
 	accepted := h.accept(conn, listener)
 	if !admission.live() {
 		return
@@ -300,6 +303,9 @@ func (h *connCtxHandler) runtimeChildren() []any {
 }
 
 func (h *connCtxHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
+	if !h.inputLive(conn) {
+		return
+	}
 	var cc *ConnContext
 	if h.registered {
 		cc = h.contexts.entries[conn]

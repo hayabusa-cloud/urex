@@ -253,7 +253,7 @@ func TestProtocolFactoryCloseAllowsReusedAccept(t *testing.T) {
 }
 
 func TestProtocolAcceptPerInstance(t *testing.T) {
-	const conn = Conn(41)
+	const conn, other = Conn(41), Conn(42)
 	starts := 0
 	session := SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
 		starts++
@@ -261,16 +261,28 @@ func TestProtocolAcceptPerInstance(t *testing.T) {
 	})
 	a, b := session(NoopHandler{}), session(NoopHandler{})
 	root := CombineHandlers(a, b, a, b)
-	rt := newDispatchRuntimeForTest(root, conn)
+	rt := protocolReuseRuntime(root, conn)
+	rt.openConn(other)
 	ctx := context.Background()
 	rt.handler.HandleAccept(ctx, conn, 7)
-	if starts != 2 {
-		t.Fatalf("starts=%d, want one per instance", starts)
+	rt.handler.HandleAccept(ctx, other, 7)
+	if starts != 4 {
+		t.Fatalf("starts=%d, want one per connection and instance", starts)
 	}
 	if n := testing.AllocsPerRun(100, func() {
 		rt.handler.HandleAccept(ctx, conn, 7)
-	}); n != 0 || starts != 2 {
+		rt.handler.HandleAccept(ctx, other, 7)
+	}); n != 0 || starts != 4 {
 		t.Fatalf("repeat visits allocated %g, total starts=%d", n, starts)
+	}
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	rt.openConn(conn)
+	rt.handler.HandleAccept(ctx, conn, 8)
+	rt.handler.HandleAccept(ctx, other, 7)
+	if starts != 6 {
+		t.Fatalf("starts=%d, want only the reused descriptor to start again", starts)
 	}
 }
 

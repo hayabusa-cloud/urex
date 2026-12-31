@@ -22,6 +22,64 @@ type credits int
 func (n credits) Step(delta int) credits { return n + credits(delta) }
 func (n credits) Observe() int           { return int(n) }
 
+func TestBufferedAcceptAcrossLiveConnections(t *testing.T) {
+	var effects, sessions, initializations int
+	peers := make(map[urex.Conn]*sess.Endpoint)
+	app := new(urex.CountingHandler)
+	track, participants := urex.ConnectionTrackingMiddleware(func(urex.Conn) int {
+		initializations++
+		return initializations
+	})
+	roles := urex.SessionMiddleware(func(c urex.Conn, peer *sess.Endpoint) kont.Eff[struct{}] {
+		sessions++
+		if peers[c] == nil {
+			peers[c] = peer
+		}
+		return sess.RecvBind(func(int) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})(track(app))
+	effect := urex.NewEffHandler(nil, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+		effects++
+		return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	shared := urex.CombineHandlers(roles, effect)
+
+	// The direct path sees A then B before the buffered path delivers A then B.
+	var received int
+	var first urex.Conn
+	buffered := urex.AcceptMiddleware(func(next urex.Handler) func(context.Context, urex.Conn, urex.Listener) {
+		var from urex.Listener
+		return func(ctx context.Context, c urex.Conn, l urex.Listener) {
+			received++
+			if received == 1 {
+				first, from = c, l
+				return
+			}
+			next.HandleAccept(ctx, first, from)
+			next.HandleAccept(ctx, c, l)
+		}
+	})(shared)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(shared, buffered))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return received == 1 })
+	if _, ok := participants.Remove(first); !ok {
+		t.Fatal("missing first participant")
+	}
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return received == 2 })
+
+	if effects != 2 || sessions != 2 || initializations != 2 || app.Accepted != 4 {
+		t.Errorf("effects=%d sessions=%d initializations=%d forwarded=%d", effects, sessions, initializations, app.Accepted)
+	}
+	if _, ok := participants.Get(first); ok || participants.Len() != 1 {
+		t.Error("buffered accept changed participant membership")
+	}
+	for c, peer := range peers {
+		if !roles.(urex.SessionWaker).WakeSession(t.Context(), c, peer) {
+			t.Errorf("connection %d lost its original session peer", c)
+		}
+	}
+}
+
 func TestProtocolPolicyStop(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -67,6 +125,8 @@ func TestProtocolPolicyStop(t *testing.T) {
 			}, urex.WithEffGuard(guard))(next)
 			waker := session.(urex.SessionWaker)
 			mux := new(urex.ServeMux)
+			var listener urex.Listener
+			mux.OnAccept(func(_ context.Context, _ urex.Conn, l urex.Listener) { listener = l })
 			mux.HandleAny(session)
 			mux.HandleAny(effect)
 			mux.OnError(func(ctx context.Context, cause error) {
@@ -83,8 +143,12 @@ func TestProtocolPolicyStop(t *testing.T) {
 				}
 				// A wrapper can flush buffered callbacks during notification.
 				for _, h := range []urex.Handler{session, effect} {
+					h.HandleAccept(ctx, conn, listener)
 					h.HandleData(ctx, conn, []byte("pending"))
 					h.HandleWritten(ctx, conn, 1)
+				}
+				if next.Accepted != 2 {
+					t.Errorf("forwarded %d accepts, want only the two live paths", next.Accepted)
 				}
 			})
 			mux.OnClose(func(context.Context, int32) { closed = true })

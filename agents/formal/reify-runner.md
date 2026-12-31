@@ -14,7 +14,7 @@ The factory returns an `Eff`. `kont.Reify` then runs it to the first operation o
 
 ## Ownership across callbacks
 
-Several paths can reach one runner during an accept. Even a role that finishes immediately must start only once. Since Poll excludes interleaved accepts, a registered runner remembers the last descriptor until a matching disconnect. Middleware still delegates each live visit. [History criterion](../../proofs/Urex/Room.lean) · [Receipt test](../../effhandler_internal_test.go)
+Several paths can reach one runner for the same accept. A buffered path can revisit A after B arrives. A registered runner marks each connection before calling its factory and clears that mark on disconnect. Even a role that finishes immediately starts only once. Middleware still delegates each live visit. [History criterion](../../proofs/Urex/Room.lean) · [Interleaved accepts](../../protocol_reentry_test.go) · [Receipt test](../../effhandler_internal_test.go)
 
 The [connection table](../../runtime_bind.go) records who owns the next operation.
 

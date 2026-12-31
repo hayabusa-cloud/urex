@@ -22,7 +22,7 @@ Both decoders discard pending input for every connection before forwarding `Hand
 | Disconnect is delivered | All `WithConnContext` wrappers sharing a map in one runtime see the same entry through the outer disconnect callback. The runtime removes it once that callback returns, even if delivery was suppressed. It also discards remaining session and effect state, except an effect waiting for physical close. |
 | The descriptor closes | A close waiter can resume on the delivered close event. If that event is suppressed, the runtime discards the original waiter. |
 
-If you install the same tracking middleware on two paths in one runtime, `newState` runs once for each accept that reaches either path. Both handlers receive the accept while the connection stays live. If the first handler removes the participant, the second path leaves it removed. Call `ConnectionTrackingMiddleware` separately for independent collections. When calling a standalone handler, deliver each accept once.
+If two paths share a tracking collection in one runtime, only the first visit for each live connection calls `newState`. Both paths forward the accept while the connection stays live. If the first handler removes the participant, a buffered second path leaves it removed even after another connection arrives. Call `ConnectionTrackingMiddleware` separately for independent collections. When calling a standalone handler, deliver each accept once.
 
 An earlier `OnClose` callback can open a connection on the same descriptor and add its participant. Once registered, `ConnectionTrackingMiddleware` forwards the old close without removing the new participant. Let the runtime handle cleanup when closing begins. Passing a runtime to a middleware constructor alone leaves cleanup with the standalone handler until registration.
 
@@ -34,7 +34,7 @@ A runtime-bound mux stops forwarding the current accept, connect, data, or writt
 
 `GuardMiddleware` and `NewGuardedCodeDispatcher` give the registered guards one snapshot of the connection metadata for the event. If a guard closes the connection and returns true, the runtime stops before the next guard. This also applies between guards inherited from different tree prefixes. Each `cove` expression controls its own operands. Register predicates separately when they need a lifetime check between them.
 
-When two paths in a runtime graph reach the same effect or session handler, the first accept visit starts its protocol. This also applies to middleware, even if a session finishes immediately or its guard rejects it. Each path still forwards the accept while the connection stays live. Install separate instances for independent protocols. Route data to each protocol once per intended input. Two data deliveries remain two inputs.
+When two paths reach the same registered effect or session handler, it starts one protocol per connection. If a buffered path revisits A after B arrives, A keeps its original protocol. Middleware forwards each live accept, even if a session finishes immediately or its guard rejects it. Install separate instances for independent protocols. Route data to each protocol once per intended input. Two data deliveries remain two inputs.
 
 Effect and session handlers and their middleware start a protocol in two steps. The factory returns a computation, then `kont.Reify` runs it to the first operation or return. If the factory closes the connection, a runtime-bound handler skips the computation. If the computation closes it, the handler discards any yielded operation before calling its guard.
 
@@ -46,6 +46,7 @@ An `EffHandler` takes a pending reply before calling its guard. A nested callbac
 
 Ordinary work ends when a policy stops an endpoint or the runtime begins closing the connection. On policy failure this happens before `HandleError`. If a wrapper flushes buffered events during notification, runtime-bound handlers apply these rules.
 
+- `MaxConnectionsMiddleware` ignores late accepts and connects. A late accept cannot run a filter, create a context, register a participant or start a protocol.
 - Decoders ignore further input, even a suffix that would complete a message. Guards and code dispatchers skip predicates and event-code extraction.
 - `WithConnContext` and `IdleTimeoutMiddleware` ignore late activity. A new connection on the same descriptor cannot inherit the old idle timestamp.
 - `WakeSession` returns false. Effect and session handlers ignore further data and write callbacks. These callbacks cannot run a reply guard, queue input or displace a pending close. The close waiter can still resume on `HandleClose`.

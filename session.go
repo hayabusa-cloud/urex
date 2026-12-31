@@ -190,8 +190,11 @@ type sessionHandler struct {
 }
 
 func (h *sessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	turn, start := h.rt.begin(conn, h.sessions)
-	if !start {
+	turn, action := h.rt.begin(conn, h.sessions)
+	switch action {
+	case ignoreAccept:
+		return
+	case repeatAccept:
 		h.next.HandleAccept(ctx, conn, listener)
 		return
 	}
@@ -368,8 +371,8 @@ func (h *SessionHandler) runtime() *Runtime { return h.rt.get() }
 // or HandleStop runs during the factory, the handler skips the returned
 // computation. Calling [Runtime.Stop] during dispatch defers teardown.
 func (h *SessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	turn, start := h.rt.begin(conn, h.sessions)
-	if !start {
+	turn, action := h.rt.begin(conn, h.sessions)
+	if action != startProtocol {
 		return
 	}
 	driver, peer := sess.New()
