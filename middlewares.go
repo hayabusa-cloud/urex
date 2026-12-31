@@ -8,7 +8,62 @@
 
 package urex
 
-import "context"
+import (
+	"context"
+	"slices"
+
+	"code.hybscloud.com/cove"
+)
+
+// frameInput gives the outermost call exclusive use of one decoder. Unread
+// wire bytes include a partial message, the current suffix and queued input.
+// Release the whole message charge before lending its bytes to a callback.
+// FinalizeConn removes the decoder and clears running before notification.
+// A replacement on the same descriptor always has its own frameInput.
+type frameInput struct {
+	queued  []cove.View[context.Context, []byte]
+	unread  int
+	running bool
+}
+
+// begin grants the caller the decoder, queues a nested event or reports
+// overflow. The caller passes its borrowed input directly to the decoder.
+func (in *frameInput) begin(ctx context.Context, data []byte, limit int, overflow func()) bool {
+	cost := len(data)
+	if in.running {
+		cost = pendingDataCost(data)
+	}
+	if cost > limit-in.unread {
+		overflow()
+		return false
+	}
+	in.unread += cost
+	if in.running {
+		in.queued = append(in.queued, cove.Observe(ctx, slices.Clone(data)))
+		return false
+	}
+	in.running = true
+	return true
+}
+
+func (in *frameInput) next() (context.Context, []byte, bool) {
+	if len(in.queued) == 0 {
+		in.running = false
+		return nil, nil, false
+	}
+	event := in.queued[0]
+	if len(in.queued) == 1 {
+		in.queued = nil
+	} else {
+		clear(in.queued[:1])
+		in.queued = in.queued[1:]
+	}
+	if len(event.Value) == 0 {
+		// Empty events cost one unit only while queued.
+		in.unread--
+	}
+	return event.Ctx, event.Value, true
+}
 
 // DefaultMessageBoundaryBufferLimit is the maximum number of stream bytes
 // accumulated per connection by MessageBoundaryMiddleware unless replaced
@@ -59,6 +114,10 @@ func WithMessageBoundaryBufferLimit(limit int) MessageBoundaryOption {
 // compacted once after delivery. Capacity remains owned until retirement.
 // Setup and growth may allocate. Delivered slices are mutable callback-scoped
 // views with capacity equal to length; callers must not retain them.
+// Nested data for the same connection is copied and decoded in arrival order
+// after this batch. Unread and queued bytes share the limit. Each queued empty
+// event costs one byte. Disconnect drops the connection's remaining input.
+// HandleStop drops pending input for all connections before forwarding stop.
 func MessageBoundaryMiddleware(boundary func(buf []byte) int, options ...MessageBoundaryOption) Middleware {
 	opts := MessageBoundaryOptions{MaxBufferedBytes: DefaultMessageBoundaryBufferLimit}
 	applyOptions(options, func(option MessageBoundaryOption) {
@@ -73,7 +132,7 @@ func MessageBoundaryMiddleware(boundary func(buf []byte) int, options ...Message
 		return &messageBoundaryHandler{
 			connMiddleware:   newConnMiddleware(next, nil),
 			boundary:         boundary,
-			buffers:          make(map[Conn][]byte),
+			buffers:          make(map[Conn]*messageBuffer),
 			maxBufferedBytes: opts.MaxBufferedBytes,
 		}
 	}
@@ -82,24 +141,37 @@ func MessageBoundaryMiddleware(boundary func(buf []byte) int, options ...Message
 type messageBoundaryHandler struct {
 	connMiddleware
 	boundary         func([]byte) int
-	buffers          map[Conn][]byte
+	buffers          map[Conn]*messageBuffer
 	maxBufferedBytes int
 }
 
-func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	buf := h.buffers[conn]
-	if len(data) > h.maxBufferedBytes-len(buf) {
-		h.fail(ctx, conn)
-		return
-	}
-	buf = append(buf, data...)
-	h.buffers[conn] = buf
-	storage := buf
-	admission := borrowAdmission(h.rt.get(), conn)
+type messageBuffer struct {
+	input frameInput
+	buf   []byte
+}
 
+func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+	b := h.buffers[conn]
+	if b == nil {
+		if !borrowAdmission(h.rt.get(), conn).live() {
+			return
+		}
+		b = new(messageBuffer)
+		h.buffers[conn] = b
+	}
+	run := b.input.begin(ctx, data, h.maxBufferedBytes, func() { h.fail(ctx, conn) })
+	for run {
+		h.decode(ctx, conn, b, data)
+		ctx, data, run = b.input.next()
+	}
+}
+
+func (h *messageBoundaryHandler) decode(ctx context.Context, conn Conn, b *messageBuffer, data []byte) {
+	storage := append(b.buf, data...)
+	buf := storage
 	for {
 		n := h.boundary(buf)
-		if !admission.live() {
+		if !b.input.running {
 			return
 		}
 		if n == 0 {
@@ -107,8 +179,8 @@ func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data
 				// All message borrows have ended; preserve the pending suffix
 				// and the full capacity for the next data event.
 				copy(storage, buf)
-				h.buffers[conn] = storage[:len(buf)]
 			}
+			b.buf = storage[:len(buf)]
 			return
 		}
 		if n < 0 || n > len(buf) {
@@ -116,12 +188,12 @@ func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data
 			return
 		}
 
+		b.input.unread -= n
 		h.next.HandleData(ctx, conn, buf[:n:n])
-		if !admission.live() {
+		if !b.input.running {
 			return
 		}
 		buf = buf[n:]
-		h.buffers[conn] = buf
 	}
 }
 
@@ -140,7 +212,19 @@ func (h *messageBoundaryHandler) HandleDisconnect(ctx context.Context, conn Conn
 	h.next.HandleDisconnect(ctx, conn)
 }
 
-func (h *messageBoundaryHandler) FinalizeConn(conn Conn) { delete(h.buffers, conn) }
+func (h *messageBoundaryHandler) HandleStop(ctx context.Context) {
+	for conn := range h.buffers {
+		h.FinalizeConn(conn)
+	}
+	h.next.HandleStop(ctx)
+}
+
+func (h *messageBoundaryHandler) FinalizeConn(conn Conn) {
+	if b := h.buffers[conn]; b != nil {
+		b.input = frameInput{}
+		delete(h.buffers, conn)
+	}
+}
 
 // LengthPrefixedBoundary returns a boundary function for messages prefixed
 // with a 4-byte big-endian length header. The length includes the header.

@@ -91,6 +91,8 @@ Give copied state a per-connection owner, a finite bound, an overload policy and
 
 Framing retains bounded per-connection copies and cleans them up terminally. `MessageBoundaryMiddleware` must reject accumulation beyond its maximum and delegate cap == len views to protect undispatched suffixes. `FramerMiddleware` has a finite default limit, configurable through `FramerMiddlewareWithLimit` or a stricter `framer.WithReadLimit`. Limits above the largest iobuf tier use exact capacity.
 
+Only the outer data call drives a connection's decoder. [Nested input](../../docs/middleware/safety.md#buffer-lifetime) waits behind unread bytes and shares their limit. Retirement drops both while preserving the active callback's slice through return.
+
 `MessageBoundaryMiddleware` and `FramerMiddleware` are multi-call host middleware: one raw data event may produce several downstream data events. Neither has automatic source shallow-handler correspondence.
 
 ## HandlerTree and CodeDispatcher
