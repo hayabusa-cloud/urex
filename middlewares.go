@@ -151,11 +151,11 @@ type messageBuffer struct {
 }
 
 func (h *messageBoundaryHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+	if !h.inputLive(conn) {
+		return
+	}
 	b := h.buffers[conn]
 	if b == nil {
-		if !borrowAdmission(h.rt.get(), conn).live() {
-			return
-		}
 		b = new(messageBuffer)
 		h.buffers[conn] = b
 	}

@@ -113,14 +113,11 @@ type framerHandler struct {
 }
 
 func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	if len(data) == 0 {
+	if len(data) == 0 || !h.inputLive(conn) {
 		return
 	}
 	cf := h.readers[conn]
 	if cf == nil {
-		if !borrowAdmission(h.rt.get(), conn).live() {
-			return
-		}
 		cf = &connFramer{decoder: h.decoder}
 		h.readers[conn] = cf
 	}

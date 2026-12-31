@@ -55,6 +55,12 @@ func TestCodecBindingOutputAdmission(t *testing.T) {
 	})
 }
 
+func TestCodecBindingEndpointLiveness(t *testing.T) {
+	checkCodecBindings(t, []codecFixture{
+		{"stopped endpoint treated as live", "urex", "policy_state.go", "return s != nil && s.life.Observe().Live", "return s != nil", "*policyState.live differs"},
+	})
+}
+
 func TestCodecBindingClosedError(t *testing.T) {
 	const closed = `ErrClosed = errors.New("urex: closed")`
 	checkCodecBindings(t, []codecFixture{
@@ -165,6 +171,9 @@ func checkCodecBindings(t *testing.T, fixtures []codecFixture) {
 	original, err := selectedCodec(source, map[string]string{}, baseline)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := framedSource(source, baseline); err != nil {
+		t.Fatalf("unmodified urex source: %v", err)
 	}
 	for _, test := range fixtures {
 		t.Run(test.name, func(t *testing.T) {

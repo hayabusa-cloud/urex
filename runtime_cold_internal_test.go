@@ -158,14 +158,18 @@ func TestGuardMiddlewareExpressionBoundRuntimeRejectsAndReports(t *testing.T) {
 		ctxMap,
 		RequireConnExpr("never", expr.False[ConnContext]()),
 	)(rec)
-	rt := withTestSendStorage(&Runtime{
-		handler:  handler,
-		closing:  make(map[Conn]struct{}),
-		connBufs: make(map[Conn][]byte),
-	})
-	bindRuntimeGraph(handler, rt)
-
-	handler.HandleData(context.Background(), conn, []byte("blocked"))
+	rt := newDispatchRuntimeForTest(handler, conn)
+	var closed Conn
+	rt.closeStarter = func(c Conn) error {
+		closed = c
+		return nil
+	}
+	handler.HandleData(t.Context(), conn, []byte("blocked"))
+	if closed != conn {
+		t.Fatalf("closed %d, want %d after guard rejection", closed, conn)
+	}
+	// Retained metadata alone cannot authorize another guard evaluation.
+	handler.HandleData(t.Context(), conn, []byte("late"))
 
 	if rec.data != 0 {
 		t.Fatalf("data calls = %d, want 0 after guard rejection", rec.data)

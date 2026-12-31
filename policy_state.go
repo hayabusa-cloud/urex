@@ -134,6 +134,11 @@ func (p *policyState) lookup(e Endpoint) *policySlot {
 	return s
 }
 
+func (p *policyState) live(e Endpoint) bool {
+	s := p.lookup(e)
+	return s != nil && s.life.Observe().Live
+}
+
 func (p *policyState) reject(e Endpoint) {
 	p.increment(&p.counts.Rejected)
 	p.observe(e, RejectedObservation, 1)

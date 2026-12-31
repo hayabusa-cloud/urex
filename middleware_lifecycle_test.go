@@ -175,6 +175,73 @@ func TestTrackingClosePreservesReplacement(t *testing.T) {
 	}
 }
 
+func TestMiddlewareInputAfterPolicyStop(t *testing.T) {
+	p, err := urex.NewPolicy(urex.PolicyOptions[int]{
+		Residents: 1, Inbound: 1,
+		Rules: []urex.PolicyRule[int]{{At: urex.SendFrontier, Check: func(urex.PolicyView[int]) bool { return false }}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames, lines := new(urex.CountingHandler), new(urex.CountingHandler)
+	contexts := urex.NewConnContextMap()
+	tree := new(urex.HandlerTree)
+	tree.Build()
+	var checks, codes int
+	mux := new(urex.ServeMux)
+	var conn urex.Conn
+	mux.OnAccept(func(_ context.Context, c urex.Conn, _ urex.Listener) { conn = c })
+	handlers := []urex.Handler{
+		urex.FramerMiddleware()(frames),
+		urex.MessageBoundaryMiddleware(urex.LineBoundary())(lines),
+		urex.WithConnContext(contexts)(urex.NoopHandler{}),
+		urex.GuardMiddleware(nil, contexts, urex.RequireConn("live", func(urex.ConnContext) bool {
+			checks++
+			return true
+		}))(urex.NoopHandler{}),
+		urex.NewCodeDispatcher(tree, urex.NoopHandler{}, func([]byte) urex.EventCode {
+			codes++
+			return 1
+		}),
+	}
+	for _, h := range handlers {
+		mux.HandleAny(h)
+	}
+	var notified bool
+	mux.OnError(func(ctx context.Context, cause error) {
+		if cause != urex.ErrPolicyGuard {
+			t.Errorf("unexpected error %v", cause)
+			return
+		}
+		notified = true
+		cc := contexts.Lookup(conn)
+		before := cc.LastDataAt
+		// A wrapper flushes a suffix that would complete both messages.
+		for _, h := range handlers {
+			h.HandleData(ctx, conn, []byte{'\n'})
+		}
+		if cc.LastDataAt != before {
+			t.Error("recorded activity after policy stop")
+		}
+	})
+	rt := policyRuntime(t, p, mux, true)
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return frames.Accepted != 0 })
+	checkInput := func(phase string) {
+		t.Helper()
+		if frames.Received != 1 || lines.Received != 2 || checks != 1 || codes != 1 {
+			t.Fatalf("%s: frames=%d lines=%d checks=%d codes=%d", phase, frames.Received, lines.Received, checks, codes)
+		}
+	}
+	// One complete frame and line, followed by a partial message in each.
+	mux.HandleData(t.Context(), conn, []byte{1, '\n', 1})
+	checkInput("live input")
+	if err := rt.Send(conn, []byte("send")); err != urex.ErrPolicyGuard || !notified {
+		t.Fatalf("send=%v notified=%v", err, notified)
+	}
+	checkInput("after stop")
+}
+
 func TestIdleTimeoutRetiresWithoutNotifications(t *testing.T) {
 	forwardConnect := true
 	// The second admission is outside this idle policy. Its reused descriptor
@@ -192,6 +259,11 @@ func TestIdleTimeoutRetiresWithoutNotifications(t *testing.T) {
 	connected, closed, ticks := 0, 0, 0
 	events := new(urex.ServeMux)
 	events.OnConnect(func(context.Context, urex.Conn) { connected++ })
+	events.OnDisconnect(func(ctx context.Context, conn urex.Conn) {
+		// Buffered callbacks must not recreate the finalized idle timestamp.
+		h.HandleData(ctx, conn, []byte("pending"))
+		h.HandleWritten(ctx, conn, 1)
+	})
 	events.OnClose(func(context.Context, int32) { closed++ })
 	events.OnTicked(func(context.Context, int, time.Time) bool {
 		ticks++
