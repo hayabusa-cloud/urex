@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/kont"
@@ -226,7 +226,7 @@ func TestConnectionFanoutStopsAfterReuse(t *testing.T) {
 				}
 			case "effect":
 				handler = urex.EffMiddleware(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-					return retire(conn, urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+					return retire(conn, urex.RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 						return kont.Pure(struct{}{})
 					}))
 				})(next)
@@ -412,12 +412,12 @@ func TestProtocolGuardCleanupPreservesReplacement(t *testing.T) {
 			var protocol urex.Handler
 			if mode == "effect" {
 				protocol = urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-					return urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
-				}, urex.WithEffGuardExpr(cove.ExprFalse[urex.ConnContext]()))
+					return urex.RecvBind(conn, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+				}, urex.WithEffGuardExpr(expr.False[urex.ConnContext]()))
 			} else {
 				protocol = urex.NewSessionHandler(nil, func(urex.Conn, *sess.Endpoint, *urex.Runtime) kont.Eff[struct{}] {
 					return sess.RecvBind(func(int) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
-				}, urex.WithSessionGuardExpr(cove.ExprFalse[urex.ConnContext]()))
+				}, urex.WithSessionGuardExpr(expr.False[urex.ConnContext]()))
 			}
 			rt = newLifetimeRuntime(t, urex.CombineHandlers(protocol, mux))
 			lifetimeClient(t, rt)
@@ -467,9 +467,9 @@ func TestDataCallbacksPreserveReplacement(t *testing.T) {
 				})
 			case "guard", "dispatch-guard":
 				contexts := urex.NewConnContextMap()
-				guard := cove.ExprFalse[urex.ConnContext]()
+				guard := expr.False[urex.ConnContext]()
 				if mode == "guard" {
-					handler = urex.GuardExprMiddleware(nil, contexts, urex.RequireConnExpr("deny", guard))(next)
+					handler = urex.GuardMiddleware(nil, contexts, urex.RequireConnExpr("deny", guard))(next)
 				} else {
 					tree := new(urex.HandlerTree)
 					tree.Register(1, next)
@@ -493,9 +493,9 @@ func TestDataCallbacksPreserveReplacement(t *testing.T) {
 					handler = urex.GuardMiddleware(nil, contexts,
 						urex.RequireConn("first", first), urex.RequireConn("second", second))(next)
 				case "guard-expressions":
-					handler = urex.GuardExprMiddleware(nil, contexts,
-						urex.RequireConnExpr("first", cove.ExprAtom(first)),
-						urex.RequireConnExpr("second", cove.ExprAtom(second)))(next)
+					handler = urex.GuardMiddleware(nil, contexts,
+						urex.RequireConnExpr("first", expr.Atom(first)),
+						urex.RequireConnExpr("second", expr.Atom(second)))(next)
 				default:
 					tree := new(urex.HandlerTree)
 					tree.Register(1, next)
@@ -503,8 +503,8 @@ func TestDataCallbacksPreserveReplacement(t *testing.T) {
 					if mode == "inherited-guard" {
 						depth = 0
 					}
-					tree.UseGuard(1, depth, cove.ExprAtom(first))
-					tree.UseGuard(1, 16, cove.ExprAtom(second))
+					tree.UseGuard(1, depth, expr.Atom(first))
+					tree.UseGuard(1, 16, expr.Atom(second))
 					tree.Build()
 					handler = urex.NewGuardedCodeDispatcher(tree, next, func([]byte) urex.EventCode { return 1 }, contexts, nil)
 				}

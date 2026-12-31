@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 )
 
 // Both implementations use the same grammar, guard and handlers. Only the
@@ -21,7 +22,7 @@ import (
 type lookupSet struct {
 	table     *Table[bool, int, int]
 	limits    Limits
-	guard     cove.ReqExpr[bool]
+	guard     expr.Req[bool]
 	codes     map[uint16]Handler[bool, int, int]
 	paths     map[string]Handler[bool, int, int]
 	hit, miss []Name
@@ -46,7 +47,7 @@ func (s *lookupSet) byMap(n Name, v cove.View[bool, int]) (int, Status) {
 	if h == nil {
 		return 0, Miss
 	}
-	if !cove.NeedExpr(v.Ctx, s.guard) {
+	if !s.guard.Eval(v.Ctx) {
 		return 0, Denied
 	}
 	return h(v), Hit
@@ -55,7 +56,7 @@ func (s *lookupSet) byMap(n Name, v cove.View[bool, int]) (int, Status) {
 func newLookupSet(t testing.TB, kind string, size int) *lookupSet {
 	t.Helper()
 	s := &lookupSet{
-		guard: cove.ExprAtom(func(grant bool) bool { return grant }),
+		guard: expr.Atom(func(grant bool) bool { return grant }),
 		hit:   make([]Name, size),
 		miss:  make([]Name, size),
 	}
@@ -252,7 +253,7 @@ func TestDirectPlacement(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		r := New[bool, int, int](Limits{PathBytes: 2, Depth: 1})
 		made, guards := 0, 0
-		r.Require(cove.ExprAtom(func(grant bool) bool {
+		r.Require(expr.Atom(func(grant bool) bool {
 			guards++
 			return grant
 		}))
@@ -408,7 +409,7 @@ func TestCodeCutover(t *testing.T) {
 func newSplitSet(t testing.TB, r *Routes[bool, int, int]) (*lookupSet, []Name) {
 	t.Helper()
 	s := &lookupSet{
-		guard: cove.ExprAtom(func(grant bool) bool { return grant }),
+		guard: expr.Atom(func(grant bool) bool { return grant }),
 		codes: make(map[uint16]Handler[bool, int, int], 3072),
 	}
 	r.Require(s.guard)
@@ -523,7 +524,7 @@ func TestPathSuffix(t *testing.T) {
 				continue
 			}
 			g := r.Group()
-			g.Require(cove.ExprAtom(func(owner int) bool { return owner == i }))
+			g.Require(expr.Atom(func(owner int) bool { return owner == i }))
 			g.Action(func(cove.View[int, int]) int { return i }, names[i]...)
 		}
 		table, err := r.Build()
@@ -644,7 +645,7 @@ func TestPathWindowCost(t *testing.T) {
 func newPathSet(t testing.TB) (*lookupSet, []Name) {
 	t.Helper()
 	s := &lookupSet{
-		guard:  cove.ExprAtom(func(grant bool) bool { return grant }),
+		guard:  expr.Atom(func(grant bool) bool { return grant }),
 		limits: Limits{PathBytes: 7, Depth: 2},
 		codes:  make(map[uint16]Handler[bool, int, int]),
 		paths:  make(map[string]Handler[bool, int, int]),

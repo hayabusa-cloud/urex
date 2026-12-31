@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	"code.hybscloud.com/cove/step"
 )
 
 // ConnContext carries ambient metadata for a connection.
@@ -28,10 +30,10 @@ type ConnContext struct {
 // ConnView is a cove.View pairing a [ConnContext] with a focused value.
 type ConnView[A any] = cove.View[ConnContext, A]
 
-// ConnSuspensionView is a cove.SuspensionView carrying ConnContext
+// ConnSuspensionView is a step.View carrying ConnContext
 // through effect suspension boundaries. It is the contextualized
 // suspension type used by [EffHandler] and [SessionHandler].
-type ConnSuspensionView = cove.SuspensionView[ConnContext, struct{}]
+type ConnSuspensionView = step.View[ConnContext, struct{}]
 
 // evolveLastDataAt is the context-evolution function for data progress.
 // It advances LastDataAt to the current time, implementing the
@@ -57,52 +59,35 @@ func Observe[A any](cc ConnContext, value A) ConnView[A] {
 	return cove.Observe[ConnContext, A](cc, value)
 }
 
-// ConnRequirement is a cove.Req for connection context predicates.
+// ConnRequirement is a [cove.Req] on connection context. Use [cove.True] for a
+// requirement that always succeeds.
 type ConnRequirement = cove.Req[ConnContext]
 
 // ConnRule is a named cove.Rule for connection context invariants.
 type ConnRule = cove.Rule[ConnContext]
 
-// ConnReqExpr is a cove.ReqExpr for data-driven connection context
-// predicates. Unlike [ConnRequirement] (a closure), ConnReqExpr is
-// composable via [cove.ExprAll], [cove.ExprAny], [cove.ExprNot] and
-// transportable via [cove.ExprPullback]. The zero value is ExprTrue.
-type ConnReqExpr = cove.ReqExpr[ConnContext]
-
-// ConnRuleExpr is a named cove.RuleExpr for data-driven connection
-// context invariants.
-type ConnRuleExpr = cove.RuleExpr[ConnContext]
+// ConnReqExpr is a connection predicate built with [expr.All], [expr.Any],
+// [expr.Not] and [expr.Pullback]. Its zero value is unset. Use [expr.True]
+// for an expression that always succeeds.
+type ConnReqExpr = expr.Req[ConnContext]
 
 // RequireConn creates a named rule for connection context.
+// It panics if name is empty or check is nil.
 func RequireConn(name string, check ConnRequirement) ConnRule {
 	return cove.Require[ConnContext](name, check)
 }
 
-// RequireConnExpr creates a named Expr-world rule for connection context.
-func RequireConnExpr(name string, check ConnReqExpr) ConnRuleExpr {
-	return cove.RequireExpr[ConnContext](name, check)
+// RequireConnExpr binds a name to an expression for use with [GuardMiddleware]
+// or [GuardConn]. Keep borrowed operands unchanged while the rule is in use.
+// It panics if name is empty or check is unset.
+func RequireConnExpr(name string, check ConnReqExpr) ConnRule {
+	return RequireConn(name, check.Predicate())
 }
 
-func reifyConnRequirement(req ConnRequirement) ConnReqExpr {
-	return cove.ReifyReq(req)
-}
-
-func reifyConnRule(rule ConnRule) ConnRuleExpr {
-	return ConnRuleExpr{
-		Name:  rule.Name,
-		Check: reifyConnRequirement(rule.Check),
+func requireConnCheck(check ConnRequirement) {
+	if check == nil {
+		panic("urex: nil connection requirement")
 	}
-}
-
-func reifyConnRules(rules []ConnRule) []ConnRuleExpr {
-	if len(rules) == 0 {
-		return nil
-	}
-	exprRules := make([]ConnRuleExpr, len(rules))
-	for i := range rules {
-		exprRules[i] = reifyConnRule(rules[i])
-	}
-	return exprRules
 }
 
 // IsAlive returns a requirement that checks if a connection is valid.
@@ -112,13 +97,8 @@ func IsAlive() ConnRequirement {
 	}
 }
 
-// IsAliveExpr returns an Expr-world requirement that checks if a
-// connection is valid. Composable via [cove.ExprAll], [cove.ExprAny].
-func IsAliveExpr() ConnReqExpr {
-	return cove.ExprAtom(func(cc ConnContext) bool {
-		return cc.Conn >= 0
-	})
-}
+// IsAliveExpr returns [IsAlive] as an expression.
+func IsAliveExpr() ConnReqExpr { return expr.Atom(IsAlive()) }
 
 // IdleLessThan returns a requirement that checks if a connection's
 // idle time is within the specified duration.
@@ -128,12 +108,9 @@ func IdleLessThan(maxIdle time.Duration) ConnRequirement {
 	}
 }
 
-// IdleLessThanExpr returns an Expr-world requirement that checks if a
-// connection's idle time is within the specified duration.
+// IdleLessThanExpr returns [IdleLessThan] as an expression.
 func IdleLessThanExpr(maxIdle time.Duration) ConnReqExpr {
-	return cove.ExprAtom(func(cc ConnContext) bool {
-		return time.Since(cc.LastDataAt) < maxIdle
-	})
+	return expr.Atom(IdleLessThan(maxIdle))
 }
 
 // ConnContextMap stores connection metadata for one event-loop goroutine.
@@ -181,12 +158,12 @@ func (m *ConnContextMap) Len() int {
 // number of active connections (tracked by the given [ConnContextMap])
 // is at or below maxConns. The guard captures the map reference and
 // evaluates connection count at check time, making it suitable for
-// [GuardExprMiddleware], [HandlerTree.UseGuard], or handler guard options.
+// [GuardMiddleware], [HandlerTree.UseGuard], or handler guard options.
 //
 // The ConnContext argument is ignored; the guard depends on aggregate
 // state rather than individual connection state.
 func ConnCountGuardExpr(m *ConnContextMap, maxConns int) ConnReqExpr {
-	return cove.ExprAtom(func(_ ConnContext) bool {
+	return expr.Atom(func(_ ConnContext) bool {
 		return m.Len() <= maxConns
 	})
 }
@@ -234,22 +211,20 @@ func (h *acceptFilterHandler) HandleAccept(ctx context.Context, conn Conn, liste
 func (h *acceptFilterHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
 func (h *acceptFilterHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
-// PullbackConnGuard projects a guard defined over a broader context B
-// through a projection function, producing a [ConnReqExpr]. This uses
-// [cove.ExprPullback] to transport guard semantics across context
-// boundaries without rewriting the guard logic.
+// PullbackConnGuard adapts a guard on B to a [ConnContext] using [expr.Pullback].
+// It panics if guard is unset or project is nil.
 //
 // Example applying a listener-scoped guard to connection context:
 //
 //	type ListenerCtx struct{ Listener urex.Listener }
-//	listenerGuard := cove.ExprAtom(func(lc ListenerCtx) bool {
+//	listenerGuard := expr.Atom(func(lc ListenerCtx) bool {
 //	    return lc.Listener >= 0
 //	})
 //	connGuard := urex.PullbackConnGuard(listenerGuard, func(cc urex.ConnContext) ListenerCtx {
 //	    return ListenerCtx{Listener: cc.Listener}
 //	})
-func PullbackConnGuard[B any](guard cove.ReqExpr[B], project func(ConnContext) B) ConnReqExpr {
-	return cove.ExprPullback(guard, project)
+func PullbackConnGuard[B any](guard expr.Req[B], project func(ConnContext) B) ConnReqExpr {
+	return expr.Pullback(guard, project)
 }
 
 // CheckedConn is a [Conn] value paired with a boolean context requirement.
@@ -262,34 +237,22 @@ type CheckedConn = cove.Checked[ConnContext, Conn]
 // yields a [ConnView] and report when the rule holds.
 type GuardedConn = cove.Guarded[ConnContext, Conn]
 
-// CheckedConnExpr is the Expr-world counterpart of [CheckedConn].
-// The requirement is a composable [ConnReqExpr].
-type CheckedConnExpr = cove.CheckedExpr[ConnContext, Conn]
-
-// GuardedConnExpr is the Expr-world counterpart of [GuardedConn].
-// The rule is a composable [ConnRuleExpr].
-type GuardedConnExpr = cove.GuardedExpr[ConnContext, Conn]
-
 // CheckConn creates a [CheckedConn] pairing conn with a boolean requirement.
+// It panics if req is nil.
 func CheckConn(req ConnRequirement, conn Conn) CheckedConn {
 	return cove.Guard[ConnContext, Conn](req, conn)
 }
 
 // GuardConn creates a [GuardedConn] pairing conn with a named rule.
+// It panics if rule.Check is nil.
 func GuardConn(rule ConnRule, conn Conn) GuardedConn {
 	return cove.GuardRule[ConnContext, Conn](rule, conn)
 }
 
-// CheckConnExpr creates a [CheckedConnExpr] pairing conn with an
-// Expr-world requirement.
-func CheckConnExpr(req ConnReqExpr, conn Conn) CheckedConnExpr {
-	return cove.GuardExpr[ConnContext, Conn](req, conn)
-}
-
-// GuardConnExpr creates a [GuardedConnExpr] pairing conn with an
-// Expr-world named rule.
-func GuardConnExpr(rule ConnRuleExpr, conn Conn) GuardedConnExpr {
-	return cove.GuardRuleExpr[ConnContext, Conn](rule, conn)
+// CheckConnExpr pairs conn with a connection expression. Keep borrowed
+// operands unchanged while the [CheckedConn] is in use. It panics if req is unset.
+func CheckConnExpr(req ConnReqExpr, conn Conn) CheckedConn {
+	return CheckConn(req.Predicate(), conn)
 }
 
 // connCtxKey is the Go context key for ConnContext storage.
@@ -374,37 +337,17 @@ func (h *connCtxHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 // Rules see one context snapshot. If a rule closes the connection, no
 // later rule or downstream data handler runs for that event.
 //
-// It uses the [ConnContextMap] for zero-allocation lookup in the data hot path.
-// Closure-form rules are reified once at middleware construction so the steady
-// path reuses the same Expr-world handler as [GuardExprMiddleware]. If the
-// connection has no ConnContext, events pass through. If rt is nil during
-// setup, [NewRuntime] binds the middleware automatically when the final handler
-// graph is installed.
+// GuardMiddleware copies the rule list at construction and panics if any
+// rule has a nil check. Use [RequireConnExpr] to register an expression.
+// Each expression controls the evaluation of its own operands. Events without
+// a connection context pass through. If rt is nil, [NewRuntime] binds the middleware.
 func GuardMiddleware(rt *Runtime, m *ConnContextMap, rules ...ConnRule) Middleware {
-	return guardMiddleware(rt, m, reifyConnRules(rules))
-}
-
-// GuardExprMiddleware creates a [Middleware] that checks [ConnRuleExpr]
-// invariants before passing data events to the next handler. This is
-// the Expr-world counterpart of [GuardMiddleware]: rules are data-driven
-// and composable via [cove.ExprAll], [cove.ExprAny], [cove.ExprNot],
-// and transportable via [cove.PullbackRuleExpr].
-// The rule list is copied at construction. Expressions keep their original
-// operands and evaluate against one snapshot of the connection context.
-// A runtime checks for retirement between registered rules. Each expression
-// controls the evaluation of its own operands.
-//
-// If any rule fails, the connection is closed via the runtime and the
-// data event is suppressed. If the connection has no ConnContext, events
-// pass through. If rt is nil during setup, [NewRuntime] binds the middleware
-// automatically when the final handler graph is installed.
-func GuardExprMiddleware(rt *Runtime, m *ConnContextMap, rules ...ConnRuleExpr) Middleware {
-	return guardMiddleware(rt, m, slices.Clone(rules))
-}
-
-func guardMiddleware(rt *Runtime, m *ConnContextMap, rules []ConnRuleExpr) Middleware {
+	for _, rule := range rules {
+		requireConnCheck(rule.Check)
+	}
+	rules = slices.Clone(rules)
 	return func(next Handler) Handler {
-		return &guardExprHandler{
+		return &guardHandler{
 			delegatingHandler: delegatingHandler{next: next},
 			rt:                runtimeRef{rt: rt},
 			contexts:          (*connContextBinding)(m),
@@ -413,14 +356,14 @@ func guardMiddleware(rt *Runtime, m *ConnContextMap, rules []ConnRuleExpr) Middl
 	}
 }
 
-type guardExprHandler struct {
+type guardHandler struct {
 	delegatingHandler
 	rt       runtimeRef
 	contexts *connContextBinding
-	rules    []ConnRuleExpr
+	rules    []ConnRule
 }
 
-func (h *guardExprHandler) runtimeChildren() []any {
+func (h *guardHandler) runtimeChildren() []any {
 	return []any{h.next, h.contexts}
 }
 
@@ -433,8 +376,8 @@ type guardedEvent struct {
 	admission callbackAdmission
 }
 
-func (e *guardedEvent) check(ctx context.Context, rule ConnRuleExpr) bool {
-	report := cove.CheckRuleExpr(e.view, rule)
+func (e *guardedEvent) check(ctx context.Context, rule ConnRule) bool {
+	report := cove.CheckRule(e.view, rule)
 	if !report.OK() {
 		if e.rt != nil {
 			e.rt.handler.HandleError(ctx, &GuardViolation{Conn: e.conn, Failed: report.FailedRule()})
@@ -447,7 +390,7 @@ func (e *guardedEvent) check(ctx context.Context, rule ConnRuleExpr) bool {
 	return e.admission.live()
 }
 
-func (h *guardExprHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+func (h *guardHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 	rt := h.rt.get()
 	admission := borrowAdmission(rt, conn)
 	if cc := h.contexts.entries[conn]; cc != nil && len(h.rules) != 0 {
@@ -463,5 +406,5 @@ func (h *guardExprHandler) HandleData(ctx context.Context, conn Conn, data []byt
 	h.next.HandleData(ctx, conn, data)
 }
 
-func (h *guardExprHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
-func (h *guardExprHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
+func (h *guardHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
+func (h *guardHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }

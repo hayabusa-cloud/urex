@@ -11,7 +11,8 @@ import (
 	"errors"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/uring"
 )
@@ -56,8 +57,8 @@ func TestEffHandlerSendWouldBlockArmsWrittenWait(t *testing.T) {
 	h.HandleAccept(context.Background(), conn, 7)
 
 	cc := h.conns[conn]
-	if cc == nil || cc.waitKind != waitWritten {
-		t.Fatalf("wait state = %#v, want waitWritten", cc)
+	if !waitingFor[SendDataOp](cc) {
+		t.Fatalf("wait state = %#v, want write", cc)
 	}
 	if !rt.sends[conn].waiting[rawSend] {
 		t.Fatal("send backpressure should leave conn pending for resubmit")
@@ -70,22 +71,20 @@ func TestEffHandlerSendWouldBlockArmsWrittenWait(t *testing.T) {
 func newEffSuspensionView(t *testing.T, conn Conn, listener Listener, eff kont.Eff[struct{}]) ConnSuspensionView {
 	t.Helper()
 
-	_, susp := kont.StepExpr(kont.Reify(eff))
-	if susp == nil {
+	_, sv := step.StartExpr(NewConnContext(conn, listener), kont.Reify(eff))
+	if sv.Completed() {
 		t.Fatal("expected initial suspension")
 	}
-	return cove.ObserveSuspension[ConnContext, struct{}](NewConnContext(conn, listener), susp)
+	return sv
 }
 
 func TestEffHandlerWrittenCompletionAdvancesToRecvWait(t *testing.T) {
 	const conn = Conn(322)
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv: newEffSuspensionView(t, conn, 7, SendThen(conn, []byte("payload"), RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		sv: newEffSuspensionView(t, conn, 7, SendThen(conn, []byte("payload"), RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		}))),
-		waitKind: waitWritten,
-		waitConn: conn,
 	}
 	h.conns[conn] = cc
 	before := cc.sv.Ctx
@@ -93,8 +92,8 @@ func TestEffHandlerWrittenCompletionAdvancesToRecvWait(t *testing.T) {
 	h.HandleWritten(context.Background(), conn, len("payload"))
 
 	cc = h.conns[conn]
-	if cc == nil || cc.waitKind != waitData || cc.waitConn != conn {
-		t.Fatalf("advanced wait state = %#v, want waitData on conn %d", cc, conn)
+	if !waitingFor[RecvDataOp](cc) || cc.sv.Ask().Conn != conn {
+		t.Fatalf("advanced wait state = %#v, want receive on conn %d", cc, conn)
 	}
 	after := cc.sv.Ctx
 	if !after.LastDataAt.Equal(before.LastDataAt) {
@@ -109,9 +108,7 @@ func TestEffHandlerWrittenTerminalCompletionClearsContinuation(t *testing.T) {
 	const conn = Conn(323)
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv:       newEffSuspensionView(t, conn, 7, SendThen(conn, []byte("payload"), kont.Pure[struct{}](struct{}{}))),
-		waitKind: waitWritten,
-		waitConn: conn,
+		sv: newEffSuspensionView(t, conn, 7, SendThen(conn, []byte("payload"), kont.Pure[struct{}](struct{}{}))),
 	}
 	h.conns[conn] = cc
 
@@ -133,10 +130,10 @@ func TestEffHandlerAcceptGuardRejectsAndReports(t *testing.T) {
 		closing:  make(map[Conn]struct{}),
 	})
 	h := NewEffHandler(rt, func(conn Conn, _ *Runtime) kont.Eff[struct{}] {
-		return RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		return RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		})
-	}, WithEffGuardExpr(cove.ExprFalse[ConnContext]()))
+	}, WithEffGuardExpr(expr.False[ConnContext]()))
 
 	const conn = Conn(324)
 	rt.openConn(conn)
@@ -199,7 +196,7 @@ func TestEffHandlerRejectsConnectionAffinityViolations(t *testing.T) {
 		{
 			name: "recv",
 			eff: kont.Then[kont.Resumed, []byte, struct{}](
-				PerformRecv(foreign, nil),
+				PerformRecv(foreign),
 				kont.Pure(struct{}{}),
 			),
 		},
@@ -266,7 +263,7 @@ func TestSharedEffectAcceptPreservesReceipt(t *testing.T) {
 				starts++
 				return kont.Bind(PerformSend(c, []byte("x")), func(int) kont.Eff[struct{}] {
 					resumes++
-					return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] {
+					return RecvBind(c, func([]byte) kont.Eff[struct{}] {
 						return kont.Pure(struct{}{})
 					})
 				})
@@ -354,7 +351,7 @@ func TestEffectWrittenClaimsOneResultAcrossPaths(t *testing.T) {
 			results = append(results, n)
 			return kont.Bind(PerformSend(c, []byte("two")), func(n int) kont.Eff[struct{}] {
 				results = append(results, n)
-				return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return PerformClose(c) })
+				return RecvBind(c, func([]byte) kont.Eff[struct{}] { return PerformClose(c) })
 			})
 		})
 	}, WithEffGuard(func(ConnContext) bool {
@@ -385,7 +382,7 @@ func TestEffectWrittenClaimsOneResultAcrossPaths(t *testing.T) {
 		t.Fatalf("results=%v, want one original result and successor in the same slot", results)
 	}
 	rt.onSend(ctx, &uring.CQEView{Res: 3}, int32(conn))
-	if len(results) != 2 || results[1] != 3 || state.items != 0 || h.conns[conn] == nil || h.conns[conn].waitKind != waitData {
+	if len(results) != 2 || results[1] != 3 || state.items != 0 || !waitingFor[RecvDataOp](h.conns[conn]) {
 		t.Fatalf("results=%v, want two completed sends and a live receive wait", results)
 	}
 }
@@ -416,7 +413,7 @@ func TestSuppressedWrittenPreservesReplacement(t *testing.T) {
 	if old == nil || old.sv.Suspension != nil {
 		t.Fatal("disconnect retained the original wait")
 	}
-	if cc := h.conns[conn]; cc == nil || cc.sv.Ctx.Listener != 8 || cc.waitKind != waitWritten || cc.admission != rt.sends[conn] {
+	if cc := h.conns[conn]; !waitingFor[SendDataOp](cc) || cc.sv.Ask().Listener != 8 || cc.admission != rt.sends[conn] {
 		t.Fatal("unclaimed receipt retired a replacement")
 	}
 }
@@ -433,7 +430,7 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 	})
 	first.rt = rt
 	eff := NewEffHandler(rt, func(conn Conn, _ *Runtime) kont.Eff[struct{}] {
-		return SendThen(conn, []byte("effect"), RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		return SendThen(conn, []byte("effect"), RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure(struct{}{})
 		}))
 	})
@@ -449,8 +446,8 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 		t.Fatalf("first Send: %v", first.err)
 	}
 	cc := eff.conns[conn]
-	if cc == nil || cc.waitKind != waitWritten || cc.waitReceipt == 0 {
-		t.Fatalf("effect wait = %#v, want receipt-indexed waitWritten", cc)
+	if !waitingFor[SendDataOp](cc) || cc.waitReceipt == 0 {
+		t.Fatalf("effect wait = %#v, want receipt-indexed write", cc)
 	}
 	state := rt.sends[conn]
 	if state == nil || state.items != 2 {
@@ -462,7 +459,7 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 
 	rt.onSend(context.Background(), &uring.CQEView{Res: int32(len(first.data))}, int32(conn))
 	cc = eff.conns[conn]
-	if cc == nil || cc.waitKind != waitWritten {
+	if !waitingFor[SendDataOp](cc) {
 		t.Fatalf("foreign completion advanced effect wait: %#v", cc)
 	}
 	state = rt.sends[conn]
@@ -472,8 +469,8 @@ func TestEffHandlerWrittenCompletionCorrelatesLogicalSend(t *testing.T) {
 
 	rt.onSend(context.Background(), &uring.CQEView{Res: int32(len("effect"))}, int32(conn))
 	cc = eff.conns[conn]
-	if cc == nil || cc.waitKind != waitData || cc.waitReceipt != 0 {
-		t.Fatalf("matched completion wait = %#v, want unreceipted waitData", cc)
+	if !waitingFor[RecvDataOp](cc) || cc.waitReceipt != 0 {
+		t.Fatalf("matched completion wait = %#v, want unreceipted receive", cc)
 	}
 	if submissions != 2 {
 		t.Fatalf("send submissions = %d, want 2", submissions)
@@ -484,9 +481,7 @@ func TestEffHandlerDisconnectPreservesCloseWait(t *testing.T) {
 	const conn = Conn(326)
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv:       newEffSuspensionView(t, conn, 7, CloseThen(conn, kont.Pure[struct{}](struct{}{}))),
-		waitKind: waitClose,
-		waitConn: conn,
+		sv: newEffSuspensionView(t, conn, 7, CloseThen(conn, kont.Pure[struct{}](struct{}{}))),
 	}
 	h.conns[conn] = cc
 
@@ -495,8 +490,8 @@ func TestEffHandlerDisconnectPreservesCloseWait(t *testing.T) {
 	if h.conns[conn] != cc {
 		t.Fatal("disconnect while waiting for close completion should preserve continuation")
 	}
-	if cc.sv.Suspension == nil || cc.waitKind != waitClose || cc.waitConn != conn {
-		t.Fatalf("close wait state = %#v, want live waitClose for conn %d", cc, conn)
+	if !waitingFor[CloseConnOp](cc) || cc.sv.Ask().Conn != conn {
+		t.Fatalf("close wait state = %#v, want live close for conn %d", cc, conn)
 	}
 }
 
@@ -508,13 +503,11 @@ func TestEffHandlerResumeGuardFailureReportsAndDiscards(t *testing.T) {
 		closing:  make(map[Conn]struct{}),
 	})
 	const conn = Conn(327)
-	h := NewEffHandler(rt, nil, WithEffGuardExpr(cove.ExprFalse[ConnContext]()))
+	h := NewEffHandler(rt, nil, WithEffGuardExpr(expr.False[ConnContext]()))
 	cc := &connCont{
-		sv: newEffSuspensionView(t, conn, 7, RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		sv: newEffSuspensionView(t, conn, 7, RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		})),
-		waitKind: waitData,
-		waitConn: conn,
 	}
 	h.conns[conn] = cc
 
@@ -539,11 +532,9 @@ func TestEffHandlerStopDiscardsContinuations(t *testing.T) {
 	const conn = Conn(328)
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv: newEffSuspensionView(t, conn, 7, RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		sv: newEffSuspensionView(t, conn, 7, RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		})),
-		waitKind: waitData,
-		waitConn: conn,
 	}
 	h.conns[conn] = cc
 
@@ -560,18 +551,16 @@ func TestEffHandlerStopDiscardsContinuations(t *testing.T) {
 func TestEffHandlerQueuesPipelinedDataUntilReceiveWait(t *testing.T) {
 	const conn = Conn(330)
 	var received []string
-	eff := SendThen(conn, []byte("outbound"), RecvBind(conn, nil, func(first []byte) kont.Eff[struct{}] {
+	eff := SendThen(conn, []byte("outbound"), RecvBind(conn, func(first []byte) kont.Eff[struct{}] {
 		received = append(received, string(first))
-		return RecvBind(conn, nil, func(second []byte) kont.Eff[struct{}] {
+		return RecvBind(conn, func(second []byte) kont.Eff[struct{}] {
 			received = append(received, string(second))
 			return kont.Pure(struct{}{})
 		})
 	}))
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv:       newEffSuspensionView(t, conn, 7, eff),
-		waitKind: waitWritten,
-		waitConn: conn,
+		sv: newEffSuspensionView(t, conn, 7, eff),
 	}
 	h.conns[conn] = cc
 
@@ -598,20 +587,55 @@ func TestEffHandlerQueuesPipelinedDataUntilReceiveWait(t *testing.T) {
 	}
 }
 
+func TestEffHandlerPreservesEmptyReceives(t *testing.T) {
+	const conn = Conn(1)
+	for _, path := range []string{"direct", "queued"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			var got [][]byte
+			role := RecvBind(conn, func(first []byte) kont.Eff[struct{}] {
+				got = append(got, first)
+				return RecvBind(conn, func(second []byte) kont.Eff[struct{}] {
+					got = append(got, second)
+					return kont.Pure(struct{}{})
+				})
+			})
+			if path == "queued" {
+				role = SendThen(conn, []byte("x"), role)
+			}
+			h := NewEffHandler(nil, nil, WithEffPendingDataLimit(2))
+			cc := &connCont{sv: newEffSuspensionView(t, conn, 7, role)}
+			h.park(cc, 0)
+			h.HandleData(ctx, conn, []byte{})
+			h.HandleData(ctx, conn, nil)
+			if path == "queued" {
+				if len(got) != 0 || cc.pendingDataBytes != 2 {
+					t.Fatalf("before write completion got %#v, pending cost %d", got, cc.pendingDataBytes)
+				}
+				h.HandleWritten(ctx, conn, 1)
+			}
+			if len(got) != 2 || got[0] == nil || len(got[0]) != 0 || got[1] != nil {
+				t.Fatalf("received %#v, want an empty slice then nil", got)
+			}
+			if cc.pendingDataBytes != 0 || len(h.conns) != 0 {
+				t.Fatal("finished role retained queued input or a pending operation")
+			}
+		})
+	}
+}
+
 func TestEffHandlerDirectReceiveOwnsDataBeforeSuccessorSuspends(t *testing.T) {
 	const conn = Conn(332)
 	var retained []byte
-	eff := RecvBind(conn, nil, func(first []byte) kont.Eff[struct{}] {
+	eff := RecvBind(conn, func(first []byte) kont.Eff[struct{}] {
 		retained = first
-		return RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		return RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure(struct{}{})
 		})
 	})
 	h := NewEffHandler(nil, nil)
 	cc := &connCont{
-		sv:       newEffSuspensionView(t, conn, 7, eff),
-		waitKind: waitData,
-		waitConn: conn,
+		sv: newEffSuspensionView(t, conn, 7, eff),
 	}
 	h.conns[conn] = cc
 
@@ -622,8 +646,8 @@ func TestEffHandlerDirectReceiveOwnsDataBeforeSuccessorSuspends(t *testing.T) {
 	if got := string(retained); got != "owned" {
 		t.Fatalf("retained direct receive = %q, want owned copy %q", got, "owned")
 	}
-	if cc.waitKind != waitData || cc.sv.Suspension == nil {
-		t.Fatalf("successor wait = %#v, want suspended waitData", cc)
+	if !waitingFor[RecvDataOp](cc) {
+		t.Fatalf("successor wait = %#v, want suspended receive", cc)
 	}
 }
 
@@ -646,8 +670,6 @@ func TestEffHandlerPendingDataOverflowReportsClosesAndClears(t *testing.T) {
 	cc := &connCont{
 		admission: connAdmission(rt, conn),
 		sv:        newEffSuspensionView(t, conn, 7, SendThen(conn, []byte("outbound"), kont.Pure(struct{}{}))),
-		waitKind:  waitWritten,
-		waitConn:  conn,
 	}
 	h.conns[conn] = cc
 
@@ -667,25 +689,172 @@ func TestEffHandlerPendingDataOverflowReportsClosesAndClears(t *testing.T) {
 	}
 }
 
-func TestEffHandlerHandleConnectTerminalCompletion(t *testing.T) {
+func TestEffHandlerOnlyMatchingCallbackCanAnswer(t *testing.T) {
 	const conn = Conn(329)
-	h := NewEffHandler(nil, nil)
-	cc := &connCont{
-		sv: newEffSuspensionView(t, conn, 7, DialBind("tcp", "127.0.0.1:1", func(Conn) kont.Eff[struct{}] {
-			return kont.Pure[struct{}](struct{}{})
-		})),
-		waitKind: waitConnect,
-		waitConn: conn,
+	ctx := context.Background()
+	var got string
+	h := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return RecvBind(c, func(data []byte) kont.Eff[struct{}] {
+			got += string(data)
+			return kont.Pure(struct{}{})
+		})
+	})
+	h.HandleAccept(ctx, conn, 7)
+	cc := h.conns[conn]
+	if !waitingFor[RecvDataOp](cc) {
+		t.Fatal("missing receive")
 	}
-	h.conns[conn] = cc
+	before := cc.sv
+	h.HandleConnect(ctx, conn)
+	h.HandleWritten(ctx, conn, 1)
+	h.HandleClose(ctx, int32(conn))
+	if h.conns[conn] != cc || cc.sv != before || got != "" {
+		t.Fatal("unrelated callback changed the receive")
+	}
+	h.HandleData(ctx, conn, []byte("one"))
+	h.HandleData(ctx, conn, []byte("two"))
+	if got != "one" || len(h.conns) != 0 {
+		t.Fatalf("received %q, %d waits remain", got, len(h.conns))
+	}
+}
 
-	h.HandleConnect(context.Background(), conn)
+func TestEffHandlerNestedInputOrder(t *testing.T) {
+	ctx := t.Context()
+	const conn Conn = 1
+	var h *EffHandler
+	var got string
+	deliver := func(b byte) {
+		data := []byte{b}
+		h.HandleData(ctx, conn, data)
+		data[0] = 'x'
+	}
+	checks := 0
+	h = NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return RecvBind(c, func(first []byte) kont.Eff[struct{}] {
+			got += string(first)
+			deliver('c')
+			return RecvBind(c, func(second []byte) kont.Eff[struct{}] {
+				got += string(second)
+				return RecvBind(c, func(third []byte) kont.Eff[struct{}] {
+					got += string(third)
+					return kont.Pure(struct{}{})
+				})
+			})
+		})
+	}, WithEffGuard(func(view ConnContext) bool {
+		checks++
+		if checks == 2 {
+			if current, ok := h.ConnCtx(conn); !ok || current != view {
+				t.Fatal("lost the current context during the guard")
+			}
+			deliver('b')
+		}
+		return true
+	}), WithEffPendingDataLimit(2))
+	defer h.HandleStop(ctx)
+	h.HandleAccept(ctx, conn, 7)
+	deliver('a')
+	if got != "abc" || checks != 4 || len(h.conns) != 0 {
+		t.Fatalf("received %q, checks=%d, waits=%d", got, checks, len(h.conns))
+	}
+}
 
+func TestEffHandlerAbortBeforeNotification(t *testing.T) {
+	for _, cause := range []string{"denied", "overflow"} {
+		t.Run(cause, func(t *testing.T) {
+			ctx := t.Context()
+			const conn Conn = 1
+			var h *EffHandler
+			checks, reports, resumes := 0, 0, 0
+			h = NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+				return RecvBind(c, func([]byte) kont.Eff[struct{}] {
+					resumes++
+					return kont.Pure(struct{}{})
+				})
+			}, WithEffGuard(func(ConnContext) bool {
+				checks++
+				if checks == 2 {
+					if cause == "denied" {
+						return false
+					}
+					h.HandleData(ctx, conn, []byte("over"))
+				}
+				return true
+			}), WithEffPendingDataLimit(1))
+			mux := new(ServeMux)
+			mux.OnError(func(_ context.Context, err error) {
+				reports++
+				var guard *GuardViolation
+				if cause == "denied" && !errors.As(err, &guard) || cause == "overflow" && err != ErrEffPendingDataFull {
+					t.Fatalf("unexpected error %v", err)
+				}
+				if _, ok := h.ConnCtx(conn); ok {
+					t.Error("failed wait still visible to the error handler")
+				}
+				if reports == 1 {
+					h.HandleData(ctx, conn, nil)
+				}
+			})
+			rt := protocolReuseRuntime(CombineHandlers(h, mux), conn)
+			h.HandleAccept(ctx, conn, 7)
+			wait := h.conns[conn].sv.Extract()
+			h.HandleData(ctx, conn, []byte("a"))
+			if wait.TryDiscard() {
+				t.Fatal("aborted receive was left unclaimed")
+			}
+			if reports != 1 || resumes != 0 || checks != 2 || rt.sends[conn] != nil || len(h.conns) != 0 {
+				t.Fatalf("reports=%d resumes=%d checks=%d open=%t waits=%d", reports, resumes, checks, rt.sends[conn] != nil, len(h.conns))
+			}
+		})
+	}
+}
+
+func TestEffHandlerCloseGuardOwnsReply(t *testing.T) {
+	ctx := t.Context()
+	const conn Conn = 1
+	var h *EffHandler
+	checks, resumes := 0, 0
+	h = NewEffHandler(nil, nil, WithEffGuard(func(ConnContext) bool {
+		checks++
+		if checks == 1 {
+			h.HandleClose(ctx, int32(conn))
+			return false
+		}
+		return true
+	}))
+	wait := kont.Bind(PerformClose(conn), func(struct{}) kont.Eff[struct{}] {
+		resumes++
+		return kont.Pure(struct{}{})
+	})
+	h.park(&connCont{sv: newEffSuspensionView(t, conn, 7, wait)}, 0)
+	h.HandleClose(ctx, int32(conn))
+	if checks != 1 || resumes != 0 || len(h.conns) != 0 {
+		t.Fatalf("checks=%d resumes=%d waits=%d", checks, resumes, len(h.conns))
+	}
+}
+
+func TestEffHandlerGuardRetiresWait(t *testing.T) {
+	const conn = Conn(330)
+	ctx := context.Background()
+	var h *EffHandler
+	h = NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return RecvBind(c, func([]byte) kont.Eff[struct{}] {
+			t.Fatal("resumed after disconnect")
+			return kont.Pure(struct{}{})
+		})
+	}, WithEffGuard(func(c ConnContext) bool {
+		if _, ok := h.ConnCtx(c.Conn); ok {
+			h.HandleDisconnect(ctx, c.Conn)
+		}
+		return true
+	}))
+	h.HandleAccept(ctx, conn, 7)
+	if !waitingFor[RecvDataOp](h.conns[conn]) {
+		t.Fatal("missing receive")
+	}
+	h.HandleData(ctx, conn, []byte("one"))
 	if len(h.conns) != 0 {
-		t.Fatalf("active continuations = %d, want 0 after terminal connect resume", len(h.conns))
-	}
-	if cc.sv.Suspension != nil {
-		t.Fatal("terminal connect resume should clear the suspended continuation")
+		t.Fatal("guard left a retired receive pending")
 	}
 }
 
@@ -733,7 +902,7 @@ func TestEffHandlerCloseCompletionDiscardsPostCloseWait(t *testing.T) {
 			name: "recv",
 			next: func(conn Conn) kont.Eff[struct{}] {
 				return kont.Then[kont.Resumed, []byte, struct{}](
-					PerformRecv(conn, nil),
+					PerformRecv(conn),
 					kont.Pure[struct{}](struct{}{}),
 				)
 			},
@@ -837,7 +1006,7 @@ func TestEffHandlerUnsupportedEffectAbortsAndClosesAmbientConn(t *testing.T) {
 			})
 			h := NewEffHandler(rt, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
 				if entry == "data" {
-					return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return eff })
+					return RecvBind(c, func([]byte) kont.Eff[struct{}] { return eff })
 				}
 				return eff
 			})

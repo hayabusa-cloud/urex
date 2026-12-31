@@ -15,8 +15,8 @@ Choose the Go operation that supplies the authority required by the term. For th
 | `handleShallow Event` | Per-event middleware proven affine, no-escape, and terminally discharging on every zero-call branch |
 | `End(Handler)` | Unrestricted host `Middleware`, `MiddlewareIdentity`, `Left`, `Right`, `Apply` |
 | Host-only wrapper | A `Middleware` outside the affine, no-escape, zero-call-discharge subset; no automatic source-handler correspondence |
-| `role endpoint` | `Session`, `SessionMiddleware`, `SessionHandler` |
-| `chi guard` | `ConnReqExpr` on an existing connection context. Use `GuardExprMiddleware` after `WithConnContext` on accept, or `HandlerTree.UseGuard` with `NewGuardedCodeDispatcher` and a populated context map. Use a policy delivery check for outbound connections without a map entry. |
+| `role endpoint` | `*sess.Endpoint` supplied by `SessionMiddleware` or `SessionHandler` |
+| `chi guard` | `ConnReqExpr` on an existing connection context. Use `RequireConnExpr` with `GuardMiddleware` after `WithConnContext` on accept, or `HandlerTree.UseGuard` with `NewGuardedCodeDispatcher` and a populated context map. Use a policy delivery check for outbound connections without a map entry. |
 | `Obs[RuntimeWorld,error]` | `RuntimeWorld` evidence paired with the returned control outcome |
 | `Ctrl[E]` | `nil`, `iox.ErrWouldBlock`, `iox.ErrMore`, terminal `error` |
 | `Pi policy` | Explicit outcome merge at the selected surface |
@@ -27,13 +27,15 @@ Choose a handler for connection events, middleware for a wrapper, and a policy f
 
 ## Effect Recipe
 
-On accept, `EffHandler` and `EffMiddleware` lower the protocol with `kont.Reify` and `kont.StepExpr` to reach the next operation; outbound `Connect` connections do not start one. `SendDataOp`, `RecvDataOp`, `CloseConnOp`, and `ThrowProtocol` must target the ambient `ConnContext.Conn`. A receive that leaves a suspended successor needs owned data after `HandleData` returns. [Effect bridge](code-rules.md#effect-bridge)
+On accept, `EffHandler` and `EffMiddleware` lower the protocol with `kont.Reify` and `step.StartExpr` to reach the next operation. Outbound `Connect` connections do not start one. `SendDataOp`, `RecvDataOp`, `CloseConnOp`, and `ThrowProtocol` must target the ambient `ConnContext.Conn`. A receive that leaves a suspended successor needs owned data after `HandleData` returns. [Effect bridge](code-rules.md#effect-bridge)
 
 ## Session Recipe
 
-Pass the protocol function to `SessionMiddleware` or `NewSessionHandler`. On accept, the bridge creates an endpoint pair and passes the peer to the function. It keeps the driver endpoint, advances the workflow with `sess.Advance` and carries context across suspensions. The protocol supplies the wire mapping, duality evidence, and post-close discipline.
+On accept, both [session APIs](../../session.go) create an endpoint pair and pass the peer to the protocol factory. `NewSessionHandler` builds a handler that runs the role immediately until it finishes or blocks. `SessionMiddleware` checks the guard and parks the first pending operation until a wake, data event or write completion. The protocol supplies the wire mapping, duality evidence and post-close discipline.
 
-Keep the peer for each connection. When the handler is waiting to receive, send the value once through that connection’s peer. The next data or written callback lets the handler process it. [Peer exchange](../../example_test.go) · [`TestSessionHandlerHandleWrittenAdvances`](../../session_internal_test.go#L493) · [Session bridge](code-rules.md#session-bridge)
+Keep the peer for each connection. When the handler is waiting to receive, [send the value once](../../example_test.go) through that peer. The next data or written callback lets the handler process it. To wait for owner state between messages, use [`AwaitObservation`](../../examples/session-workflow/main.go) or [`AwaitObservationExpr`](../../examples/roomview/compare.go). To [spend credit once](../../example_test.go), use `AwaitTransition` or `AwaitTransitionExpr`. Decide on the balance after the proposed debit. A hold leaves the balance unchanged. Keep the event stable and the decision free of writes or reentry into another writer of the same state. [Session bridge](code-rules.md#session-bridge)
+
+To retry between callbacks, call `WakeSession(ctx, conn, peer)` on the owner goroutine. For middleware, retain the installed handler as a `urex.SessionWaker` before wrapping it. A true result means the session had a turn. It can still be waiting. A wake bypasses outer middleware, so install required checks with `WithSessionGuard` or `WithSessionMwGuard`.
 
 ## Backend Recipe
 

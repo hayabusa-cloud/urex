@@ -59,49 +59,36 @@ jobs:
           go version > "$bundle/compiler.txt"
           printf '%s\n' "$UREX_COMPILER" "$GITHUB_SHA" >> "$bundle/compiler.txt"
           go list -mod=readonly -m all > "$bundle/modules.txt"
-          go -C interest list -mod=readonly -m all > "$bundle/interest-modules.txt"
-          # Only integration binaries select both modules from this checkout.
-          work=$(mktemp -d)
-          go -C "$work" work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/interest"
-          echo "JOINT=$work/go.work" >> "$GITHUB_ENV"
       - name: Compile normal and race suites
         if: inputs.benchmarks == false
         run: |
           mkdir "$BUNDLE/race"
           # go test -c names binaries after the last import path component.
           names="$RUNNER_TEMP/test-packages"
-          echo roomview > "$names"
-          for module in . interest; do
-            go -C "$module" list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... >> "$names"
-          done
+          go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... > "$names"
           duplicates=$(sed -e '/^$/d' -e 's|.*/||' "$names" | sort | uniq -d)
           if [[ -n "$duplicates" ]]; then echo "Duplicate test binaries: $duplicates" >&2; exit 1; fi
-          for module in . interest; do
-            go -C "$module" test -mod=readonly -c -o "$BUNDLE/normal/" ./...
-            go -C "$module" test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
-          done
-          GOWORK="$JOINT" go test -mod=readonly -c -o "$BUNDLE/normal/" ./examples/testdata/roomview
-          GOWORK="$JOINT" go test -mod=readonly -race -c -o "$BUNDLE/race/" ./examples/testdata/roomview
+          go test -mod=readonly -c -o "$BUNDLE/normal/" ./...
+          go test -mod=readonly -race -c -o "$BUNDLE/race/" ./...
       - name: Compile benchmark binaries
         if: inputs.benchmarks
         run: |
-          go test -mod=readonly -c -o "$BUNDLE/normal/" . ./dispatch ./lobby ./lobby/bridge ./examples/lobbytcp
-          go -C interest test -mod=readonly -c -o "$BUNDLE/normal/" . ./examples/scene
-          GOWORK="$JOINT" go test -mod=readonly -c -o "$BUNDLE/normal/" ./examples/testdata/roomview
+          go test -mod=readonly -c -o "$BUNDLE/normal/" . ./dispatch ./lobby ./lobby/bridge ./examples/lobbytcp \
+            ./interest ./interest/examples/scene ./examples/roomview
       - name: Compile coverage suites
         if: inputs.coverage
         run: |
           go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/coverage.test" .
-          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" .
-          GOWORK="$JOINT" go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./framed
+          go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/interest-coverage.test" ./interest
+          go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/framed-interest-coverage.test" ./interest/framed
           for pkg in dispatch lobby lobby/bridge examples/match examples/lobbytcp; do
             cover="./$pkg"
             if [[ "$pkg" == lobby || "$pkg" == lobby/bridge ]]; then cover+=,./lobby/internal/vacancy; fi
             go test -mod=readonly -c -covermode=atomic -coverpkg="$cover" -o "$BUNDLE/${pkg##*/}-coverage.test" "./$pkg"
           done
-          go -C interest test -mod=readonly -c -covermode=atomic -o "$BUNDLE/scene-coverage.test" ./examples/scene
-          GOWORK="$JOINT" go test -mod=readonly -c -covermode=atomic -coverpkg=./examples/lobbytcp,./examples/match,./lobby/...,./dispatch,./interest/examples/scene \
-            -o "$BUNDLE/roomview-coverage.test" ./examples/testdata/roomview
+          go test -mod=readonly -c -covermode=atomic -o "$BUNDLE/scene-coverage.test" ./interest/examples/scene
+          go test -mod=readonly -c -covermode=atomic -coverpkg=./examples/roomview,./examples/lobbytcp,./examples/match,./lobby/...,./dispatch,./interest/examples/scene \
+            -o "$BUNDLE/roomview-coverage.test" ./examples/roomview
       - name: Checksum the bundle
         run: |
           cd "$BUNDLE"

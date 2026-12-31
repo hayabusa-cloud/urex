@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	cworld "code.hybscloud.com/cove/world"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
@@ -34,14 +36,12 @@ func (trace RuntimeTrace) Check() error {
 			return fmt.Errorf("urex: invalid runtime world at %d: world=%#v", i, world)
 		}
 	}
+	invariant := cworld.Force(RuntimeWorldPreorder(), RuntimeWorldValid)
 	for i := 0; i+1 < len(trace.Worlds); i++ {
-		transition := cove.Transition[RuntimeWorld]{
-			Before: trace.Worlds[i],
-			After:  trace.Worlds[i+1],
-		}
-		if !cove.CheckInvariantTransition(RuntimeWorldPreorder(), RuntimeWorldValid, transition) {
+		before, after := trace.Worlds[i], trace.Worlds[i+1]
+		if !invariant.HoldsAcross(before, after) {
 			return fmt.Errorf("urex: invalid runtime transition %q at %d: before=%#v after=%#v",
-				trace.label(i), i, transition.Before, transition.After)
+				trace.label(i), i, before, after)
 		}
 	}
 	return nil
@@ -507,7 +507,8 @@ func TestRuntimeWorldIndexedRelationWeakeningLaterAndMonotonicity(t *testing.T) 
 		OpenConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	relation := cove.Relate[RuntimeWorld, Conn](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, value Conn) bool {
+	relation := cworld.Relate[RuntimeWorld, Conn](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], Conn]) bool {
+		w, index, value := v.Ctx.World, v.Ctx.Index, v.Value
 		if !RuntimeWorldValid(w) || !w.Started || w.Stopped {
 			return false
 		}
@@ -516,14 +517,15 @@ func TestRuntimeWorldIndexedRelationWeakeningLaterAndMonotonicity(t *testing.T) 
 	})
 
 	view := ObserveIndexedRuntimeWorld(world, 2, conn)
-	if !cove.CheckRelation(view, relation) {
+	if !relation.Holds(view) {
 		t.Fatal("indexed runtime-world relation should hold for an open connection")
 	}
-	weakened, ok := cove.WeakenIndexedView(view, 1)
-	if !ok || weakened.Index != 1 || !cove.CheckRelation(weakened, relation) {
-		t.Fatalf("indexed runtime-world view weakening failed: index=%d ok=%v", weakened.Index, ok)
+	point, ok := view.Ctx.Weaken(1)
+	weakened := cove.WithContext(view, point)
+	if !ok || weakened.Ctx.Index != 1 || !relation.Holds(weakened) {
+		t.Fatalf("indexed runtime-world view weakening failed: index=%d ok=%v", weakened.Ctx.Index, ok)
 	}
-	if _, ok := cove.WeakenIndexedView(view, 3); ok {
+	if _, ok := view.Ctx.Weaken(3); ok {
 		t.Fatal("indexed runtime-world view must not weaken to a larger index")
 	}
 
@@ -532,14 +534,14 @@ func TestRuntimeWorldIndexedRelationWeakeningLaterAndMonotonicity(t *testing.T) 
 		OpenConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	if !relation.MonotoneAt(world, next, 2, conn) {
+	if !relation.MonotoneAt(ObserveIndexedRuntimeWorld(world, 2, conn), next) {
 		t.Fatal("runtime-world relation should be monotone across an extending world")
 	}
-	later := cove.Later(relation)
-	if !later.Holds(world, 0, Conn(9999)) {
+	later := cworld.Later(relation)
+	if !later.Holds(ObserveIndexedRuntimeWorld(world, 0, Conn(9999))) {
 		t.Fatal("later runtime-world relation should be guarded at zero")
 	}
-	if !later.Holds(world, 3, conn) {
+	if !later.Holds(ObserveIndexedRuntimeWorld(world, 3, conn)) {
 		t.Fatal("later runtime-world relation at n+1 should check the base relation at n")
 	}
 
@@ -549,7 +551,7 @@ func TestRuntimeWorldIndexedRelationWeakeningLaterAndMonotonicity(t *testing.T) 
 		Started:   true,
 		Stopped:   true,
 	}
-	if relation.Holds(invalid, 0, conn) {
+	if relation.Holds(ObserveIndexedRuntimeWorld(invalid, 0, conn)) {
 		t.Fatal("invalid runtime world must not satisfy indexed relation")
 	}
 }
@@ -565,29 +567,32 @@ func TestRuntimeWorldProofCreditWeakeningDoesNotAdvanceWorld(t *testing.T) {
 		Timers:  map[int]struct{}{timerID: {}},
 		Started: true,
 	}
-	relation := cove.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, token takt.Token) bool {
+	relation := cworld.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], takt.Token]) bool {
+		w, index, token := v.Ctx.World, v.Ctx.Index, v.Value
 		route, routed := w.Routes[token]
 		_, timer := w.Timers[route.TimerID]
 		return RuntimeWorldValid(w) && routed && timer && route.Kind == RuntimeRouteTimerRead && w.Step == 12 && index <= 3
 	})
 
 	view := ObserveIndexedRuntimeWorld(world, 3, tok)
-	weakened, ok := cove.WeakenIndexedView(view, 1)
+	point, ok := view.Ctx.Weaken(1)
+	weakened := cove.WithContext(view, point)
 	if !ok {
 		t.Fatal("indexed runtime-world view should weaken to smaller proof credit")
 	}
-	if weakened.Ask().Step != world.Step {
-		t.Fatalf("proof-credit weakening advanced runtime step: got %d want %d", weakened.Ask().Step, world.Step)
+	if weakened.Ctx.World.Step != world.Step {
+		t.Fatalf("proof-credit weakening advanced runtime step: got %d want %d", weakened.Ctx.World.Step, world.Step)
 	}
-	if !cove.CheckRelation(weakened, relation) {
+	if !relation.Holds(weakened) {
 		t.Fatal("weakened proof credit should preserve the same observed runtime world")
 	}
 
-	progressOnly := cove.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, token takt.Token) bool {
+	progressOnly := cworld.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], takt.Token]) bool {
+		w, index, token := v.Ctx.World, v.Ctx.Index, v.Value
 		_, routed := w.Routes[token]
 		return RuntimeWorldValid(w) && routed && w.Step > 12 && index <= 1
 	})
-	if cove.CheckRelation(weakened, progressOnly) {
+	if progressOnly.Holds(weakened) {
 		t.Fatal("proof-credit weakening must not imply endpoint or runtime progress")
 	}
 }
@@ -604,19 +609,19 @@ func TestRuntimeWorldForcingExprMonotonicity(t *testing.T) {
 		OpenConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	req := cove.ExprAll(
-		cove.ExprAtom(func(w RuntimeWorld) bool { return RuntimeWorldValid(w) }),
-		cove.ExprAtom(func(w RuntimeWorld) bool {
+	req := expr.All(
+		expr.Atom(func(w RuntimeWorld) bool { return RuntimeWorldValid(w) }),
+		expr.Atom(func(w RuntimeWorld) bool {
 			_, ok := w.OpenConns[conn]
 			return ok
 		}),
-		cove.ExprAtom(func(w RuntimeWorld) bool { return w.Step >= 4 }),
+		expr.Atom(func(w RuntimeWorld) bool { return w.Step >= 4 }),
 	)
-	forcing := cove.ForceExpr(RuntimeWorldPreorder(), req)
+	forcing := cworld.Force(RuntimeWorldPreorder(), req.Predicate())
 	if !forcing.Holds(before) {
 		t.Fatal("runtime-world forcing expression should hold at the initial world")
 	}
-	if !forcing.Preorder().Extends(before, after) {
+	if !forcing.Preorder()(before, after) {
 		t.Fatal("runtime-world preorder should accept the successor world")
 	}
 	if !forcing.MonotoneAt(before, after) {
@@ -678,19 +683,19 @@ func TestRuntimeWorldPreorderLawsAndClosureForcingTransition(t *testing.T) {
 		t.Fatal("invalid runtime world must not be reflexive under the runtime preorder")
 	}
 
-	openConn := cove.Force[RuntimeWorld](leq, func(w RuntimeWorld) bool {
+	openConn := cworld.Force[RuntimeWorld](leq, func(w RuntimeWorld) bool {
 		_, ok := w.OpenConns[conn]
 		return RuntimeWorldValid(w) && ok
 	})
-	if !cove.CheckForcingTransition(openConn, cove.Transition[RuntimeWorld]{Before: w0, After: w1}) {
+	if !openConn.HoldsAcross(w0, w1) {
 		t.Fatal("closure-form open-connection forcing should hold across an open successor")
 	}
 
 	dropped := RuntimeWorld{Step: 2, Started: true}
-	if !leq.Extends(w0, dropped) {
+	if !leq(w0, dropped) {
 		t.Fatal("runtime preorder should remain conservative and leave app invariants to forcing checks")
 	}
-	if cove.CheckForcingTransition(openConn, cove.Transition[RuntimeWorld]{Before: w0, After: dropped}) {
+	if openConn.HoldsAcross(w0, dropped) {
 		t.Fatal("closure-form forcing transition must reject a successor that drops the required open connection")
 	}
 }
@@ -718,7 +723,8 @@ func TestRuntimeWorldRouteIndexedRelationAndForcing(t *testing.T) {
 		},
 		Started: true,
 	}
-	routeRelation := cove.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, token takt.Token) bool {
+	routeRelation := cworld.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], takt.Token]) bool {
+		w, index, token := v.Ctx.World, v.Ctx.Index, v.Value
 		route, ok := w.Routes[token]
 		return RuntimeWorldValid(w) &&
 			ok &&
@@ -728,21 +734,21 @@ func TestRuntimeWorldRouteIndexedRelationAndForcing(t *testing.T) {
 	})
 
 	view := ObserveIndexedRuntimeWorld(before, 3, tok)
-	if !cove.CheckRelation(view, routeRelation) {
+	if !routeRelation.Holds(view) {
 		t.Fatal("indexed runtime-world route relation should hold for a live recv route")
 	}
-	if !routeRelation.MonotoneAt(before, after, 3, tok) {
+	if !routeRelation.MonotoneAt(ObserveIndexedRuntimeWorld(before, 3, tok), after) {
 		t.Fatal("route relation should be monotone across a successor that preserves the route")
 	}
-	if !routeRelation.WeakensAt(before, 3, 1, tok) {
+	if !routeRelation.WeakensAt(ObserveIndexedRuntimeWorld(before, 3, tok), 1) {
 		t.Fatal("route relation should weaken to a smaller step index")
 	}
 
-	routePresent := cove.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
+	routePresent := cworld.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
 		route, ok := w.Routes[tok]
 		return RuntimeWorldValid(w) && ok && route.Kind == RuntimeRouteRecv && route.Conn == conn
 	})
-	if !cove.CheckForcingTransition(routePresent, cove.Transition[RuntimeWorld]{Before: before, After: after}) {
+	if !routePresent.HoldsAcross(before, after) {
 		t.Fatal("route forcing should hold across a successor that preserves the recv route")
 	}
 
@@ -752,10 +758,10 @@ func TestRuntimeWorldRouteIndexedRelationAndForcing(t *testing.T) {
 		ReadingConns: map[Conn]struct{}{conn: {}},
 		Started:      true,
 	}
-	if !RuntimeWorldPreorder().Extends(before, dropped) {
+	if !RuntimeWorldPreorder()(before, dropped) {
 		t.Fatal("runtime preorder should remain conservative; route preservation belongs to forcing")
 	}
-	if cove.CheckForcingTransition(routePresent, cove.Transition[RuntimeWorld]{Before: before, After: dropped}) {
+	if routePresent.HoldsAcross(before, dropped) {
 		t.Fatal("route forcing must reject a successor that drops the remembered token route")
 	}
 
@@ -770,7 +776,7 @@ func TestRuntimeWorldRouteIndexedRelationAndForcing(t *testing.T) {
 	if RuntimeWorldValid(invalid) {
 		t.Fatal("recv route without a reading connection must be invalid")
 	}
-	if routeRelation.Holds(invalid, 0, tok) {
+	if routeRelation.Holds(ObserveIndexedRuntimeWorld(invalid, 0, tok)) {
 		t.Fatal("invalid runtime world must not satisfy the route relation")
 	}
 }
@@ -815,7 +821,8 @@ func TestRuntimeWorldErrMoreAcceptRouteLivenessRelation(t *testing.T) {
 	afterMore.Step = 2
 	checkRuntimeWorldTransition(t, "accept MORE", before, afterMore)
 
-	liveAccept := cove.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, token takt.Token) bool {
+	liveAccept := cworld.Relate[RuntimeWorld, takt.Token](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], takt.Token]) bool {
+		w, index, token := v.Ctx.World, v.Ctx.Index, v.Value
 		route, routed := w.Routes[token]
 		_, accepted := w.OpenConns[connMore]
 		_, reading := w.ReadingConns[connMore]
@@ -829,18 +836,18 @@ func TestRuntimeWorldErrMoreAcceptRouteLivenessRelation(t *testing.T) {
 	})
 
 	view := ObserveIndexedRuntimeWorld(afterMore, 2, tok)
-	if !cove.CheckRelation(view, liveAccept) {
+	if !liveAccept.Holds(view) {
 		t.Fatal("accept MORE should preserve the route under the indexed runtime-world relation")
 	}
-	if !liveAccept.WeakensAt(afterMore, 2, 1, tok) {
+	if !liveAccept.WeakensAt(ObserveIndexedRuntimeWorld(afterMore, 2, tok), 1) {
 		t.Fatal("accept MORE route relation should weaken to smaller proof credit")
 	}
 
-	routePresent := cove.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
+	routePresent := cworld.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
 		route, ok := w.Routes[tok]
 		return RuntimeWorldValid(w) && ok && route.Kind == RuntimeRouteAccept && route.Listener == listener
 	})
-	if !cove.CheckForcingTransition(routePresent, cove.Transition[RuntimeWorld]{Before: before, After: afterMore}) {
+	if !routePresent.HoldsAcross(before, afterMore) {
 		t.Fatal("accept MORE forcing should preserve the live accept route")
 	}
 
@@ -851,10 +858,10 @@ func TestRuntimeWorldErrMoreAcceptRouteLivenessRelation(t *testing.T) {
 	if _, ok := afterDone.Routes[tok]; ok {
 		t.Fatal("terminal accept completion should remove the remembered route")
 	}
-	if liveAccept.Holds(afterDone, 1, tok) {
+	if liveAccept.Holds(ObserveIndexedRuntimeWorld(afterDone, 1, tok)) {
 		t.Fatal("terminal accept completion must not satisfy the live accept route relation")
 	}
-	if cove.CheckForcingTransition(routePresent, cove.Transition[RuntimeWorld]{Before: afterMore, After: afterDone}) {
+	if routePresent.HoldsAcross(afterMore, afterDone) {
 		t.Fatal("terminal accept transition must not satisfy route-preservation forcing")
 	}
 }
@@ -900,7 +907,8 @@ func TestRuntimeWorldErrMoreRecvRearmWithoutRouteOwnership(t *testing.T) {
 		t.Fatal("recv MORE should expose the rearmed read observation")
 	}
 
-	recvProgress := cove.Relate[RuntimeWorld, Conn](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, value Conn) bool {
+	recvProgress := cworld.Relate[RuntimeWorld, Conn](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], Conn]) bool {
+		w, index, value := v.Ctx.World, v.Ctx.Index, v.Value
 		_, routed := w.Routes[tok]
 		_, open := w.OpenConns[value]
 		_, reading := w.ReadingConns[value]
@@ -911,18 +919,18 @@ func TestRuntimeWorldErrMoreRecvRearmWithoutRouteOwnership(t *testing.T) {
 			w.Step >= uint64(index)
 	})
 	view := ObserveIndexedRuntimeWorld(afterMore, 2, conn)
-	if !cove.CheckRelation(view, recvProgress) {
+	if !recvProgress.Holds(view) {
 		t.Fatal("recv MORE should satisfy the no-old-route rearm relation")
 	}
-	if !recvProgress.WeakensAt(afterMore, 2, 1, conn) {
+	if !recvProgress.WeakensAt(ObserveIndexedRuntimeWorld(afterMore, 2, conn), 1) {
 		t.Fatal("recv MORE rearm relation should weaken to smaller proof credit")
 	}
 
-	oldRoutePresent := cove.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
+	oldRoutePresent := cworld.Force[RuntimeWorld](RuntimeWorldPreorder(), func(w RuntimeWorld) bool {
 		route, ok := w.Routes[tok]
 		return RuntimeWorldValid(w) && ok && route.Kind == RuntimeRouteRecv && route.Conn == conn
 	})
-	if cove.CheckForcingTransition(oldRoutePresent, cove.Transition[RuntimeWorld]{Before: before, After: afterMore}) {
+	if oldRoutePresent.HoldsAcross(before, afterMore) {
 		t.Fatal("recv MORE must not satisfy old-route preservation forcing")
 	}
 }
@@ -936,9 +944,10 @@ func TestRuntimeWorldIndexedSuspensionResumeToCompletedRelation(t *testing.T) {
 		Started:   true,
 	}
 
-	_, step := cove.StepExprWithIndex(before, 1, kont.ExprPerform(SendDataOp{Conn: conn, Data: data}))
-	if step.Index != 1 || step.Completed() {
-		t.Fatalf("unexpected initial indexed runtime suspension: index=%d completed=%v", step.Index, step.Completed())
+	_, pending := kont.StepExpr(kont.ExprPerform(SendDataOp{Conn: conn, Data: data}))
+	step := cworld.Observe(RuntimeWorldPreorder(), cworld.Point[RuntimeWorld]{World: before, Index: 1}, pending)
+	if step.Point().Index != 1 || step.Completed() {
+		t.Fatalf("unexpected initial indexed runtime suspension: index=%d completed=%v", step.Point().Index, step.Completed())
 	}
 	op, ok := step.Op().(SendDataOp)
 	if !ok || op.Conn != conn || string(op.Data) != string(data) {
@@ -951,17 +960,18 @@ func TestRuntimeWorldIndexedSuspensionResumeToCompletedRelation(t *testing.T) {
 		SendConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	result, done := step.ResumeTo(RuntimeWorldPreorder(), len(data), after)
-	if result != len(data) || done.Index != 0 || !done.Completed() || done.Ask().Step != after.Step {
+	result, done := step.ResumeTo(len(data), after)
+	if result != len(data) || done.Point().Index != 0 || !done.Completed() || done.Point().World.Step != after.Step {
 		t.Fatalf("unexpected completed runtime suspension: result=%d index=%d world=%#v completed=%v",
-			result, done.Index, done.Ask(), done.Completed())
+			result, done.Point().Index, done.Point().World, done.Completed())
 	}
 
-	relation := cove.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, value int) bool {
+	relation := cworld.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], int]) bool {
+		w, index, value := v.Ctx.World, v.Ctx.Index, v.Value
 		_, sending := w.SendConns[conn]
 		return RuntimeWorldValid(w) && index == 0 && sending && value == len(data)
 	})
-	if !cove.CheckCompletedRelation(done, result, relation) {
+	if !relation.CheckCompleted(done, result) {
 		t.Fatal("completed indexed runtime-world frontier should satisfy the final relation")
 	}
 }
@@ -975,9 +985,10 @@ func TestRuntimeWorldContIndexedSuspensionResumeToCompletedRelation(t *testing.T
 		Started:   true,
 	}
 
-	_, step := cove.StepWithIndex(before, 1, PerformSend(conn, data))
-	if step.Index != 1 || step.Completed() {
-		t.Fatalf("unexpected initial Cont indexed runtime suspension: index=%d completed=%v", step.Index, step.Completed())
+	_, pending := kont.Step(PerformSend(conn, data))
+	step := cworld.Observe(RuntimeWorldPreorder(), cworld.Point[RuntimeWorld]{World: before, Index: 1}, pending)
+	if step.Point().Index != 1 || step.Completed() {
+		t.Fatalf("unexpected initial Cont indexed runtime suspension: index=%d completed=%v", step.Point().Index, step.Completed())
 	}
 	op, ok := step.Op().(SendDataOp)
 	if !ok || op.Conn != conn || string(op.Data) != string(data) {
@@ -990,17 +1001,18 @@ func TestRuntimeWorldContIndexedSuspensionResumeToCompletedRelation(t *testing.T
 		SendConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	result, done := step.ResumeTo(RuntimeWorldPreorder(), len(data), after)
-	if result != len(data) || done.Index != 0 || !done.Completed() || done.Ask().Step != after.Step {
+	result, done := step.ResumeTo(len(data), after)
+	if result != len(data) || done.Point().Index != 0 || !done.Completed() || done.Point().World.Step != after.Step {
 		t.Fatalf("unexpected completed Cont runtime suspension: result=%d index=%d world=%#v completed=%v",
-			result, done.Index, done.Ask(), done.Completed())
+			result, done.Point().Index, done.Point().World, done.Completed())
 	}
 
-	relation := cove.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, value int) bool {
+	relation := cworld.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], int]) bool {
+		w, index, value := v.Ctx.World, v.Ctx.Index, v.Value
 		_, sending := w.SendConns[conn]
 		return RuntimeWorldValid(w) && index == 0 && sending && value == len(data)
 	})
-	if !cove.CheckCompletedRelation(done, result, relation) {
+	if !relation.CheckCompleted(done, result) {
 		t.Fatal("completed Cont indexed runtime-world frontier should satisfy the final relation")
 	}
 }
@@ -1013,12 +1025,13 @@ func TestRuntimeWorldIndexedSuspensionWeakeningPreservesResumeTo(t *testing.T) {
 		Started:   true,
 	}
 
-	_, step := cove.StepExprWithIndex(before, 3, kont.ExprPerform(SendDataOp{Conn: conn, Data: []byte("x")}))
-	weakened, ok := cove.WeakenIndexedSuspension(step, 2)
-	if !ok || weakened.Index != 2 {
-		t.Fatalf("indexed suspension weakening failed: index=%d ok=%v", weakened.Index, ok)
+	_, pending := kont.StepExpr(kont.ExprPerform(SendDataOp{Conn: conn, Data: []byte("x")}))
+	step := cworld.Observe(RuntimeWorldPreorder(), cworld.Point[RuntimeWorld]{World: before, Index: 3}, pending)
+	weakened, ok := step.Weaken(2)
+	if !ok || weakened.Point().Index != 2 {
+		t.Fatalf("indexed suspension weakening failed: index=%d ok=%v", weakened.Point().Index, ok)
 	}
-	if _, ok := cove.WeakenIndexedSuspension(step, 4); ok {
+	if _, ok := step.Weaken(4); ok {
 		t.Fatal("indexed suspension must not weaken to a larger index")
 	}
 
@@ -1028,16 +1041,17 @@ func TestRuntimeWorldIndexedSuspensionWeakeningPreservesResumeTo(t *testing.T) {
 		SendConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	result, done := weakened.ResumeTo(RuntimeWorldPreorder(), 1, after)
-	if result != 1 || done.Index != 1 || !done.Completed() {
-		t.Fatalf("unexpected weakened completion: result=%d index=%d completed=%v", result, done.Index, done.Completed())
+	result, done := weakened.ResumeTo(1, after)
+	if result != 1 || done.Point().Index != 1 || !done.Completed() {
+		t.Fatalf("unexpected weakened completion: result=%d index=%d completed=%v", result, done.Point().Index, done.Completed())
 	}
 
-	relation := cove.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(w RuntimeWorld, index cove.StepIndex, value int) bool {
+	relation := cworld.Relate[RuntimeWorld, int](RuntimeWorldPreorder(), func(v cove.View[cworld.Point[RuntimeWorld], int]) bool {
+		w, index, value := v.Ctx.World, v.Ctx.Index, v.Value
 		_, sending := w.SendConns[conn]
 		return RuntimeWorldValid(w) && index == 1 && sending && value == 1
 	})
-	if !cove.CheckCompletedRelation(done, result, relation) {
+	if !relation.CheckCompleted(done, result) {
 		t.Fatal("weakened indexed suspension should satisfy the completed relation")
 	}
 }
@@ -1049,9 +1063,10 @@ func TestRuntimeWorldIndexedSuspensionResumeToRejectsBackwardWorld(t *testing.T)
 		OpenConns: map[Conn]struct{}{conn: {}},
 		Started:   true,
 	}
-	_, step := cove.StepExprWithIndex(before, 1, kont.ExprPerform(SendDataOp{Conn: conn}))
+	_, pending := kont.StepExpr(kont.ExprPerform(SendDataOp{Conn: conn}))
+	step := cworld.Observe(RuntimeWorldPreorder(), cworld.Point[RuntimeWorld]{World: before, Index: 1}, pending)
 	expectRuntimeWorldPanic(t, func() {
-		step.ResumeTo(RuntimeWorldPreorder(), 1, RuntimeWorld{
+		step.ResumeTo(1, RuntimeWorld{
 			Step:      6,
 			OpenConns: map[Conn]struct{}{conn: {}},
 			Started:   true,

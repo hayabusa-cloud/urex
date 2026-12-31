@@ -19,13 +19,13 @@ contexts := urex.NewConnContextMap()
 rule := urex.RequireConnExpr("alive", urex.IsAliveExpr())
 handler := urex.Apply(base,
 	urex.WithConnContext(contexts),
-	urex.GuardExprMiddleware(nil, contexts, rule),
+	urex.GuardMiddleware(nil, contexts, rule),
 )
 ```
 
-`WithConnContext` creates entries on inbound accept. When an entry is missing, as on an ordinary outbound connection, both guard middlewares forward the data and `NewGuardedCodeDispatcher` calls the matched handler without checking tree guards. To enforce a rule in both directions, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [`TestDeliveryGuardDirections`](../../policy_test.go#L440)
+`RequireConn` names a predicate and `RequireConnExpr` names an expression. Both return a `ConnRule` for `GuardMiddleware` or `GuardConn`. The middleware copies the rule list at registration and checks each data event against one snapshot. Keep any operands borrowed by an expression unchanged while the rule is in use.
 
-Both guards capture the rule list when you create the middleware and evaluate it on each data event with an entry. Keep any operands retained by a `cove` expression unchanged for its lifetime.
+`WithConnContext` creates entries on inbound accept. When an entry is missing, as on an ordinary outbound connection, `GuardMiddleware` forwards the data and `NewGuardedCodeDispatcher` calls the matched handler without checking tree guards. To enforce a rule in both directions, configure a `PolicyRule` at `DeliveryFrontier`. [Connection policy](../policy.md) · [`TestDeliveryGuardDirections`](../../policy_test.go#L440)
 
 ## Boundary before message logic
 

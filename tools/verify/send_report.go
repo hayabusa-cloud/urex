@@ -128,8 +128,8 @@ func sendReportSource(decls map[string]ast.Node) (string, error) {
 	// Under terminal failure with the root handler bound, only the delivered
 	// flag distinguishes notification from a silent return.
 	helperGuard, err := callbackOperand(&skip.Cond,
-		"err == nil || reported || errors.Is(err, ErrWouldBlock) || rt.handler == nil", "id",
-		"err == nil || reported && false || errors.Is(err, ErrWouldBlock) || rt.handler == nil", "fun _ => false")
+		"err == nil || reported || iox.IsWouldBlock(err) || rt.handler == nil", "id",
+		"err == nil || reported && false || iox.IsWouldBlock(err) || rt.handler == nil", "fun _ => false")
 	if err != nil {
 		return "", err
 	}

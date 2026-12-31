@@ -11,9 +11,11 @@ import (
 	"slices"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
+	"code.hybscloud.com/uring"
 )
 
 type sessionLifecycleRecorder struct {
@@ -50,18 +52,34 @@ func recvThenClose() kont.Eff[struct{}] {
 	})
 }
 
-func TestSessionAccessors(t *testing.T) {
-	driver, peer := sess.New()
-	s := &Session{conn: 42, endpoint: peer}
+func TestSessionMiddlewareWakesOnlyCurrentPeer(t *testing.T) {
+	var peer *sess.Endpoint
+	h := SessionMiddleware(func(_ Conn, p *sess.Endpoint) kont.Eff[struct{}] {
+		peer = p
+		return sess.SendThen(42, kont.Pure(struct{}{}))
+	})(NoopHandler{})
+	ctx := context.Background()
+	const conn Conn = 88
+	h.HandleAccept(ctx, conn, 1)
+	old := peer
+	h.HandleDisconnect(ctx, conn)
+	h.HandleAccept(ctx, conn, 2)
+	defer h.HandleDisconnect(ctx, conn)
 
-	if got := s.Conn(); got != 42 {
-		t.Fatalf("Conn() = %d, want 42", got)
+	w := h.(SessionWaker)
+	if w.WakeSession(ctx, conn, old) {
+		t.Fatal("the disconnected peer woke the replacement session")
 	}
-	if got := s.Endpoint(); got != peer {
-		t.Fatalf("Endpoint() = %p, want %p", got, peer)
+	_, recv := sess.Step(sess.ExprRecvBind(kont.ExprReturn[int]))
+	_, pending, err := sess.Advance(peer, recv)
+	if err != iox.ErrWouldBlock || pending != recv {
+		t.Fatalf("receive before wake = %v, %v, want the same pending receive", pending, err)
 	}
-	if driver == nil {
-		t.Fatal("driver endpoint should be allocated with the peer")
+	if !w.WakeSession(ctx, conn, peer) {
+		t.Fatal("the current peer did not wake its session")
+	}
+	if got, next, err := sess.Advance(peer, pending); err != nil || next != nil || got != 42 {
+		t.Fatalf("receive after wake = %d, %v, %v, want 42 and completion", got, next, err)
 	}
 }
 
@@ -127,7 +145,7 @@ func TestSessionMiddlewareAcceptGuardRejects(t *testing.T) {
 	rec := &sessionLifecycleRecorder{}
 	h := SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
 		return sess.SendThen([]byte("session"), sess.CloseDone(struct{}{}))
-	}, WithSessionMwGuardExpr(cove.ExprFalse[ConnContext]()))(rec).(*sessionHandler)
+	}, WithSessionMwGuardExpr(expr.False[ConnContext]()))(rec).(*sessionHandler)
 
 	const conn = Conn(111)
 	h.HandleAccept(context.Background(), conn, 7)
@@ -178,7 +196,7 @@ func TestSessionHandlerAcceptGuardRejectsAndReports(t *testing.T) {
 	})
 	h := NewSessionHandler(rt, func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}] {
 		return sess.SendThen([]byte("session"), sess.CloseDone(struct{}{}))
-	}, WithSessionGuardExpr(cove.ExprFalse[ConnContext]()))
+	}, WithSessionGuardExpr(expr.False[ConnContext]()))
 
 	const conn = Conn(211)
 	rt.openConn(conn)
@@ -222,7 +240,7 @@ func TestProtocolFactoryCloseAllowsReusedAccept(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+		return RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
 	})
 	rt := protocolReuseRuntime(CombineHandlers(h, h), conn)
 	ctx := context.Background()
@@ -265,7 +283,7 @@ func TestStandaloneAcceptPreservesParkedProtocol(t *testing.T) {
 	})
 	e := NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
 		effects++
-		return RecvBind(c, nil, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+		return RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
 	})
 	root := CombineHandlers(s, e)
 	for _, c := range []Conn{1, 2, 1} {
@@ -347,6 +365,85 @@ func TestSharedSessionMiddlewareAccept(t *testing.T) {
 	}
 }
 
+func TestProtocolInputDuringDisconnect(t *testing.T) {
+	for _, kind := range []string{"receive", "send", "close", "session", "session-middleware"} {
+		t.Run(kind, func(t *testing.T) {
+			const conn Conn = 42
+			ctx := t.Context()
+			var role Handler
+			checks, disconnects, completions := 0, 0, 0
+			guard := func(ConnContext) bool {
+				checks++
+				return true
+			}
+			switch kind {
+			case "session":
+				role = NewSessionHandler(nil, func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}] {
+					return recvThenClose()
+				}, WithSessionGuard(guard))
+			case "session-middleware":
+				role = SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
+					return recvThenClose()
+				}, WithSessionMwGuard(guard))(NoopHandler{})
+			default:
+				role = NewEffHandler(nil, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+					switch kind {
+					case "close":
+						return kont.Bind(PerformClose(c), func(struct{}) kont.Eff[struct{}] {
+							completions++
+							return kont.Pure(struct{}{})
+						})
+					case "send":
+						return SendThen(c, []byte("x"), kont.Pure(struct{}{}))
+					default:
+						return RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+					}
+				}, WithEffGuard(guard), WithEffPendingDataLimit(1))
+			}
+
+			// Flush a buffered event before the role sees disconnect. For a send,
+			// close inside the write callback while its receipt is still on offer.
+			var rt *Runtime
+			retire := func(c Conn) {
+				if err := rt.Close(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mux := new(ServeMux)
+			mux.OnWritten(func(_ context.Context, c Conn, _ int) { retire(c) })
+			mux.OnDisconnect(func(ctx context.Context, c Conn) {
+				disconnects++
+				if kind == "send" || kind == "session-middleware" {
+					role.HandleWritten(ctx, c, 1)
+				} else {
+					role.HandleData(ctx, c, []byte("tail"))
+				}
+			})
+			mux.OnError(func(_ context.Context, err error) { t.Errorf("unexpected error %v", err) })
+			mux.Handle(role)
+			rt = newDispatchRuntimeForTest(mux, conn)
+			rt.sendStarter = func(Conn) error { return nil }
+			rt.closeStarter = func(c Conn) error {
+				mux.HandleClose(ctx, int32(c))
+				return nil
+			}
+			mux.HandleAccept(ctx, conn, 7)
+			wantChecks, wantCompletions := 1, 0
+			switch kind {
+			case "send":
+				rt.onSend(ctx, &uring.CQEView{Res: 1}, int32(conn))
+			case "close":
+				wantChecks, wantCompletions = 2, 1
+			default:
+				retire(conn)
+			}
+			if disconnects != 1 || checks != wantChecks || completions != wantCompletions {
+				t.Fatalf("disconnects=%d checks=%d close completions=%d", disconnects, checks, completions)
+			}
+		})
+	}
+}
+
 func TestProtocolStartChecksAdmission(t *testing.T) {
 	for _, runner := range []string{"effect", "session"} {
 		for _, tc := range []struct {
@@ -389,7 +486,7 @@ func TestProtocolStartChecksAdmission(t *testing.T) {
 				}
 				if runner == "effect" {
 					h = NewEffHandler(rt, func(Conn, *Runtime) kont.Eff[struct{}] {
-						return start(RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+						return start(RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 							return kont.Pure(struct{}{})
 						}))
 					}, WithEffGuard(guard))
@@ -462,7 +559,7 @@ func TestSessionHandlerGuardFailureCleansActiveSession(t *testing.T) {
 		t.Fatal("session should be tracked before guard failure")
 	}
 
-	h.guard = cove.ExprFalse[ConnContext]()
+	h.guard = expr.False[ConnContext]().Predicate()
 	h.HandleData(context.Background(), conn, []byte("payload"))
 
 	if _, ok := h.sessions[conn]; ok {

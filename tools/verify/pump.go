@@ -20,7 +20,7 @@ func pumpGuard(expr ast.Expr) (string, error) {
 		"c.cursor == c.length": "drained", "len(c.inputs) > 1": "multiple", "c.loans == 0": "noLoans",
 		"c.state.isReading()": "reading", "c.head >= 0": "queued", "c.records[c.head].host": "host",
 		"c.outputEnd": "outputEnd", "c.outputDone": "outputDone", "c.head < 0": "emptyQueue",
-		"f.decode(c)": "decoded", "err != ErrWouldBlock": "notBlocked", "err != nil": "failed", "errno != 0": "failed",
+		"f.decode(c)": "decoded", "!iox.IsWouldBlock(err)": "notBlocked", "err != nil": "failed", "errno != 0": "failed",
 	})
 }
 

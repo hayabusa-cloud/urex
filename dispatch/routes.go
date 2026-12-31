@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 )
 
 // Name is a code or a literal path. Its zero value is invalid.
@@ -88,8 +89,8 @@ type declaration[C, B, R any] struct {
 // Keep both kinds in declaration order. A context check need not copy B
 // through each node of its expression.
 type guard[C, B any] struct {
-	context cove.ReqExpr[C]
-	view    *cove.ReqExpr[cove.View[C, B]]
+	context cove.Req[C]
+	view    cove.Req[cove.View[C, B]]
 }
 
 // Routes is the root or a child group of an application vocabulary.
@@ -128,14 +129,24 @@ func (r *Routes[C, B, R]) Group() *Routes[C, B, R] {
 }
 
 // Require adds a guard on the incoming context.
-func (r *Routes[C, B, R]) Require(g cove.ReqExpr[C]) {
-	r.guards = append(r.guards, guard[C, B]{context: g})
+// An unset guard causes Build to return [ErrRoutes].
+func (r *Routes[C, B, R]) Require(g expr.Req[C]) {
+	if g.IsZero() {
+		r.tree.invalid = true
+		return
+	}
+	r.guards = append(r.guards, guard[C, B]{context: g.Predicate()})
 }
 
 // RequireView adds a guard on the incoming context and body. Use it when
 // the permitted request depends on the caller, such as a player's move limit.
-func (r *Routes[C, B, R]) RequireView(g cove.ReqExpr[cove.View[C, B]]) {
-	r.guards = append(r.guards, guard[C, B]{view: &g})
+// An unset guard causes Build to return [ErrRoutes].
+func (r *Routes[C, B, R]) RequireView(g expr.Req[cove.View[C, B]]) {
+	if g.IsZero() {
+		r.tree.invalid = true
+		return
+	}
+	r.guards = append(r.guards, guard[C, B]{view: g.Predicate()})
 }
 
 // Use installs a wrapper. The first wrapper on the root is outermost.

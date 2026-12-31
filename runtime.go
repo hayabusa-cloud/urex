@@ -644,7 +644,7 @@ func (r *Runtime) send(conn Conn, data []byte, handler *EffHandler) (sendReceipt
 	}
 
 	if err := r.submitSend(conn, state); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			// Retain the accepted data for Poll to retry submission.
 			// ErrWouldBlock reports backpressure; the caller must not repeat
 			// the logical send.
@@ -838,8 +838,8 @@ func (r *Runtime) Poll() error {
 
 // Stop retires runtime-owned operations and resources, then stops the ring.
 // It must be called from the same goroutine as Start and Poll. When called by a
-// handler during Poll, Close, ListenFD, or RemoveTimer, retirement is deferred
-// until the outer dispatch has finished its callbacks. A caller-driven Poll
+// handler during Poll, Close, ListenFD, RemoveTimer or a [SessionWaker] turn,
+// retirement waits for the outer dispatch to finish. A caller-driven Poll
 // advances retirement one round at a time. A completed Stop is idempotent.
 // If the bounded route drain reports ErrDrainTimeout, ownership is
 // retained and a later Stop call retries the drain.
@@ -1084,7 +1084,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		default:
 		}
 		if err := r.poll(); err != nil {
-			if errors.Is(err, ErrWouldBlock) {
+			if iox.IsWouldBlock(err) {
 				if r.idleWait != nil {
 					r.idleWait(&wait)
 				} else if wait.spin.WillYield() {
@@ -1236,7 +1236,7 @@ func (r *Runtime) progressConnClose(ctx context.Context, conn Conn) (bool, error
 		hasTargets = true
 		submitted, err := r.requestCancel(tok, route)
 		progress = progress || submitted
-		if err != nil && !errors.Is(err, ErrWouldBlock) && firstErr == nil {
+		if err != nil && !iox.IsWouldBlock(err) && firstErr == nil {
 			firstErr = err
 		}
 		return true
@@ -1377,7 +1377,7 @@ func (r *Runtime) progressTimerClose(id int) (bool, error) {
 		hasTargets = true
 		submitted, err := r.requestCancel(tok, route)
 		progress = progress || submitted
-		if err != nil && !errors.Is(err, ErrWouldBlock) && firstErr == nil {
+		if err != nil && !iox.IsWouldBlock(err) && firstErr == nil {
 			firstErr = err
 		}
 		return true
@@ -1421,7 +1421,7 @@ func (r *Runtime) closeListeners(ctx context.Context) {
 				return true
 			}
 			hasTargets = true
-			if _, err := r.requestCancel(tok, route); err != nil && !errors.Is(err, ErrWouldBlock) {
+			if _, err := r.requestCancel(tok, route); err != nil && !iox.IsWouldBlock(err) {
 				r.handler.HandleError(ctx, err)
 			}
 			return true
@@ -1477,7 +1477,7 @@ func (r *Runtime) submitDrainCancels() (bool, error) {
 		}
 		submitted, err := r.requestCancel(tok, route)
 		progress = progress || submitted
-		if err != nil && !errors.Is(err, ErrWouldBlock) {
+		if err != nil && !iox.IsWouldBlock(err) {
 			firstErr = err
 			return false
 		}
@@ -1596,7 +1596,7 @@ func (r *Runtime) endDispatch(dispatchErr error, wait bool) error {
 		r.opts.Policy.policyState().finish()
 	}
 	if r.stopRequested {
-		if !wait && dispatchErr == ErrWouldBlock {
+		if !wait && iox.IsWouldBlock(dispatchErr) {
 			dispatchErr = nil // accepting the stop advanced this poll
 		}
 		return joinRuntimeErrors(dispatchErr, r.shutdown(wait))
@@ -1626,7 +1626,7 @@ func (r *Runtime) flushPendingWork(ctx context.Context) bool {
 			_, pending := r.pendingConns[conn]
 			if open && pending && !r.isClosing(conn) {
 				err = r.submitConnect(conn)
-				if err != nil && errors.Is(err, ErrWouldBlock) {
+				if iox.IsWouldBlock(err) {
 					return progress
 				}
 			}
@@ -1653,7 +1653,7 @@ func (r *Runtime) flushPendingWork(ctx context.Context) bool {
 			var err error
 			if _, live := r.listeners[listener]; live {
 				err = r.startAccept(listener)
-				if err != nil && errors.Is(err, ErrWouldBlock) {
+				if iox.IsWouldBlock(err) {
 					return progress
 				}
 			}
@@ -1673,7 +1673,7 @@ func (r *Runtime) flushPendingWork(ctx context.Context) bool {
 			entry := r.timers.timers[id]
 			if entry != nil {
 				err = r.submitTimerRead(entry)
-				if err != nil && errors.Is(err, ErrWouldBlock) {
+				if iox.IsWouldBlock(err) {
 					return progress
 				}
 			}
@@ -1704,7 +1704,7 @@ func (r *Runtime) flushRaw(ctx context.Context, dir rawDirection) (progress, ref
 		} else if err = r.policyEligibility(conn); err == nil {
 			err = r.submitRecv(conn, state)
 		}
-		if err != nil && errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			return progress, true
 		}
 		// Expiry and error callbacks can close and reuse this descriptor.
@@ -1860,7 +1860,7 @@ func (r *Runtime) onAccept(ctx context.Context, cqe *uring.CQEView, listenerFD i
 		if r.isStopping() && errors.Is(err, zcall.Errno(zcall.ECANCELED)) {
 			return
 		}
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			if !cqe.HasMore() && !r.isStopping() {
 				r.handleAcceptArmError(ctx, listener, err)
 			}
@@ -1976,7 +1976,7 @@ func (r *Runtime) onRecv(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		return
 	}
 	err := runtimeCQEError(cqe)
-	if errors.Is(err, ErrWouldBlock) {
+	if iox.IsWouldBlock(err) {
 		r.handleRecvArmError(ctx, conn, err)
 		return
 	}
@@ -1992,7 +1992,7 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 	}
 	if state == nil || state.items == 0 {
 		if err := runtimeCQEError(cqe); err != nil && !r.isClosing(conn) {
-			if !errors.Is(err, ErrWouldBlock) {
+			if !iox.IsWouldBlock(err) {
 				r.handler.HandleError(ctx, err)
 			}
 		}
@@ -2000,7 +2000,7 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 	}
 
 	if err := runtimeCQEError(cqe); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			if r.isClosing(conn) {
 				return
 			}
@@ -2041,7 +2041,7 @@ func (r *Runtime) onSend(ctx context.Context, cqe *uring.CQEView, fd int32) {
 	}
 	// A suffix and a queued successor both need another turn.
 	if err := r.submitSend(conn, state); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			r.queueRaw(rawSend, conn, state)
 			return
 		}
@@ -2095,7 +2095,7 @@ func (r *Runtime) onConnect(ctx context.Context, cqe *uring.CQEView, fd int32) {
 		return
 	}
 	if err := runtimeCQEError(cqe); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			if r.isStopping() {
 				return
 			}
@@ -2140,7 +2140,7 @@ func (r *Runtime) onTimerRead(ctx context.Context, cqe *uring.CQEView, fd int32)
 		return
 	}
 	if err := runtimeCQEError(cqe); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			r.handleTimerReadArmError(ctx, entry, err)
 			return
 		}
@@ -2178,7 +2178,7 @@ func (r *Runtime) handleConnectWouldBlock(ctx context.Context, conn Conn) {
 	}
 	r.pendingConns[conn] = struct{}{}
 	if err := r.submitConnect(conn); err != nil {
-		if errors.Is(err, ErrWouldBlock) {
+		if iox.IsWouldBlock(err) {
 			if r.pendingConnectRetry == nil {
 				r.pendingConnectRetry = make(map[Conn]struct{})
 			}
@@ -2207,7 +2207,7 @@ func (r *Runtime) handleRecvArmError(ctx context.Context, conn Conn, err error) 
 		// Both receive eligibility and input reservation report through abort.
 		return
 	}
-	if errors.Is(err, ErrWouldBlock) {
+	if iox.IsWouldBlock(err) {
 		if r.opts.Framed != nil {
 			return // The framed pump retries while the input direction is open.
 		}
@@ -2218,7 +2218,7 @@ func (r *Runtime) handleRecvArmError(ctx context.Context, conn Conn, err error) 
 }
 
 func (r *Runtime) handleAcceptArmError(ctx context.Context, listener Listener, err error) {
-	if errors.Is(err, ErrWouldBlock) {
+	if iox.IsWouldBlock(err) {
 		if r.pendingAccept == nil {
 			r.pendingAccept = make(map[Listener]struct{})
 		}
@@ -2234,7 +2234,7 @@ func (r *Runtime) handleAcceptArmError(ctx context.Context, listener Listener, e
 }
 
 func (r *Runtime) handleTimerReadArmError(ctx context.Context, entry *timerEntry, err error) {
-	if errors.Is(err, ErrWouldBlock) {
+	if iox.IsWouldBlock(err) {
 		if r.pendingTimer == nil {
 			r.pendingTimer = make(map[int]struct{})
 		}

@@ -157,12 +157,61 @@ func (p *protocolRuntime) get() *Runtime {
 	return p.rt
 }
 
-func firstProtocolAccept[T any](p *protocolRuntime, conn Conn, parked map[Conn]*T) bool {
-	if !p.registered {
-		// Standalone delivery has no graph-owned retirement hook.
-		return parked[conn] == nil
+// Disconnect retires the admission before notifying handlers. A parked
+// role can still be visible during notification, and a close waiter can
+// outlive it. Neither may take more data or writes. Standalone roles
+// have no runtime admission.
+func protocolInputLive(admission *connSendState) bool {
+	return admission == nil || !admission.retired
+}
+
+// Startup and session turns use a nil entry while running. Effect replies
+// keep a record for queued input and take its suspension instead.
+// During a callback the turn owns the suspension. A nested disconnect
+// can retire the role without claiming that suspension. When the callback
+// returns, a replacement can only be absent or parked, so only the original
+// turn can still be running. This relies on synchronous owner dispatch.
+type protocolTurn[T any] struct {
+	roles     map[Conn]*T
+	conn      Conn
+	rt        *Runtime
+	admission *connSendState
+}
+
+func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTurn[T], bool) {
+	if p.registered {
+		// The graph remembers visits even after immediate completion.
+		if !p.visit.first(conn) {
+			return protocolTurn[T]{}, false
+		}
+	} else if _, exists := roles[conn]; exists {
+		return protocolTurn[T]{}, false
 	}
-	return p.visit.first(conn)
+	return enterProtocol(p.get(), conn, roles, connAdmission(p.get(), conn)), true
+}
+
+func enterProtocol[T any](rt *Runtime, conn Conn, roles map[Conn]*T, admission *connSendState) protocolTurn[T] {
+	roles[conn] = nil
+	return protocolTurn[T]{roles, conn, rt, admission}
+}
+
+func (t protocolTurn[T]) active() bool {
+	role, exists := t.roles[t.conn]
+	return exists && role == nil
+}
+
+func (t protocolTurn[T]) live() bool {
+	return t.active() && connDispatchContinues(t.rt, t.conn, t.admission)
+}
+
+// leave returns false if a callback retired this turn. Leave a replacement
+// alone even when it is waiting for the same operation.
+func (t protocolTurn[T]) leave() bool {
+	if !t.active() {
+		return false
+	}
+	delete(t.roles, t.conn)
+	return true
 }
 
 func (p *protocolRuntime) retireAccept(conn Conn) {

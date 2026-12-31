@@ -1,16 +1,16 @@
 # Echo bytes over TCP
 
-This TCP server sends each client its own bytes back. The context passed to `ListenAndServe` lets you stop the listener and all its connections with Ctrl+C.
+This TCP server echoes each client’s input. Press Ctrl+C to stop the server and close all connections.
 
 ## Run the server
 
-Open two terminals on the same machine. In the first, follow the [setup instructions](../../README.md#installation) to create an `echo` module. If you already have a module, choose an empty directory inside it and add `urex`.
+Open two terminals. In the server terminal, [create the `echo` module](../../README.md#installation). If you already have a module, add `urex` in an empty directory inside it.
 
 ```sh
 go get code.hybscloud.com/urex
 ```
 
-Save the entire block below as `main.go`. The separate [program in this repository](main.go) shows how to stop an idle runtime. Use the code below to start a server that accepts connections.
+Save this server as `main.go`. The [separate program in this directory](main.go) runs without a listener.
 
 ```go
 package main
@@ -39,25 +39,25 @@ func serve(ctx context.Context) error {
 }
 ```
 
-**Server terminal** — From the directory containing `main.go`, start the server. It waits silently for clients. The address `127.0.0.1` keeps the example on this machine, and `9000` is the port the client will use.
+**Server terminal** — Run the server from the directory containing `main.go`. It waits silently for local connections on `127.0.0.1:9000`.
 
 ```sh
 go run .
 ```
 
-**Client terminal** — Use OpenBSD netcat (`nc`) as your TCP client. It sends what you type to the server and displays the reply.
+**Client terminal** — Connect with OpenBSD netcat (`nc`).
 
 ```sh
 nc 127.0.0.1 9000
 ```
 
-Type `hello` and press Enter. A typical terminal shows the line twice, once as you type it and once when the server sends it back. Try another line on the same connection.
+Type `hello` and press Enter. Most terminals show `hello` twice, first as input and then as the reply.
 
-Ctrl+C in the client terminal disconnects that client. Ctrl+C in the server terminal stops the server and closes all its connections. If `nc` keeps waiting for input after the server stops, press Ctrl+C in that client terminal to return to the prompt.
+Ctrl+C in the client terminal disconnects just that client. If `nc` keeps waiting after the server stops, press Ctrl+C there too.
 
 ## Change what the server does
 
-For each variation, start with the file above. Keep `main` and the signature of `serve`. Change the imports as directed and replace the code between the braces of `serve`. Restart the server and follow the client instructions for that example.
+Keep `main` and the signature of `serve`. For each variation, update the imports, replace the body of `serve` and restart the server.
 
 - [Count and echo lines](../../docs/middleware/README.md#count-and-echo-lines) to see how a single read can contain more than one message.
 - [Reply in uppercase](../request-reply/README.md) to handle a series of requests on one connection.
@@ -71,7 +71,7 @@ The built-in handler attempts one send per input chunk. If the queue is full, th
 
 ## Let a context stop an idle runtime
 
-The [program in this directory](main.go) demonstrates the runtime lifecycle without opening a listener. `NewRuntime` binds the echo handler, then `Run` drives the idle loop until its one-millisecond context expires. Run it from the repository root. It exits silently on a clean timeout and reports any shutdown error.
+The [program in this directory](main.go) uses `NewRuntime` to bind the echo handler. `Run` drives the idle loop until its one-millisecond context expires. Run it from the repository root. A clean timeout produces no output.
 
 ```sh
 go run ./examples/echo

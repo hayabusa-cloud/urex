@@ -11,7 +11,7 @@ import (
 	"errors"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/uring"
 )
 
@@ -147,16 +147,16 @@ func TestCloseConnBoundRuntimeUnknownConnIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestGuardExprMiddlewareBoundRuntimeRejectsAndReports(t *testing.T) {
+func TestGuardMiddlewareExpressionBoundRuntimeRejectsAndReports(t *testing.T) {
 	const conn = Conn(124)
 	ctxMap := NewConnContextMap()
 	ctxMap.entries[conn] = &ConnContext{Conn: conn, Listener: 7}
 
 	rec := &runtimeGuardColdRecorder{}
-	handler := GuardExprMiddleware(
+	handler := GuardMiddleware(
 		nil,
 		ctxMap,
-		RequireConnExpr("never", cove.ExprFalse[ConnContext]()),
+		RequireConnExpr("never", expr.False[ConnContext]()),
 	)(rec)
 	rt := withTestSendStorage(&Runtime{
 		handler:  handler,

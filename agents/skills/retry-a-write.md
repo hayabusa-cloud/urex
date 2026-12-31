@@ -17,7 +17,7 @@ In the [send queue test](../../runtime_internal_test.go), the limit is four byte
 
 ## Dispatching a guarded write
 
-1. Keep the computed reply in the [pending write](../../examples/guarded-runtime/reply.go). Before each attempt, read `Policy.Local` and check the suspension with `cove.CheckSuspensionExpr`. Discard it if the endpoint is gone or permission was revoked.
+1. Keep the computed reply in the [pending write](../../examples/guarded-runtime/reply.go). Before each attempt, read `Policy.Local` and pair the grant and suspension with `step.Observe`, then call `view.PendingIf`. Discard it if the endpoint is gone or permission was revoked.
 2. Dispatch with `takt.AdvanceSuspension`. If `ByteStream.Borrow` returns `iox.ErrWouldBlock`, keep the original suspension. When capacity returns, repeat step 1 with the current grant.
 3. Fill the draft and call `Commit`, or abandon it with `Abort`. If `TrySend` rejects the record, return it or keep it for a permitted retry. Acceptance transfers the record and resumes the operation with a receipt.
 4. Even if the caller cancels, keep polling and observing the receipt. Once `Done` and `Released` are true, check `Err` and `Written`, then call `Receipt.Return` once, including on failure.

@@ -16,6 +16,6 @@ Submit a multishot receive with length zero, `IOSQE_BUFFER_SELECT` and a buffer 
 
 The multishot route stays live only while the CQE carries `IORING_CQE_F_MORE`. Check that flag independently of which buffer the kernel selected or how much of it remains.
 
-Use `user_data` to look up the token’s route. `ReceiveMultiShotOp` uses a nil `Buf` and delivers a `CQEResult`. During retirement, stop submitting, settle each target by cancellation or draining, then close the descriptor before reuse. A shutdown timeout leaves live routes and their backing in place until their terminal completions are consumed.
+Use `user_data` to look up the token’s route. `ReceiveMultiShotOp` uses kernel buffer selection. Check `CQEResult` for the selected slot even on failure. During retirement, stop submitting, settle each target by cancellation or draining, then close the descriptor before reuse. A shutdown timeout leaves live routes and their backing in place until their terminal completions are consumed.
 
 Runtime behavior requires real Linux 6.18+ for this package.

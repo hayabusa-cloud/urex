@@ -104,24 +104,19 @@ type WriteFixedOp struct {
 	Offset   int64
 }
 
-// ReceiveOp receives data from a socket via the low-level uring receive path.
-// If Buf is non-nil, it follows the underlying uring.Receive wrapper semantics:
-// MSG_WAITALL is used and caller must keep Buf valid until the target
-// completion is observed.
-// If Buf is nil, buffer selection from the kernel-provided buffer ring is used.
+// ReceiveOp receives once from a socket. With a non-nil Buf, [uring.Uring.ReceiveFD]
+// uses MSG_WAITALL. Keep Buf valid until the target completes. With a nil Buf,
+// the kernel selects a buffer from the provided buffer ring.
 type ReceiveOp struct {
 	FD  int32
 	Buf []byte
 }
 
 // ReceiveMultiShotOp requests repeated socket receives through [StreamBackend.Subscribe].
-// [Backend.Submit] accepts only one-shot operations.
-// Buf must be nil: io_uring multishot receive requires buffer selection from a
-// kernel-provided buffer ring. Stream completions expose the selected buffer
-// identity through [CQEResult].
+// Configure a provided buffer ring before subscribing. Each [CQEResult]
+// identifies the buffer selected by the kernel when one was used.
 type ReceiveMultiShotOp struct {
-	FD  int32
-	Buf []byte
+	FD int32
 }
 
 // SendOp sends data to a socket via the low-level uring send path.
@@ -302,7 +297,7 @@ func (op ReceiveOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {
 }
 
 func (op ReceiveMultiShotOp) submitStream(ring *uring.Uring, ctx uring.SQEContext) error {
-	return ring.SubmitReceiveMultishotFD(ctx, iofd.FD(op.FD), op.Buf)
+	return ring.SubmitReceiveMultishotFD(ctx, iofd.FD(op.FD), nil)
 }
 
 func (op SendOp) submit(ring *uring.Uring, ctx uring.SQEContext) error {

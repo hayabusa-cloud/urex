@@ -31,7 +31,7 @@ func TestProtocolRetiresWithoutNotifications(t *testing.T) {
 				resumed := false
 				if kind == "effect" {
 					eff := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-						return urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+						return urex.RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 							resumed = true
 							return kont.Pure(struct{}{})
 						})

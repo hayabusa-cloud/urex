@@ -8,7 +8,7 @@ import (
 )
 
 func serverProtocol(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-	return urex.RecvBind(conn, nil, func(req []byte) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, func(req []byte) kont.Eff[struct{}] {
 		reply := append([]byte("reply:"), req...)
 		return urex.SendThen(conn, reply, urex.PerformClose(conn))
 	})

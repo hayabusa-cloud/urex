@@ -51,7 +51,7 @@ If the loop can exit with reads outstanding, pass a caller-owned wrapper around 
 - In `Poll`, match the entire returned batch to those records before returning it to the loop. The target’s terminal completion ends that read attempt’s use of the buffer. Record each accepted retry as a separate attempt. Token zero identifies the adapter’s local missing-route reply.
 - After `Loop.Drain`, continue servicing the outstanding records with one poller. An empty poll leaves them live. When handing off to direct `Backend.Poll`, transfer the records and match completions there. Release each buffer once its last use ends.
 
-[One-slot read owner and handoff test](../../backend_test.go#L475) · [Shutdown recipe](../recipes/shutdown.md)
+[One-slot read owner and handoff test](../../backend_test.go#L480) · [Shutdown recipe](../recipes/shutdown.md)
 
 ## Costs
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex/dispatch"
 )
 
@@ -69,7 +70,7 @@ func TestLiteralPathBoundary(t *testing.T) {
 	// Both the direct path and its alias reach the byte and depth limits.
 	r := dispatch.New[bool, int, int](dispatch.Limits{PathBytes: 6, Depth: 2})
 	checks := 0
-	r.Require(cove.ExprAtom(func(grant bool) bool { checks++; return grant }))
+	r.Require(expr.Atom(func(grant bool) bool { checks++; return grant }))
 	r.Action(body, dispatch.Path("/a/..."), dispatch.Path("/a/..Z"))
 	table, err := r.Build()
 	if err != nil {

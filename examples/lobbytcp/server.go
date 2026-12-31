@@ -12,7 +12,7 @@ import (
 	"context"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/iox"
@@ -109,7 +109,7 @@ func newHandler(o *bridge.Origin, access Access) (*handler, error) {
 		slots:   make([]delivery, o.Capacity()),
 		waiting: make([]successor, o.Depth()),
 	}
-	protocol, err := match.NewGuarded(cove.ExprAtom(h.permit))
+	protocol, err := match.NewGuarded(expr.Atom(h.permit))
 	if err != nil {
 		return nil, err
 	}

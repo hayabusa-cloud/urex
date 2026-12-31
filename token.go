@@ -51,9 +51,8 @@ func loadToken(ext *uring.ExtSQE) takt.Token {
 	return takt.Token(binary.LittleEndian.Uint64(ext.UserData[:8]))
 }
 
-// storeCompletionOwner records which public poll surface owns the CQE. The
-// zero value is one-shot ownership so older and synthetic contexts retain the
-// Backend interpretation.
+// storeCompletionOwner records which public poll surface owns the CQE.
+// The zero value routes completions to the one-shot [Backend].
 //
 //go:nosplit
 func storeCompletionOwner(ext *uring.ExtSQE, owner completionOwner) {

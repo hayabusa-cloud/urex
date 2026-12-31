@@ -17,6 +17,36 @@ import (
 	"code.hybscloud.com/uring"
 )
 
+func TestReceiveMsgBorrowsRequestStorage(t *testing.T) {
+	ring := newInternalTestBackend(t).Ring()
+	ext := ring.ExtSQE()
+	if ext == nil {
+		t.Fatal("missing request storage")
+	}
+	defer ring.PutExtSQE(ext)
+	ctx := uring.PackExtended(ext)
+	storeToken(ext, tokenFromContext(ctx))
+	storeCompletionOwner(ext, completionStream)
+	ext.UserData[trackedControlOffset] = 1
+
+	// A nil header rejects the operation after the ring reads the FD.
+	// Reuse the same request without publishing an SQE.
+	op := ReceiveMsgOp{FD: 4097}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if err := op.submit(ring, ctx); err != uring.ErrInvalidParam {
+			t.Fatalf("receive without header = %v, want ErrInvalidParam", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("receive preparation allocated %g times", allocs)
+	}
+	if got := ctx.FD(); got != op.FD {
+		t.Fatalf("request descriptor = %d, want %d", got, op.FD)
+	}
+	if loadToken(ext) != tokenFromContext(ctx) || loadCompletionOwner(ext) != completionStream || ext.UserData[trackedControlOffset] != 1 {
+		t.Fatal("receive preparation overwrote completion metadata")
+	}
+}
+
 func TestBackendOpsSubmitThroughLiveRing(t *testing.T) {
 	// Keep the completion deadline independent of filesystem writeback.
 	syncFile, err := iofd.NewMemFD("sync")

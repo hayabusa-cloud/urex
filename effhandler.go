@@ -10,15 +10,15 @@ package urex
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 )
 
-// DefaultEffPendingDataLimit bounds copied inbound data retained per
-// connection while an effect protocol is suspended on a non-receive effect.
+// DefaultEffPendingDataLimit bounds queued input per connection.
 const DefaultEffPendingDataLimit = 1 << 20
 
 // EffHandler bridges kont algebraic effects with the urex event loop.
@@ -44,8 +44,8 @@ const DefaultEffPendingDataLimit = 1 << 20
 //
 // Context evolves only on genuine data progress (the progress-indexed
 // context law): [EffHandler.HandleData] uses
-// [cove.SuspensionView.ResumeWith] to advance LastDataAt, while control
-// completions (written, close, connect) use [cove.SuspensionView.Resume]
+// [step.View.ResumeWith] to advance LastDataAt, while control
+// completions (written and close) use [step.View.Resume]
 // to preserve context unchanged.
 //
 // An optional guard requirement can be set via [WithEffGuard] to gate
@@ -56,13 +56,13 @@ const DefaultEffPendingDataLimit = 1 << 20
 // the runtime; do not resume them from outside the event loop.
 //
 // On accept, [kont.Reify] runs the [kont.Eff] protocol to its first
-// operation or return. [kont.StepExpr] exposes that result. Building
+// operation or return. [step.StartExpr] exposes that result. Building
 // subsequent protocol steps can allocate closures.
 //
 // This protocol echoes one read and then closes the connection.
 //
 //	protocol := func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-//		return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+//		return urex.RecvBind(conn, func(data []byte) kont.Eff[struct{}] {
 //			return urex.SendThen(conn, data, urex.PerformClose(conn))
 //		})
 //	}
@@ -72,31 +72,27 @@ type EffHandler struct {
 	rt                  *protocolRuntime
 	protocol            func(Conn, *Runtime) kont.Eff[struct{}]
 	conns               map[Conn]*connCont
-	guard               ConnReqExpr
+	guard               ConnRequirement
 	maxPendingDataBytes int
 }
 
-type waitKind uint8
-
-const (
-	waitNone waitKind = iota
-	waitData
-	waitWritten
-	waitClose
-	waitConnect
-)
-
-// connCont holds a contextualized suspended computation and the event
-// that will resume it. The [ConnSuspensionView] threads a [ConnContext]
-// through suspension/resume boundaries via [cove.SuspensionView].
+// A parked connection's operation determines which callback can answer it.
+// The receipt distinguishes successive writes. During a reply the record
+// retains its context and queue while the caller holds the suspension.
 type connCont struct {
 	sv               ConnSuspensionView
 	admission        *connSendState
-	waitKind         waitKind
-	waitConn         Conn
 	waitReceipt      sendReceipt
 	pendingData      [][]byte
 	pendingDataBytes int
+}
+
+func waitingFor[O kont.Op[O, R], R kont.Resumed](cc *connCont) bool {
+	if cc == nil {
+		return false
+	}
+	_, ok := step.Match[O](cc.sv)
+	return ok
 }
 
 // EffOption configures an [EffHandler].
@@ -104,26 +100,23 @@ type EffOption func(*EffHandler)
 
 // WithEffGuard sets a [ConnRequirement] that must hold before any
 // resumption. If the guard fails, the continuation is discarded and
-// the connection closed. This implements rule-gated resumption at
-// the suspension boundary rather than only at the event edge.
+// the connection closed.
+// Omit the option for unrestricted access. A nil requirement panics.
 func WithEffGuard(req ConnRequirement) EffOption {
-	return func(h *EffHandler) { h.guard = reifyConnRequirement(req) }
-}
-
-// WithEffGuardExpr sets an Expr-world [ConnReqExpr] that must hold
-// before any resumption. Expr-world requirements are composable via
-// [cove.ExprAll], [cove.ExprAny], [cove.ExprNot] and transportable
-// via [cove.ExprPullback]. If the guard fails, the continuation is
-// discarded and the connection closed.
-func WithEffGuardExpr(req ConnReqExpr) EffOption {
+	requireConnCheck(req)
 	return func(h *EffHandler) { h.guard = req }
 }
 
-// WithEffPendingDataLimit sets the maximum copied inbound data retained for
-// one connection while its protocol waits for a write, close, or connect
-// completion. The limit must be positive. Zero-length events consume one byte
-// of accounting capacity so the queue remains bounded by both memory and event
-// count.
+// WithEffGuardExpr applies [WithEffGuard] to an expression.
+// It panics if req is unset.
+// Keep borrowed operands unchanged while the handler is in use.
+func WithEffGuardExpr(req ConnReqExpr) EffOption {
+	return WithEffGuard(req.Predicate())
+}
+
+// WithEffPendingDataLimit sets a positive byte limit on input queued for
+// one connection while its protocol waits for a write or close completion
+// or handles a reply. Each empty input costs one byte to bound event count.
 func WithEffPendingDataLimit(maxBytes int) EffOption {
 	if maxBytes <= 0 {
 		panic("urex: WithEffPendingDataLimit maxBytes must be positive")
@@ -138,6 +131,7 @@ func WithEffPendingDataLimit(maxBytes int) EffOption {
 // final handler graph is installed.
 func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) *EffHandler {
 	h := &EffHandler{
+		guard:               cove.True[ConnContext](),
 		rt:                  &protocolRuntime{rt: rt},
 		protocol:            protocol,
 		conns:               make(map[Conn]*connCont),
@@ -159,74 +153,83 @@ func (h *EffHandler) runtime() *Runtime { return h.rt.get() }
 
 // HandleAccept starts one protocol per accepted connection even when several
 // paths in the runtime graph reach this handler. Standalone callers should
-// deliver each accept once. A repeated call preserves a suspended protocol.
-// With a bound runtime, closing conn in the factory prevents the returned
-// computation from running, even if the descriptor has already been reused.
-// When a guard is set, the initial suspension is gated via
-// [cove.CheckSuspensionExpr]. If the guard fails, the computation is
-// discarded and the connection closed before entering the effect loop.
+// deliver each accept once. A repeated call preserves a running or parked
+// protocol. If conn disconnects or HandleStop runs during the factory, the
+// handler skips the returned computation even if the descriptor is reused.
+// Calling [Runtime.Stop] during dispatch defers teardown.
+// The first suspension is checked with [step.View.PendingIf].
+// If the guard fails, the computation is discarded and the connection
+// closed before entering the effect loop.
 func (h *EffHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	if !firstProtocolAccept(h.rt, conn, h.conns) {
-		return
-	}
-	rt := h.runtime()
-	admission := connAdmission(rt, conn)
-	eff := h.protocol(conn, rt)
-	// Reify runs application code up to the first operation or return.
-	if !connDispatchContinues(rt, conn, admission) {
-		return
-	}
-	connCtx := NewConnContext(conn, listener)
-	_, susp := kont.StepExpr(kont.Reify(eff))
-	if susp == nil {
-		closeConnAdmission(ctx, rt, conn, admission)
-		return
-	}
-	if !connDispatchContinues(rt, conn, admission) {
-		susp.Discard()
-		return
-	}
-	sv, ok := cove.CheckSuspensionExpr(connCtx, susp, h.guard)
-	if !ok {
-		susp.Discard()
-		h.reportError(ctx, &GuardViolation{Conn: conn, Failed: "eff accept guard"})
-		closeConnAdmission(ctx, rt, conn, admission)
-		return
-	}
-	cc := &connCont{sv: sv, admission: admission}
-	h.stepEffects(ctx, cc)
-	if cc.sv.Suspension == nil {
-		closeConnAdmission(ctx, rt, conn, admission)
-	}
+	h.accept(ctx, conn, listener)
 }
 
-// HandleData resumes a protocol waiting for data on conn.
-func (h *EffHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil {
-		return
+// accept tells the middleware whether the original event can continue.
+func (h *EffHandler) accept(ctx context.Context, conn Conn, listener Listener) bool {
+	turn, start := h.rt.begin(conn, h.conns)
+	if !start {
+		return true
 	}
-	if cc.waitKind != waitData || len(cc.pendingData) != 0 {
+	eff := h.protocol(conn, turn.rt)
+	if !turn.live() {
+		turn.leave()
+		return false
+	}
+	// Reify can retire the connection before its first suspension.
+	connCtx := NewConnContext(conn, listener)
+	_, sv := step.StartExpr(connCtx, kont.Reify(eff))
+	if sv.Completed() {
+		if !turn.leave() {
+			return false
+		}
+		closeConnAdmission(ctx, turn.rt, conn, turn.admission)
+		return true
+	}
+	allowed := turn.live() && sv.PendingIf(h.guard)
+	if !turn.leave() || !connDispatchContinues(turn.rt, conn, turn.admission) {
+		sv.Discard()
+		return false
+	}
+	if !allowed {
+		sv.Discard()
+		h.reportError(ctx, &GuardViolation{Conn: conn, Failed: "eff accept guard"})
+		closeConnAdmission(ctx, turn.rt, conn, turn.admission)
+		return true
+	}
+	cc := &connCont{sv: sv, admission: turn.admission}
+	h.stepEffects(ctx, cc)
+	if cc.sv.Completed() {
+		closeConnAdmission(ctx, turn.rt, conn, turn.admission)
+	}
+	return true
+}
+
+// HandleData delivers a copy of data to the next receive on conn, preserving
+// the distinction between nil and a non-nil empty slice. While a receive or
+// write reply is being checked or delivered, nested input queues in order.
+func (h *EffHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+	h.data(ctx, conn, data)
+}
+
+func (h *EffHandler) data(ctx context.Context, conn Conn, data []byte) bool {
+	cc := h.conns[conn]
+	if cc == nil || !protocolInputLive(cc.admission) {
+		return true
+	}
+	receiving := waitingFor[RecvDataOp](cc)
+	if !receiving || len(cc.pendingData) != 0 {
 		if !h.queuePendingData(cc, data) {
 			h.abort(ctx, cc, ErrEffPendingDataFull, conn, true)
-			return
+			return true
 		}
-		if cc.waitKind != waitData {
-			return
+		if !receiving {
+			return true
 		}
-		if h.drainPendingData(ctx, cc) {
-			closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
-		}
-		return
+		data = cc.takePendingData()
+	} else {
+		data = slices.Clone(data)
 	}
-	owned := append([]byte(nil), data...)
-	completed := h.resumeOnProgress(ctx, cc, owned)
-	if !completed && cc.sv.Suspension != nil {
-		completed = h.drainPendingData(ctx, cc)
-	}
-	if completed {
-		closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
-	}
+	return h.resumeAndDrain(ctx, cc, data)
 }
 
 // HandleDisconnect discards suspended work for conn unless it awaits close
@@ -238,13 +241,11 @@ func (h *EffHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 func (h *EffHandler) finalizeDisconnect(conn Conn) {
 	h.rt.retireAccept(conn)
 	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil {
-		return
+	if cc == nil {
+		delete(h.conns, conn) // Retire a running turn.
+	} else if !waitingFor[CloseConnOp](cc) {
+		h.discard(cc)
 	}
-	if cc.waitKind == waitClose {
-		return
-	}
-	h.discard(cc)
 }
 
 func (h *EffHandler) finalizeClose(conn Conn, admission *connSendState) {
@@ -258,16 +259,17 @@ func (h *EffHandler) finalizeClose(conn Conn, admission *connSendState) {
 func (h *EffHandler) HandleClose(ctx context.Context, fd int32) {
 	conn := Conn(fd)
 	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil || cc.waitKind != waitClose {
+	if !waitingFor[CloseConnOp](cc) {
 		return
 	}
-	if !h.checkGuard(ctx, cc) {
+	v, _ := h.takeGuarded(ctx, cc)
+	if v.Completed() {
 		return
 	}
 	h.clearWait(cc)
-	_, cc.sv = cc.sv.Resume(struct{}{})
+	_, cc.sv = v.Resume(struct{}{})
 	h.clearPendingData(cc)
-	if cc.sv.Suspension != nil {
+	if !cc.sv.Completed() {
 		// The old admission has retired. Do not dispatch a successor effect
 		// through a descriptor that may already belong to another connection.
 		h.abort(ctx, cc, ErrClosed, 0, false)
@@ -318,56 +320,37 @@ func (r *Runtime) deliverEffectWrite(ctx context.Context, conn Conn, result effe
 // HandleWritten resumes the matching effect once, using the logical send's
 // byte count even if an upstream wrapper changed its callback argument.
 func (h *EffHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
+	h.written(ctx, conn, n)
+}
+
+func (h *EffHandler) written(ctx context.Context, conn Conn, n int) bool {
 	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil || cc.waitKind != waitWritten {
-		return
+	if !waitingFor[SendDataOp](cc) || !protocolInputLive(cc.admission) {
+		return true
 	}
 	if cc.waitReceipt != 0 {
 		rt := h.runtime()
 		if rt == nil || !rt.writtenCompletion.matches(h, cc) {
-			return
+			return true
 		}
 		// Consume the offer before a guard or continuation can run.
 		n = rt.writtenCompletion.written
 		rt.writtenCompletion.receipt = 0
 	}
-	if h.resumeAndDrain(ctx, cc, n) {
-		closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
-	}
-}
-
-// HandleConnect resumes a protocol waiting for connect completion on conn.
-func (h *EffHandler) HandleConnect(ctx context.Context, conn Conn) {
-	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil || cc.waitKind != waitConnect {
-		return
-	}
-	if h.resumeAndDrain(ctx, cc, conn) || cc.sv.Suspension == nil {
-		closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
-	}
+	return h.resumeAndDrain(ctx, cc, n)
 }
 
 func (h *EffHandler) clearWait(cc *connCont) {
-	switch cc.waitKind {
-	case waitData, waitWritten, waitClose, waitConnect:
-		if current, ok := h.conns[cc.waitConn]; ok && current == cc {
-			delete(h.conns, cc.waitConn)
-		}
+	conn := cc.sv.Ask().Conn
+	if h.conns[conn] == cc {
+		delete(h.conns, conn)
 	}
-	cc.waitKind = waitNone
 	cc.waitReceipt = 0
 }
 
-func (h *EffHandler) awaitConn(cc *connCont, conn Conn, kind waitKind) {
-	h.awaitConnReceipt(cc, conn, kind, 0)
-}
-
-func (h *EffHandler) awaitConnReceipt(cc *connCont, conn Conn, kind waitKind, receipt sendReceipt) {
-	h.clearWait(cc)
-	cc.waitKind = kind
-	cc.waitConn = conn
+func (h *EffHandler) park(cc *connCont, receipt sendReceipt) {
 	cc.waitReceipt = receipt
-	h.conns[conn] = cc
+	h.conns[cc.sv.Ask().Conn] = cc
 }
 
 func (h *EffHandler) discard(cc *connCont) {
@@ -376,9 +359,9 @@ func (h *EffHandler) discard(cc *connCont) {
 	}
 	h.clearWait(cc)
 	h.clearPendingData(cc)
-	if cc.sv.Suspension != nil {
+	if !cc.sv.Completed() {
 		cc.sv.Discard()
-		cc.sv.Suspension = nil
+		cc.sv = ConnSuspensionView{}
 	}
 }
 
@@ -395,98 +378,91 @@ func (h *EffHandler) abort(ctx context.Context, cc *connCont, err error, conn Co
 	if cc != nil {
 		admission = cc.admission
 	}
-	h.reportError(ctx, err)
 	h.discard(cc)
+	h.reportError(ctx, err)
 	if shouldClose {
 		closeConnAdmission(ctx, h.runtime(), conn, admission)
 	}
 }
 
 func (h *EffHandler) continues(cc *connCont) bool {
-	if connDispatchContinues(h.runtime(), cc.sv.Ctx.Conn, cc.admission) {
+	if connDispatchContinues(h.runtime(), cc.sv.Ask().Conn, cc.admission) {
 		return true
 	}
 	h.discard(cc)
 	return false
 }
 
-// ConnCtx returns the ambient [ConnContext] for a connection managed by
-// this EffHandler. Returns the zero value and false if the connection
-// has no active continuation.
+// ConnCtx returns the [ConnContext] of a parked operation. It remains
+// available during the reply guard and while a receive or write resumes.
+// The new data timestamp takes effect when the receive returns.
 func (h *EffHandler) ConnCtx(conn Conn) (ConnContext, bool) {
 	cc := h.conns[conn]
-	if cc == nil || cc.sv.Suspension == nil {
+	if cc == nil {
 		return ConnContext{}, false
 	}
-	return cc.sv.Ctx, true
+	return cc.sv.Ask(), true
 }
 
-// resume advances the suspended computation with value, preserving the
-// ambient context. Used for control events (written, connect)
-// that do not constitute data progress. It reports whether the
-// continuation completed with no further suspension.
-func (h *EffHandler) resume(ctx context.Context, cc *connCont, value kont.Resumed) bool {
-	if !h.checkGuard(ctx, cc) || !h.continues(cc) {
-		return false
+// takeGuarded reserves the wait before invoking the guard. A nested event
+// can still observe the context and queue input. The bool reports whether
+// the original middleware event is still current.
+func (h *EffHandler) takeGuarded(ctx context.Context, cc *connCont) (ConnSuspensionView, bool) {
+	v := cc.sv
+	conn := v.Ask().Conn
+	cc.sv.Suspension = nil
+	allowed := v.PendingIf(h.guard)
+	if h.conns[conn] != cc {
+		v.Discard()
+		return ConnSuspensionView{}, false
 	}
-	h.clearWait(cc)
-	_, sv := cc.sv.Resume(value)
-	if sv.Suspension == nil {
-		h.clearPendingData(cc)
-		cc.sv = ConnSuspensionView{}
-		return true
+	if !allowed {
+		v.Discard()
+		h.abort(ctx, cc, &GuardViolation{Conn: conn, Failed: "eff guard"}, conn, true)
+		return ConnSuspensionView{}, true
 	}
-	cc.sv = sv
-	h.stepEffects(ctx, cc)
-	return cc.sv.Suspension == nil
+	return v, true
 }
 
-// resumeOnProgress advances the suspended computation with value and
-// evolves the ambient context via [evolveLastDataAt]. Used for data
-// events that constitute actual progress; the progress-indexed context
-// law ensures context mutation only on genuine forward movement. It
-// reports whether the continuation completed with no further suspension.
-func (h *EffHandler) resumeOnProgress(ctx context.Context, cc *connCont, value kont.Resumed) bool {
-	if !h.checkGuard(ctx, cc) || !h.continues(cc) {
-		return false
-	}
-	h.clearWait(cc)
-	_, sv := cc.sv.ResumeWith(value, evolveLastDataAt)
-	if sv.Suspension == nil {
-		h.clearPendingData(cc)
-		cc.sv = ConnSuspensionView{}
-		return true
-	}
-	cc.sv = sv
-	h.stepEffects(ctx, cc)
-	return cc.sv.Suspension == nil
-}
-
-// checkGuard validates the ambient ConnContext against the guard
-// requirement. Returns true if resumption may proceed. The zero-value
-// guard (ExprTrue) always passes, so no guard means no check.
-func (h *EffHandler) checkGuard(ctx context.Context, cc *connCont) bool {
-	if cove.NeedExpr(cc.sv.Ctx, h.guard) {
-		return true
-	}
-	conn := cc.sv.Ctx.Conn
-	h.reportError(ctx, &GuardViolation{
-		Conn:   conn,
-		Failed: "eff guard",
-	})
-	h.discard(cc)
-	closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
-	return false
-}
-
+// resumeAndDrain consumes the current reply and any queued input requested
+// by successive receives. Each wait determines how its own context evolves.
+// Return false when a nested callback retired the original event.
 func (h *EffHandler) resumeAndDrain(ctx context.Context, cc *connCont, value kont.Resumed) bool {
-	if h.resume(ctx, cc, value) {
-		return true
+	conn := cc.sv.Ask().Conn
+	for {
+		v, current := h.takeGuarded(ctx, cc)
+		if v.Completed() {
+			return current
+		}
+		if !h.continues(cc) {
+			v.Discard()
+			return false
+		}
+		if _, receive := step.Match[RecvDataOp](v); receive {
+			_, cc.sv = v.ResumeWith(value, evolveLastDataAt)
+		} else {
+			_, cc.sv = v.Resume(value)
+		}
+		if h.conns[conn] != cc {
+			h.discard(cc)
+			return false
+		}
+		h.clearWait(cc)
+		if cc.sv.Completed() {
+			h.clearPendingData(cc)
+			cc.sv = ConnSuspensionView{}
+		} else {
+			h.stepEffects(ctx, cc)
+		}
+		if cc.sv.Completed() {
+			closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
+			return true
+		}
+		if len(cc.pendingData) == 0 || !waitingFor[RecvDataOp](cc) {
+			return true
+		}
+		value = cc.takePendingData()
 	}
-	if cc.sv.Suspension == nil {
-		return false
-	}
-	return h.drainPendingData(ctx, cc)
 }
 
 func pendingDataCost(data []byte) int {
@@ -501,79 +477,49 @@ func (h *EffHandler) queuePendingData(cc *connCont, data []byte) bool {
 	if cost > h.maxPendingDataBytes-cc.pendingDataBytes {
 		return false
 	}
-	queued := append([]byte(nil), data...)
-	cc.pendingData = append(cc.pendingData, queued)
+	cc.pendingData = append(cc.pendingData, slices.Clone(data))
 	cc.pendingDataBytes += cost
 	return true
 }
 
-func (h *EffHandler) drainPendingData(ctx context.Context, cc *connCont) bool {
-	for cc.sv.Suspension != nil && cc.waitKind == waitData && len(cc.pendingData) != 0 {
-		data := cc.pendingData[0]
-		cc.pendingData[0] = nil
-		cc.pendingData = cc.pendingData[1:]
-		cc.pendingDataBytes -= pendingDataCost(data)
-		if len(cc.pendingData) == 0 {
-			cc.pendingData = nil
-			cc.pendingDataBytes = 0
-		}
-		if h.resumeOnProgress(ctx, cc, data) {
-			return true
-		}
-		if cc.sv.Suspension == nil {
-			return false
-		}
+func (cc *connCont) takePendingData() []byte {
+	data := cc.pendingData[0]
+	cc.pendingData[0] = nil
+	cc.pendingData = cc.pendingData[1:]
+	cc.pendingDataBytes -= pendingDataCost(data)
+	if len(cc.pendingData) == 0 {
+		cc.pendingData = nil
 	}
-	return false
+	return data
 }
 
 func (h *EffHandler) clearPendingData(cc *connCont) {
-	for i := range cc.pendingData {
-		cc.pendingData[i] = nil
-	}
+	clear(cc.pendingData)
 	cc.pendingData = nil
 	cc.pendingDataBytes = 0
 }
 
-// stepEffects interprets pending effect operations that can be
-// dispatched immediately without waiting for external I/O.
-//
-// EffHandler owns the interpretation of urex operation signatures. The
-// operation structs remain pure request terms, while this handler decides how
-// each operation maps to Runtime submission, waiting, rejection, or abort.
-//
-// Each branch either aborts (clearing the suspension) or arms a wait state that
-// pauses the loop until the kernel completion arrives, so the body returns
-// after a single dispatch step.
+// stepEffects dispatches one operation. It either arms the next wait or
+// aborts the protocol. Only a receive can consume queued input immediately.
 func (h *EffHandler) stepEffects(ctx context.Context, cc *connCont) {
-	for cc.sv.Suspension != nil {
-		if !h.continues(cc) {
-			return
-		}
-		switch op := cc.sv.Op().(type) {
-		case SendDataOp:
-			h.dispatchSendData(ctx, cc, op)
-			return
-		case RecvDataOp:
-			h.dispatchRecvData(ctx, cc, op)
-			return
-		case CloseConnOp:
-			h.dispatchCloseConn(ctx, cc, op)
-			return
-		case AcceptConnOp, DialOp:
-			h.rejectCrossConnectionAcquisition(ctx, cc)
-			return
-		case kont.Throw[ProtocolError]:
-			pe := op.Err
-			if !h.checkConnAffinity(ctx, cc, pe.Conn) {
-				return
-			}
+	if cc.sv.Completed() || !h.continues(cc) {
+		return
+	}
+	switch op := cc.sv.Op().(type) {
+	case SendDataOp:
+		h.dispatchSendData(ctx, cc, op)
+	case RecvDataOp:
+		h.dispatchRecvData(ctx, cc, op)
+	case CloseConnOp:
+		h.dispatchCloseConn(ctx, cc, op)
+	case kont.Throw[ProtocolError]:
+		pe := op.Err
+		if h.checkConnAffinity(ctx, cc, pe.Conn) {
 			h.abort(ctx, cc, &pe, pe.Conn, true)
-			return
-		default:
-			h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ctx.Conn, true)
-			return
 		}
+	default:
+		// Connection-scoped handlers cannot acquire other connections.
+		h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ask().Conn, true)
 	}
 }
 
@@ -587,7 +533,7 @@ func (h *EffHandler) dispatchSendData(ctx context.Context, cc *connCont, op Send
 		return
 	}
 	receipt, err, reported := rt.send(op.Conn, op.Data, h)
-	if err != nil && !errors.Is(err, ErrWouldBlock) {
+	if err != nil && !iox.IsWouldBlock(err) {
 		if reported {
 			h.discard(cc)
 		} else {
@@ -595,14 +541,14 @@ func (h *EffHandler) dispatchSendData(ctx context.Context, cc *connCont, op Send
 		}
 		return
 	}
-	h.awaitConnReceipt(cc, op.Conn, waitWritten, receipt)
+	h.park(cc, receipt)
 }
 
 func (h *EffHandler) dispatchRecvData(ctx context.Context, cc *connCont, op RecvDataOp) {
 	if !h.checkConnAffinity(ctx, cc, op.Conn) {
 		return
 	}
-	h.awaitConn(cc, op.Conn, waitData)
+	h.park(cc, 0)
 }
 
 func (h *EffHandler) dispatchCloseConn(ctx context.Context, cc *connCont, op CloseConnOp) {
@@ -614,9 +560,9 @@ func (h *EffHandler) dispatchCloseConn(ctx context.Context, cc *connCont, op Clo
 		h.abort(ctx, cc, ErrNotStarted, 0, false)
 		return
 	}
-	h.awaitConn(cc, op.Conn, waitClose)
+	h.park(cc, 0)
 	if err := rt.Close(op.Conn); err != nil {
-		if cc.sv.Suspension == nil || cc.waitKind != waitClose || cc.waitConn != op.Conn {
+		if h.conns[op.Conn] != cc {
 			h.reportError(ctx, err)
 			return
 		}
@@ -625,19 +571,15 @@ func (h *EffHandler) dispatchCloseConn(ctx context.Context, cc *connCont, op Clo
 }
 
 func (h *EffHandler) checkConnAffinity(ctx context.Context, cc *connCont, target Conn) bool {
-	if cc != nil && target == cc.sv.Ctx.Conn {
+	if cc != nil && target == cc.sv.Ask().Conn {
 		return true
 	}
 	ambient := Conn(0)
 	if cc != nil {
-		ambient = cc.sv.Ctx.Conn
+		ambient = cc.sv.Ask().Conn
 	}
 	h.abort(ctx, cc, ErrConnectionAffinity, ambient, true)
 	return false
-}
-
-func (h *EffHandler) rejectCrossConnectionAcquisition(ctx context.Context, cc *connCont) {
-	h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ctx.Conn, true)
 }
 
 // EffMiddleware creates a [Middleware] that runs a kont.Eff protocol for each
@@ -648,8 +590,10 @@ func (h *EffHandler) rejectCrossConnectionAcquisition(ctx context.Context, cc *c
 // and closes the original connection after written delivery.
 // If rt is nil during setup, [NewRuntime] binds the middleware automatically
 // when the final handler graph is installed.
-// If the factory closes the connection in a bound runtime, the middleware
-// skips both the returned computation and the next handler's accept callback.
+// If this connection retires or HandleStop runs during the factory, the
+// middleware skips the computation and the downstream accept. Calling
+// [Runtime.Stop] during dispatch defers teardown. If a continuation retires
+// the protocol, the middleware drops its next wait and the triggering event.
 // The option list is copied now and applied to each fresh handler.
 func EffMiddleware(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) Middleware {
 	opts = slices.Clone(opts)
@@ -672,8 +616,7 @@ type effMiddlewareHandler struct {
 
 func (h *effMiddlewareHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
 	admission := borrowAdmission(h.eff.runtime(), conn)
-	h.eff.HandleAccept(ctx, conn, listener)
-	if !admission.live() {
+	if !h.eff.accept(ctx, conn, listener) || !admission.live() {
 		return
 	}
 	h.next.HandleAccept(ctx, conn, listener)
@@ -681,8 +624,7 @@ func (h *effMiddlewareHandler) HandleAccept(ctx context.Context, conn Conn, list
 
 func (h *effMiddlewareHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 	admission := borrowAdmission(h.eff.runtime(), conn)
-	h.eff.HandleData(ctx, conn, data)
-	if !admission.live() {
+	if !h.eff.data(ctx, conn, data) || !admission.live() {
 		return
 	}
 	h.next.HandleData(ctx, conn, data)
@@ -690,20 +632,16 @@ func (h *effMiddlewareHandler) HandleData(ctx context.Context, conn Conn, data [
 
 func (h *effMiddlewareHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
 	admission := borrowAdmission(h.eff.runtime(), conn)
-	h.eff.HandleWritten(ctx, conn, n)
-	if !admission.live() {
+	if !h.eff.written(ctx, conn, n) || !admission.live() {
 		return
 	}
 	h.next.HandleWritten(ctx, conn, n)
 }
 
 func (h *effMiddlewareHandler) HandleConnect(ctx context.Context, conn Conn) {
-	admission := borrowAdmission(h.eff.runtime(), conn)
-	h.eff.HandleConnect(ctx, conn)
-	if !admission.live() {
-		return
+	if admission := borrowAdmission(h.eff.runtime(), conn); admission.live() {
+		h.next.HandleConnect(ctx, conn)
 	}
-	h.next.HandleConnect(ctx, conn)
 }
 
 func (h *effMiddlewareHandler) HandleDisconnect(ctx context.Context, conn Conn) {

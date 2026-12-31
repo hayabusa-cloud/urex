@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex"
 )
 
@@ -256,7 +256,7 @@ func TestHandlerTreeUseGuardAccumulates(t *testing.T) {
 	}
 	// Guard should pass for a valid ConnContext.
 	cc := urex.NewConnContext(1, 2)
-	if !cove.NeedExpr(cc, guard) {
+	if !guard.Eval(cc) {
 		t.Error("guard should pass for valid conn")
 	}
 	h.HandleData(context.Background(), 1, nil)
@@ -269,14 +269,14 @@ func TestHandlerTreeUseGuardBlocks(t *testing.T) {
 	tree := new(urex.HandlerTree)
 
 	// Register a guard at root that always fails.
-	tree.UseGuard(0, 0, cove.ExprFalse[urex.ConnContext]())
+	tree.UseGuard(0, 0, expr.False[urex.ConnContext]())
 
 	tree.Register(0x0001, &dataRecorder{fn: func() {}})
 	tree.Build()
 
 	_, guard := tree.SearchGuarded(0x0001)
 	cc := urex.NewConnContext(1, 2)
-	if cove.NeedExpr(cc, guard) {
+	if guard.Eval(cc) {
 		t.Error("ExprFalse guard should block")
 	}
 }
@@ -287,7 +287,7 @@ func TestHandlerTreeGuardInheritance(t *testing.T) {
 	// Root guard: alive
 	tree.UseGuard(0, 0, urex.IsAliveExpr())
 	// Prefix 0x00/8 guard: additional false (blocks everything)
-	tree.UseGuard(0x00, 8, cove.ExprFalse[urex.ConnContext]())
+	tree.UseGuard(0x00, 8, expr.False[urex.ConnContext]())
 
 	tree.Register(0x0042, &dataRecorder{fn: func() {}})
 	// Also register at 0x8001 which is NOT under prefix 0x00/8.
@@ -298,13 +298,13 @@ func TestHandlerTreeGuardInheritance(t *testing.T) {
 
 	// 0x0042 is under 0x00/8 prefix: inherits both guards and is blocked.
 	_, guard42 := tree.SearchGuarded(0x0042)
-	if cove.NeedExpr(cc, guard42) {
+	if guard42.Eval(cc) {
 		t.Error("0x0042 should be blocked by inherited ExprFalse guard")
 	}
 
 	// 0x8001 is NOT under 0x00/8: inherits only root IsAlive and passes.
 	_, guard8001 := tree.SearchGuarded(0x8001)
-	if !cove.NeedExpr(cc, guard8001) {
+	if !guard8001.Eval(cc) {
 		t.Error("0x8001 should pass with only IsAlive guard")
 	}
 }
@@ -315,7 +315,7 @@ func TestHandlerTreeGuardOrder(t *testing.T) {
 	order := 0
 	stop := 0
 	guard := func(id int) urex.ConnReqExpr {
-		return cove.ExprAtom(func(urex.ConnContext) bool {
+		return expr.Atom(func(urex.ConnContext) bool {
 			order = order*10 + id
 			return id != stop
 		})
@@ -334,7 +334,7 @@ func TestHandlerTreeGuardOrder(t *testing.T) {
 
 	for id, want := range []int{1234, 1, 12, 123, 1234} {
 		order, stop = 0, id
-		if ok := cove.NeedExpr(*m.Lookup(1), all); ok != (id == 0) || order != want {
+		if ok := all.Eval(*m.Lookup(1)); ok != (id == 0) || order != want {
 			t.Fatalf("guard %d: projection returned %t after %d", id, ok, order)
 		}
 		order = 0
@@ -348,22 +348,22 @@ func TestHandlerTreeGuardOrder(t *testing.T) {
 	}
 }
 
-func TestSearchGuardedReturnsZeroForNoGuard(t *testing.T) {
+func TestSearchGuardedReturnsTrueForNoGuard(t *testing.T) {
 	tree := new(urex.HandlerTree)
 	tree.Register(0x0001, &dataRecorder{fn: func() {}})
 	tree.Build()
 
-	_, guard := tree.SearchGuarded(0x0001)
-	// Zero-value guard should always pass.
-	cc := urex.NewConnContext(1, 2)
-	if !cove.NeedExpr(cc, guard) {
-		t.Error("zero guard should always pass")
+	if h, guard := tree.SearchGuarded(0x0001); h == nil || guard.IsZero() || !guard.Eval(urex.NewConnContext(1, 2)) {
+		t.Fatal("unguarded match must admit the connection")
+	}
+	if h, guard := tree.SearchGuarded(0x0002); h != nil || !guard.IsZero() {
+		t.Fatal("missing route must return no handler and no guard")
 	}
 }
 
 func TestGuardedCodeDispatcherBlocksOnGuard(t *testing.T) {
 	tree := new(urex.HandlerTree)
-	tree.UseGuard(0, 0, cove.ExprFalse[urex.ConnContext]())
+	tree.UseGuard(0, 0, expr.False[urex.ConnContext]())
 
 	var routed bool
 	tree.Register(0x01, &dataRecorder{fn: func() { routed = true }})
@@ -425,7 +425,7 @@ func TestGuardedCodeDispatcherPassesWithoutGuard(t *testing.T) {
 
 func TestGuardedCodeDispatcherNoMapPassesThrough(t *testing.T) {
 	tree := new(urex.HandlerTree)
-	tree.UseGuard(0, 0, cove.ExprFalse[urex.ConnContext]())
+	tree.UseGuard(0, 0, expr.False[urex.ConnContext]())
 
 	var routed bool
 	tree.Register(0x01, &dataRecorder{fn: func() { routed = true }})

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"code.hybscloud.com/cove"
 	"code.hybscloud.com/framer"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/locus"
@@ -399,6 +400,74 @@ func TestSenderResumesAtAdmittedOffset(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDisclosureDecisionAfterPrefix(t *testing.T) {
+	const limit = framed.HeaderSize + 2
+	for _, outcome := range []cove.Decision{cove.Permit, cove.Reject} {
+		link := connectPending(t, 1, limit, nil)
+		peer := link.accept(t)
+		source, projection := newProjection(t)
+		if _, err := framed.NewSender(projection, link.output, link.endpoint, limit, nil); err != interest.ErrInvalid {
+			t.Fatalf("missing predicate: %v", err)
+		}
+		if _, err := framed.NewSenderWithDecision(projection, link.output, link.endpoint, limit, nil); err != interest.ErrInvalid {
+			t.Fatalf("missing decision: %v", err)
+		}
+		var suffix framed.Disclosure
+		var decision cove.Decision
+		checks := 0
+		tx, err := framed.NewSenderWithDecision(projection, link.output, link.endpoint, limit, func(d framed.Disclosure) cove.Decision {
+			if d.Kind != interest.Enter || d.Offset == 0 {
+				return cove.Permit
+			}
+			if checks != 0 && suffix != d {
+				t.Fatalf("suffix changed from %+v to %+v", suffix, d)
+			}
+			suffix = d
+			checks++
+			return decision
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rx, err := framed.NewReceiver(1, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := func(f framed.Fragment) {
+			t.Helper()
+			settle(t, link.runtime, nextReceipt(t, tx), framed.HeaderSize+len(f.Data))
+			consumePeerFrame(t, peer, rx, f)
+		}
+		pos := interest.Position{Generation: 1, Revision: 1}
+		piece := framed.Fragment{Kind: interest.Enter, Position: pos, Key: 7, Observation: 1, Total: 3, Data: []byte("ol")}
+		send(piece)
+		for i, hold := range []cove.Decision{cove.Hold, 255} {
+			decision = hold
+			r, err := tx.Step()
+			if r != (urex.Receipt{}) || err != iox.ErrWouldBlock || checks != i+1 || suffix.Offset != 2 ||
+				source.pin.Revision != 1 || rx.Position().Revision != 0 {
+				t.Fatalf("held suffix: receipt %v, error %v, checks %d, offset %d, pin %+v", r, err, checks, suffix.Offset, source.pin)
+			}
+		}
+		decision = outcome
+		if outcome == cove.Permit {
+			piece.Offset, piece.Data = 2, []byte("d")
+			send(piece)
+			send(framed.Fragment{Kind: interest.Checkpoint, Position: pos})
+			checkOriginalObservation(t, rx, pos, true)
+		} else {
+			send(framed.Fragment{Kind: interest.Reset, Position: interest.Position{Generation: 2}})
+			checkOriginalObservation(t, rx, interest.Position{Generation: 2}, false)
+		}
+		if checks != 3 || source.pin != (interest.Cut{}) {
+			t.Fatalf("final decision: %d checks, pin %+v", checks, source.pin)
+		}
+		if err := rx.Finish(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

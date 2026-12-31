@@ -37,20 +37,39 @@ type Sender struct {
 	output     *urex.Framed
 	endpoint   urex.Endpoint
 	limit      int
-	allow      cove.Req[Disclosure]
+	decide     func(Disclosure) cove.Decision
 	offset     uint32
 }
 
 // NewSender binds a fresh projection to a live or connecting endpoint.
 // maxMessage includes HeaderSize and must fit both the provider's message limit
 // and its output budget. The required allow check runs immediately before each
-// TrySend. Its decision must remain valid through admission. Call the
+// TrySend. False rejects this disclosure. For temporary backpressure use
+// [NewSenderWithDecision]. Keep the decision valid through admission. Call the
 // projection's Reset or Close on the owner between steps, outside allow.
 func NewSender(projection *interest.Sender, output *urex.Framed, endpoint urex.Endpoint, maxMessage int, allow cove.Req[Disclosure]) (*Sender, error) {
-	if projection == nil || output == nil || endpoint == (urex.Endpoint{}) || maxMessage < HeaderSize || maxMessage > MaxMessageSize || allow == nil {
+	if allow == nil {
 		return nil, interest.ErrInvalid
 	}
-	return &Sender{projection: projection, output: output, endpoint: endpoint, limit: maxMessage, allow: allow}, nil
+	return NewSenderWithDecision(projection, output, endpoint, maxMessage, func(d Disclosure) cove.Decision {
+		if allow(d) {
+			return cove.Permit
+		}
+		return cove.Reject
+	})
+}
+
+// NewSenderWithDecision binds a projection as in [NewSender]. Immediately
+// before each TrySend, decide must grant [cove.Permit] to send this fragment.
+// [cove.Hold] keeps the cut and offset for a fresh decision on retry.
+// [cove.Reject] denies the offer and starts recovery unless already recovering.
+// Unknown decisions hold. Keep the decision valid through admission and do
+// not reenter the sender or change the projection during the check.
+func NewSenderWithDecision(projection *interest.Sender, output *urex.Framed, endpoint urex.Endpoint, maxMessage int, decide func(Disclosure) cove.Decision) (*Sender, error) {
+	if projection == nil || output == nil || endpoint == (urex.Endpoint{}) || maxMessage < HeaderSize || maxMessage > MaxMessageSize || decide == nil {
+		return nil, interest.ErrInvalid
+	}
+	return &Sender{projection: projection, output: output, endpoint: endpoint, limit: maxMessage, decide: decide}, nil
 }
 
 // Step advances the projection and attempts at most one physical frame.
@@ -59,7 +78,8 @@ func NewSender(projection *interest.Sender, output *urex.Framed, endpoint urex.E
 // A final short Written count limits peer publication to checkpoints before
 // this frame. The peer can report its published Position to confirm application.
 // A zero receipt with nil error means the projection made internal progress.
-// On iox.ErrWouldBlock, resume when the source, connection or capacity advances.
+// On iox.ErrWouldBlock, resume when the source, connection, capacity or
+// permission advances. A held offer can still allow internal watch progress.
 // A denied reset returns interest.ErrDenied. On a terminal error, close the
 // projection to release its source resources and end delivery on the endpoint.
 func (s *Sender) Step() (urex.Receipt, error) {
@@ -106,9 +126,12 @@ func (s *Sender) send(o interest.Offer, f Fragment) (urex.Receipt, error) {
 		Key: f.Key, Observation: f.Observation, Offset: f.Offset, Length: uint32(len(f.Data)), Total: f.Total,
 		Identified: f.Kind == interest.Leave || f.Kind == interest.Update || f.Kind == interest.Enter && f.Offset != 0,
 	}
-	if !cove.Need(d, s.allow) {
+	if decision := s.decide(d); decision != cove.Permit {
 		_ = record.Return()
-		return urex.Receipt{}, interest.ErrDenied
+		if decision == cove.Reject {
+			return urex.Receipt{}, interest.ErrDenied
+		}
+		return urex.Receipt{}, iox.ErrWouldBlock
 	}
 	receipt, err := s.output.TrySend(s.endpoint, record)
 	if err != nil {

@@ -147,12 +147,13 @@
 // [ErrUnsupportedEffect].
 //
 // [SessionHandler] and [SessionMiddleware] advance [sess] endpoints alongside
-// runtime events. They provide workflow control, not a wire codec or automatic
-// mapping between socket payloads and sess.Send or sess.Recv.
+// runtime events. A role can wait for a local history with [AwaitObservation].
+// After a publication or peer send, the owner can retry the waiting role
+// through [SessionWaker]. The application maps session values to socket bytes.
 //
 // [ConnContextMap] supplies connection metadata. Install [WithConnContext]
-// before guards that read it. [GuardMiddleware] accepts closure-based rules;
-// [GuardExprMiddleware] accepts composable expression rules.
+// before guards that read it. [GuardMiddleware] accepts rules built with
+// [RequireConn] or [RequireConnExpr].
 //
 // # Middleware and framing
 //
@@ -217,10 +218,9 @@
 // [ObserveIndexedRuntimeWorld] adds finite step credit for cove checks.
 //
 // These adapters only observe: they do not schedule work, classify outcomes,
-// transfer resources, or map session payloads. Use [cove.Force] and
-// [cove.CheckForcingTransition] for invariants, [cove.StepWithIndex] and
-// [cove.StepExprWithIndex] for suspension frontiers, and [cove.Relate] and
-// [cove.CheckCompletedRelation] for finite relations after completion. A route
+// transfer resources, or map session payloads. Use world.Force to check invariants,
+// world.Observe to track a suspension and world.Relate to check a value
+// at a given world and step index. A route
 // observation can support an invariant; it does not establish a general
 // implementation proof.
 package urex

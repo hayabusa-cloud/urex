@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 )
 
 func TestGroupRanges(t *testing.T) {
@@ -83,7 +84,7 @@ func TestSharedBuildSnapshot(t *testing.T) {
 	shared := root.Group()
 	shared.ReserveBits(0x1000, 4)
 	shared.ReservePath("/a")
-	shared.Require(cove.ExprAtom(func(grant bool) bool { return grant }))
+	shared.Require(expr.Atom(func(grant bool) bool { return grant }))
 	body := func(v view) int { return v.Value }
 	shared.Group().Action(body, Code(0x1001), Path("/a/x"))
 	shared.Group().Action(body, Code(0x1002))
@@ -168,13 +169,13 @@ func checkScopes(t *testing.T, order []int) {
 	leaf := l.Group()
 	leaf.ReservePath("/5")
 	leaf.ReserveBits(5, 16)
-	root.Require(cove.ExprAtom(func(c byte) bool { trace += "a"; return c != 'a' }))
-	root.RequireView(cove.ExprAtom(func(v view) bool { trace += "b"; return v.Value != 'b' }))
+	root.Require(expr.Atom(func(c byte) bool { trace += "a"; return c != 'a' }))
+	root.RequireView(expr.Atom(func(v view) bool { trace += "b"; return v.Value != 'b' }))
 	root.Use(wrap("R"))
 	left.Use(wrap("L"))
-	l.RequireView(cove.ExprAtom(func(v view) bool { trace += "c"; return v.Value != 'c' }))
-	right.Require(cove.ExprAtom(func(c byte) bool { trace += "d"; return c != 'd' }))
-	right.RequireView(cove.ExprAtom(func(v view) bool { trace += "e"; return v.Value != 'e' }))
+	l.RequireView(expr.Atom(func(v view) bool { trace += "c"; return v.Value != 'c' }))
+	right.Require(expr.Atom(func(c byte) bool { trace += "d"; return c != 'd' }))
+	right.RequireView(expr.Atom(func(v view) bool { trace += "e"; return v.Value != 'e' }))
 	r.Use(wrap("S"))
 	cases := []struct {
 		group         *group
@@ -256,8 +257,8 @@ func TestGuardRows(t *testing.T) {
 	left, right := root.Group(), root.Group()
 	leaf := left.Group().Group()
 	trace := make([]byte, 0, 5)
-	check := func(tag byte) cove.ReqExpr[view] {
-		return cove.ExprAtom(func(v view) bool {
+	check := func(tag byte) expr.Req[view] {
+		return expr.Atom(func(v view) bool {
 			trace = append(trace, tag)
 			return v.Value != tag
 		})
@@ -282,7 +283,7 @@ func TestGuardRows(t *testing.T) {
 		return tbl
 	}
 	bare := build(0, 4, 2)
-	root.Require(cove.ExprAtom(func(c byte) bool {
+	root.Require(expr.Atom(func(c byte) bool {
 		trace = append(trace, 's')
 		return c != 's'
 	}))
@@ -346,12 +347,12 @@ func TestGuardSplitSnapshot(t *testing.T) {
 	branch.Action(body, Code(1), Path("/b"))
 	for i := range 2 {
 		child := branch.Group()
-		child.RequireView(cove.ExprAtom(func(v view) bool { return v.Value == i }))
+		child.RequireView(expr.Atom(func(v view) bool { return v.Value == i }))
 		child.Action(body, Code(uint16(2+i)))
 	}
 	// The first build shares this late declaration. The constructor makes
 	// it local to the branch in the next build. Both children still share it.
-	branch.Require(cove.ExprAtom(func(grant bool) bool { return grant }))
+	branch.Require(expr.Atom(func(grant bool) bool { return grant }))
 	added := false
 	branch.Use(func(h handler) handler {
 		if !added {
@@ -408,10 +409,10 @@ func TestGuardKeys(t *testing.T) {
 		{65, 64, 0}, {65, 65, 0}, // Repeating one endpoint cannot pay for the keys.
 	} {
 		root := New[bool, int, int](Limits{PathBytes: 8, Depth: 1})
-		root.Require(cove.ExprAtom(func(grant bool) bool { return grant }))
+		root.Require(expr.Atom(func(grant bool) bool { return grant }))
 		fork := root.Group()
 		seen := 0
-		fork.Require(cove.ExprAtom(func(bool) bool {
+		fork.Require(expr.Atom(func(bool) bool {
 			if seen != 0 {
 				t.Fatal(tc, "repeated fork", seen)
 			}
@@ -422,7 +423,7 @@ func TestGuardKeys(t *testing.T) {
 		groups[0] = root
 		for j := 1; j < tc.paths; j++ {
 			groups[j] = fork.Group()
-			groups[j].RequireView(cove.ExprAtom(func(v view) bool {
+			groups[j].RequireView(expr.Atom(func(v view) bool {
 				if seen != -1 {
 					t.Fatal(tc, "missing fork", j, seen)
 				}
@@ -509,7 +510,7 @@ func TestGuardSlotField(t *testing.T) {
 			g := groups[tag-'a']
 			if g == nil {
 				g = root.Group()
-				g.Require(cove.ExprAtom(func(grant byte) bool { return grant == tag }))
+				g.Require(expr.Atom(func(grant byte) bool { return grant == tag }))
 				groups[tag-'a'] = g
 			}
 			g.Action(func(view) int { return i + 1 }, Code(uint16(i)), Code(uint16(256+i)))
@@ -545,10 +546,10 @@ func TestGuardKeyRebuild(t *testing.T) {
 	type view = cove.View[int, int]
 	root := New[int, int, int](Limits{})
 	fork := root.Group()
-	fork.Require(cove.ExprAtom(func(grant int) bool { return grant > 0 }))
+	fork.Require(expr.Atom(func(grant int) bool { return grant > 0 }))
 	leaves := []*Routes[int, int, int]{fork.Group(), fork.Group(), root.Group()}
 	for i, leaf := range leaves {
-		leaf.RequireView(cove.ExprAtom(func(v view) bool { return v.Value == i }))
+		leaf.RequireView(expr.Atom(func(v view) bool { return v.Value == i }))
 		leaf.Action(func(view) int { return 10 + i }, Code(uint16(10+i)))
 	}
 	first, err := root.Build()
@@ -586,8 +587,8 @@ func TestGuardKeyRebuild(t *testing.T) {
 func TestGuardCut(t *testing.T) {
 	type view = cove.View[int, int]
 	trace := make([]int, 0, 6)
-	check := func(tag int) cove.ReqExpr[view] {
-		return cove.ExprAtom(func(v view) bool {
+	check := func(tag int) expr.Req[view] {
+		return expr.Atom(func(v view) bool {
 			trace = append(trace, tag)
 			return v.Value != tag
 		})
@@ -688,13 +689,13 @@ func TestGuardRanks(t *testing.T) {
 		}
 		root := New[int, int, int](Limits{})
 		body := func(v view) int { return v.Value }
-		root.RequireView(cove.ExprAtom(func(v view) bool { return v.Value > 0 }))
+		root.RequireView(expr.Atom(func(v view) bool { return v.Value > 0 }))
 		root.Action(body, Code(0))
 		groups := [nodes + 1]*Routes[int, int, int]{root}
 		trace := make([]int, 0, nodes)
 		for i := 1; i <= nodes; i++ {
 			g := groups[parent(i)].Group()
-			g.Require(cove.ExprAtom(func(stop int) bool {
+			g.Require(expr.Atom(func(stop int) bool {
 				trace = append(trace, i)
 				return i != stop
 			}))

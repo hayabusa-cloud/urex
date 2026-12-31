@@ -10,7 +10,7 @@ To accept `Fill` by code alone, build one table per owner with `dispatch.Limits{
 
 ```go
 routes := dispatch.New[match.Access, match.Body, lobby.Request](dispatch.Limits{})
-routes.Require(cove.ExprAtom(func(a match.Access) bool {
+routes.Require(expr.Atom(func(a match.Access) bool {
 	return a.Session.Generation != 0 && a.Allowed
 }))
 fill := func(v cove.View[match.Access, match.Body]) lobby.Request {

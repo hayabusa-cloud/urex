@@ -48,7 +48,7 @@ func TestPolicyOrder(t *testing.T) {
 		inner := next.Eligible
 		next.Eligible = func(c lobby.Candidate) bool {
 			calls += "a"
-			return c.Room.Slot != 0 && cove.Need(c, inner)
+			return c.Room.Slot != 0 && (inner == nil || inner(c))
 		}
 		return next
 	}
@@ -197,7 +197,7 @@ func TestBoundOperation(t *testing.T) {
 	p := lobby.PreferOp(op, wrong)(lobby.Policy{})
 	p = lobby.RequireOp(invited{}, first)(p)
 	c := lobby.Candidate{}
-	if cove.Need(c, p.Eligible) || p.Cost(cove.Observe(c, uint64(math.MaxUint64))) != math.MaxUint64 {
+	if p.Eligible(c) || p.Cost(cove.Observe(c, uint64(math.MaxUint64))) != math.MaxUint64 {
 		t.Fatal("unanswered operation")
 	}
 }

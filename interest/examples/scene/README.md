@@ -1,6 +1,6 @@
 # Room visibility
 
-A player can come into view as soon as they join a room, even if nobody moves. This example combines room membership, position and each actor’s value at one revision. An update can move an actor and hide it at the same instant. [Follow two stationary players](../../../examples/testdata/roomview/README.md)
+A player can come into view as soon as they join a room, even if nobody moves. This example combines room membership, position and each actor’s value at one revision. An update can move an actor and hide it at the same instant. [Follow two stationary players](../../../examples/roomview/README.md)
 
 One owner manages the world, its views and their permissions. The actor list stays fixed. Each change gets a new revision.
 

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/urex"
 )
@@ -52,7 +52,7 @@ func TestEffMiddlewareCreates(t *testing.T) {
 func TestEffMiddlewareForwardsDataAndWritten(t *testing.T) {
 	downstream := newEventCounter()
 	h := urex.EffMiddleware(nil, func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-		return urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		return urex.RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		})
 	})(downstream)
@@ -120,7 +120,7 @@ func TestEffHandlerConnCtxAfterAccept(t *testing.T) {
 	// A protocol that suspends on recv keeps the conn alive.
 	h := urex.NewEffHandler(nil, func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 		return kont.Then[kont.Resumed, []byte, struct{}](
-			urex.PerformRecv(conn, nil),
+			urex.PerformRecv(conn),
 			kont.Pure[struct{}](struct{}{}),
 		)
 	})
@@ -154,9 +154,9 @@ func TestEffHandlerProgressEvolvesContext(t *testing.T) {
 	// Protocol: recv → recv → done.
 	h := urex.NewEffHandler(nil, func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 		return kont.Then[kont.Resumed, []byte, struct{}](
-			urex.PerformRecv(conn, nil),
+			urex.PerformRecv(conn),
 			kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Pure[struct{}](struct{}{}),
 			),
 		)
@@ -183,7 +183,7 @@ func TestEffHandlerWithGuardBlocks(t *testing.T) {
 	h := urex.NewEffHandler(nil,
 		func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 			return kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Pure[struct{}](struct{}{}),
 			)
 		},
@@ -220,11 +220,11 @@ func TestEffHandlerWithGuardExprBlocks(t *testing.T) {
 	h := urex.NewEffHandler(nil,
 		func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 			return kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Pure[struct{}](struct{}{}),
 			)
 		},
-		urex.WithEffGuardExpr(cove.ExprFalse[urex.ConnContext]()),
+		urex.WithEffGuardExpr(expr.False[urex.ConnContext]()),
 	)
 
 	h.HandleAccept(context.Background(), 3, 7)
@@ -237,13 +237,13 @@ func TestEffHandlerWithGuardExprBlocks(t *testing.T) {
 
 func TestEffHandlerWithComposedGuardExpr(t *testing.T) {
 	// Composed guard: alive AND idle < 1h. Should pass for fresh conn.
-	guard := cove.ExprAll(urex.IsAliveExpr(), urex.IdleLessThanExpr(time.Hour))
+	guard := expr.All(urex.IsAliveExpr(), urex.IdleLessThanExpr(time.Hour))
 	h := urex.NewEffHandler(nil,
 		func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 			return kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Then[kont.Resumed, []byte, struct{}](
-					urex.PerformRecv(conn, nil),
+					urex.PerformRecv(conn),
 					kont.Pure[struct{}](struct{}{}),
 				),
 			)
@@ -277,7 +277,7 @@ func TestEffHandlerThrowProtocolAbortsConn(t *testing.T) {
 func TestEffHandlerThrowAfterRecv(t *testing.T) {
 	// Protocol: recv → throw. Throw fires after first data event.
 	h := urex.NewEffHandler(nil, func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-		return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.RecvBind(conn, func(data []byte) kont.Eff[struct{}] {
 			return urex.ThrowProtocol(conn, urex.ErrClosed)
 		})
 	})
@@ -300,7 +300,7 @@ func TestEffHandlerGatedAcceptPasses(t *testing.T) {
 	h := urex.NewEffHandler(nil,
 		func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 			return kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Pure[struct{}](struct{}{}),
 			)
 		},
@@ -319,11 +319,11 @@ func TestEffHandlerGatedAcceptBlocks(t *testing.T) {
 	h := urex.NewEffHandler(nil,
 		func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
 			return kont.Then[kont.Resumed, []byte, struct{}](
-				urex.PerformRecv(conn, nil),
+				urex.PerformRecv(conn),
 				kont.Pure[struct{}](struct{}{}),
 			)
 		},
-		urex.WithEffGuardExpr(cove.ExprFalse[urex.ConnContext]()),
+		urex.WithEffGuardExpr(expr.False[urex.ConnContext]()),
 	)
 
 	h.HandleAccept(context.Background(), 5, 10)

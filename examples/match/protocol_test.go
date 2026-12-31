@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/tempo"
@@ -65,7 +66,7 @@ func TestSingleNameReplay(t *testing.T) {
 		t.Run(tc.label, func(t *testing.T) {
 			r := dispatch.New[match.Access, match.Body, lobby.Request](tc.limits)
 			var checks []match.Access
-			r.Require(cove.ExprAtom(func(a match.Access) bool {
+			r.Require(expr.Atom(func(a match.Access) bool {
 				checks = append(checks, a)
 				return a.Session.Generation != 0 && a.Allowed
 			}))
@@ -281,7 +282,7 @@ func TestMalformedRequestPreservesAllowance(t *testing.T) {
 	type handler = dispatch.Handler[match.Access, match.Body, lobby.Request]
 	routes := dispatch.New[match.Access, match.Body, lobby.Request](dispatch.Limits{PathBytes: 24, Depth: 2})
 	checks, calls := 0, 0
-	routes.Require(cove.ExprAtom(func(a match.Access) bool {
+	routes.Require(expr.Atom(func(a match.Access) bool {
 		checks++
 		return a.Allowed
 	}))
@@ -297,7 +298,7 @@ func TestMalformedRequestPreservesAllowance(t *testing.T) {
 		}
 	})
 	fill := routes.Group()
-	fill.RequireView(cove.ExprAtom(func(v view) bool { return v.Value.Pool == 0 }))
+	fill.RequireView(expr.Atom(func(v view) bool { return v.Value.Pool == 0 }))
 	// Another protocol shares this action and its allowance. Its aliases
 	// are valid in the table but have no meaning on the match wire.
 	fill.Action(func(v view) lobby.Request {

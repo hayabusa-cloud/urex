@@ -163,7 +163,8 @@ func (s *Sender) prefetch() error {
 	room := min(len(s.rows)-s.count, len(s.rows)-tail)
 	before := s.through
 	batch, err := s.watch.Read(s.rows[tail:tail+room], 8)
-	if err != nil && err != iox.ErrMore && err != iox.ErrWouldBlock {
+	outcome := iox.Classify(err)
+	if outcome == iox.OutcomeFailure {
 		return err
 	}
 	s.through = batch.Through
@@ -172,7 +173,7 @@ func (s *Sender) prefetch() error {
 		// Read released the watch. Its final rows still belong to their cuts.
 		s.watch = locus.Subscription{}
 	}
-	if err == iox.ErrWouldBlock && batch.Count == 0 && s.through == before {
+	if outcome == iox.OutcomeWouldBlock && batch.Count == 0 && s.through == before {
 		return iox.ErrWouldBlock
 	}
 	return nil
@@ -265,7 +266,7 @@ func (s *Sender) Step(admit func(Offer) error) error {
 	if s.phase == reset || s.phase == openWatch {
 		// A busy writer can delay cancellation past the reset. Finish retiring
 		// the old watch before accepting a new one from Open.
-		if err := s.discard(); err != nil && (err != iox.ErrWouldBlock || s.phase == openWatch) {
+		if err := s.discard(); err != nil && (s.phase == openWatch || !iox.IsWouldBlock(err)) {
 			return s.result(err)
 		}
 	}
@@ -321,7 +322,7 @@ func (s *Sender) advance(admit func(Offer) error) error {
 	case initial:
 		var entities [1]locus.Entity
 		n, err := s.watch.Initial(entities[:], 8)
-		if err != nil && err != iox.ErrMore {
+		if !iox.IsProgress(err) {
 			return err
 		}
 		if err == nil {

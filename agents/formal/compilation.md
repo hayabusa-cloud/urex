@@ -7,8 +7,8 @@ Compilation maps terms in the formal model to operations in the `urex` Go API.
 ```text
 Eff[A]                  -> kont.Eff[A]
 Expr[A]                 -> kont.Expr[A]
-ReqExpr[ConnContext]    -> cove.ReqExpr[ConnContext]
-SuspensionView[C,A]     -> cove.SuspensionView[C,A]
+ReqExpr[ConnContext]    -> expr.Req[ConnContext]
+SuspensionView[C,A]     -> step.View[C,A]
 Ctrl[error]             -> nil | iox.ErrWouldBlock | iox.ErrMore | error
 Ctrl_sessTransport      -> nil | iox.ErrWouldBlock
 R[Fd]                   -> iofd.FD

@@ -19,7 +19,7 @@ func TestSendDataOpType(t *testing.T) {
 }
 
 func TestRecvDataOpType(t *testing.T) {
-	op := urex.RecvDataOp{Conn: 1, Buf: make([]byte, 64)}
+	op := urex.RecvDataOp{Conn: 1}
 	var _ kont.Op[urex.RecvDataOp, []byte] = op
 }
 
@@ -44,7 +44,7 @@ func TestPerformSendReturnsEff(t *testing.T) {
 }
 
 func TestPerformRecvReturnsEff(t *testing.T) {
-	eff := urex.PerformRecv(1, make([]byte, 64))
+	eff := urex.PerformRecv(1)
 	var _ kont.Eff[[]byte] = eff
 }
 
@@ -65,7 +65,7 @@ func TestSendThenReturnsEff(t *testing.T) {
 }
 
 func TestRecvBindReturnsEff(t *testing.T) {
-	eff := urex.RecvBind(1, make([]byte, 64), func(data []byte) kont.Eff[struct{}] {
+	eff := urex.RecvBind(1, func(data []byte) kont.Eff[struct{}] {
 		return urex.PerformClose(1)
 	})
 	var _ kont.Eff[struct{}] = eff
@@ -101,8 +101,7 @@ func TestReifySendStepsToSuspension(t *testing.T) {
 }
 
 func TestReifyRecvStepsToSuspension(t *testing.T) {
-	buf := make([]byte, 128)
-	eff := urex.PerformRecv(5, buf)
+	eff := urex.PerformRecv(5)
 	expr := kont.Reify(eff)
 	_, susp := kont.StepExpr(expr)
 	if susp == nil {
@@ -114,6 +113,10 @@ func TestReifyRecvStepsToSuspension(t *testing.T) {
 	}
 	if op.Conn != 5 {
 		t.Errorf("op.Conn = %d, want 5", op.Conn)
+	}
+	got, next := susp.Resume([]byte("reply"))
+	if next != nil || string(got) != "reply" {
+		t.Fatalf("resume = %q, %v, want reply and no suspension", got, next)
 	}
 }
 
@@ -138,7 +141,7 @@ func TestReifySendThenSequences(t *testing.T) {
 }
 
 func TestReifyRecvBindChains(t *testing.T) {
-	eff := urex.RecvBind(1, nil, func(data []byte) kont.Eff[struct{}] {
+	eff := urex.RecvBind(1, func(data []byte) kont.Eff[struct{}] {
 		return urex.PerformClose(1)
 	})
 	expr := kont.Reify(eff)
@@ -294,7 +297,7 @@ func TestReifySuspensionStaysInExprWorld(t *testing.T) {
 	// Verify that after Reify+StepExpr, resumed suspensions continue
 	// producing Expr-world suspensions (the bridge is persistent).
 	eff := kont.Bind[kont.Resumed, []byte, struct{}](
-		urex.PerformRecv(1, nil),
+		urex.PerformRecv(1),
 		func(data []byte) kont.Eff[struct{}] {
 			return kont.Bind[kont.Resumed, int, struct{}](
 				urex.PerformSend(1, data),

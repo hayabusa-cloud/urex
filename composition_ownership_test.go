@@ -113,7 +113,7 @@ func TestConnContextBindingAcrossRuntimes(t *testing.T) {
 				case "guard":
 					read = urex.GuardMiddleware(nil, m, urex.RequireConn("live", urex.IsAlive()))(next)
 				case "expr":
-					read = urex.GuardExprMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))(next)
+					read = urex.GuardMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))(next)
 				case "dispatcher":
 					tree := new(urex.HandlerTree)
 					tree.UseGuard(0, 0, urex.IsAliveExpr())
@@ -226,7 +226,7 @@ func TestNewRuntimeContextBindingOrder(t *testing.T) {
 	for _, when := range []string{"before", "during", "after"} {
 		t.Run(when, func(t *testing.T) {
 			m := urex.NewConnContextMap()
-			reader := urex.GuardExprMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))
+			reader := urex.GuardMiddleware(nil, m, urex.RequireConnExpr("live", urex.IsAliveExpr()))
 			fresh := new(publicRuntimeBinder)
 			publisher := urex.WithConnContext(m)(fresh)
 			if when == "before" {
@@ -335,9 +335,9 @@ func TestServeMuxRejectsForeignBindingBeforeRegistration(t *testing.T) {
 	}
 }
 
-type legacyRuntimeBinder struct{ urex.NoopHandler }
+type setterOnlyBinder struct{ urex.NoopHandler }
 
-func (*legacyRuntimeBinder) BindRuntime(*urex.Runtime) {}
+func (*setterOnlyBinder) BindRuntime(*urex.Runtime) {}
 
 type valueConnFinalizer struct{ urex.NoopHandler }
 
@@ -345,7 +345,7 @@ func (valueConnFinalizer) FinalizeConn(urex.Conn) {}
 
 func TestRuntimeRejectsUninspectableBindingAndFinalizerIdentity(t *testing.T) {
 	for _, h := range []urex.Handler{
-		new(legacyRuntimeBinder), legacyRuntimeBinder{}, publicRuntimeBinder{},
+		new(setterOnlyBinder), setterOnlyBinder{}, publicRuntimeBinder{},
 		valueConnFinalizer{}, countedConnFinalizer{}, publicRuntimeContainer{child: urex.NoopHandler{}},
 	} {
 		opts := urex.RuntimeOptions{Options: []uring.OptionFunc{func(*uring.Options) {

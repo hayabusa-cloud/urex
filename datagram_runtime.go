@@ -7,10 +7,10 @@
 package urex
 
 import (
-	"errors"
 	"io"
 	"time"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
@@ -131,7 +131,7 @@ func (p *Datagrams) pumpOpen() bool {
 		err := p.receive()
 		if err == nil {
 			progress = p.rxToken != 0
-		} else if !errors.Is(err, ErrWouldBlock) {
+		} else if !iox.IsWouldBlock(err) {
 			p.report(err)
 			p.closing = true
 		}
@@ -146,7 +146,7 @@ func (p *Datagrams) pumpOpen() bool {
 		err := p.submitQueuedHead()
 		if err == nil {
 			progress = true
-		} else if !errors.Is(err, ErrWouldBlock) {
+		} else if !iox.IsWouldBlock(err) {
 			p.finishPacket(err, 0, time.Time{})
 			progress = true
 		}
@@ -355,7 +355,7 @@ func (p *Datagrams) drain() bool {
 		if err == nil {
 			p.rxCancel, p.rxCancelRequested = tok, true
 			progress = true
-		} else if !errors.Is(err, ErrWouldBlock) {
+		} else if !iox.IsWouldBlock(err) {
 			p.report(err)
 		}
 	}
@@ -379,7 +379,7 @@ func (p *Datagrams) cancelWrite() bool {
 		p.txCancel, p.txCancelRequested = tok, true
 		return true
 	}
-	if !errors.Is(err, ErrWouldBlock) {
+	if !iox.IsWouldBlock(err) {
 		p.report(err)
 	}
 	return false

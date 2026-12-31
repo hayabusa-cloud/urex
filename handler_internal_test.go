@@ -11,6 +11,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"code.hybscloud.com/cove/expr"
 )
 
 func TestGuardReturnStopsAtClose(t *testing.T) {
@@ -56,8 +58,8 @@ func TestGuardReturnStopsAtClose(t *testing.T) {
 				h = GuardMiddleware(rt, m, first, second)(next)
 			case "tree":
 				tree := new(HandlerTree)
-				tree.UseGuard(1, 0, reifyConnRequirement(first.Check))
-				tree.UseGuard(1, 16, reifyConnRequirement(second.Check))
+				tree.UseGuard(1, 0, expr.Atom(first.Check))
+				tree.UseGuard(1, 16, expr.Atom(second.Check))
 				tree.Register(1, next)
 				tree.Build()
 				h = NewGuardedCodeDispatcher(tree, next, func([]byte) EventCode { return 1 }, m, rt)

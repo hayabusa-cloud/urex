@@ -1,6 +1,6 @@
 # One lobby across two loops
 
-Two TCP servers can place players in the same room even when they run on separate event loops. Each server sends requests through its own `bridge.Origin`. One lobby owner makes the placement decisions and sends them back to the originating loops. [Follow two clients](../testdata/roomview/README.md)
+Two TCP servers can place players in the same room even when they run on separate event loops. Each server sends requests through its own `bridge.Origin`. One lobby owner makes the placement decisions and sends them back to the originating loops. [Follow two clients](../roomview/README.md)
 
 ## Set up the loops
 
@@ -46,7 +46,7 @@ Call `Seal` to close input on each loop. A successor already waiting behind a re
 
 The driver calls `Origin.Stop` to withdraw the remaining sessions in slot order. A slot awaiting retirement acknowledgment needs no second withdrawal and remains unavailable for reuse. The origin publishes the retirement tickets together. The owner still processes each ticket separately.
 
-[Two loopback clients](../testdata/roomview/native_test.go) exercise the shared owner. Spatial views stay local to that owner. [Send outcomes](server_test.go) exercise refusal, accepted submission pressure, revocation and reentrant close.
+[Two loopback clients](../roomview/native_test.go) exercise the shared owner. Spatial views stay local to that owner. [Send outcomes](server_test.go) exercise refusal, accepted submission pressure, revocation and reentrant close.
 
 ## Measure the bridge
 

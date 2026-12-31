@@ -1,15 +1,32 @@
-# Echo a value between session peers
+# Wake a local session
 
-A `SessionHandler` connects two local [sess](https://code.hybscloud.com/sess) endpoints. On accept, the handler runs `EchoProtocol` on one endpoint and gives the application the other as `peer`. The [setup example](main.go) constructs the handler. The test below drives a complete exchange without opening a socket.
+On accept, a `SessionHandler` creates two local [sess](https://code.hybscloud.com/sess) endpoints. The handler runs a role on one and gives the application the other as `peer`. The owner can call `WakeSession(ctx, conn, peer)` after recording a reading or sending a message. Both examples run without a socket.
 
-Run the [example](../../example_test.go) from the repository root.
+## Wait for a reading
+
+Run the [sensor example](main.go) from the repository root.
+
+```sh
+go run ./examples/session-workflow
+```
+
+It prints `21`, the first reading seen twice in a row. The owner records every reading and wakes the role once per batch.
+
+| Readings | What the role does | What the peer sees |
+|---|---|---|
+| `20, 21` | `AwaitObservation` gets `cove.Hold` and stays pending. | `iox.ErrWouldBlock`. Keep the pending receive. |
+| `21, 22, 22` | The new `21` matches the previous batch’s last reading. The check returns `cove.Permit` and the role sends `21`. | Retrying the same receive returns `21`. |
+
+One wake per batch works because the [history](main.go) keeps the first match and permission stays valid. If the answer or permission can change again, wake the role at each change that matters. [Batch boundary tests](main_test.go)
+
+## Wait for a peer
+
+Run the [echo example](../../example_test.go) from the repository root.
 
 ```sh
 go test -timeout 120s -v -run '^ExampleSessionHandler$' .
 ```
 
-1. The application sends `hello` through `peer` once. Its first receive returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), so the example prints `waiting for echo`.
-2. The example calls `HandleData` with `socket input`. That callback gives `EchoProtocol` a turn to process the queued value.
-3. The application retries the pending receive with [`sess.Advance`](https://code.hybscloud.com/sess) and gets `hello`. The echoed value came from the local peer.
+The peer sends `hello` once. The first receive returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), so the example prints `waiting for echo`. The owner calls `WakeSession` with the original peer to let `EchoProtocol` process the request. Retrying the receive with `sess.Advance` yields `hello`.
 
-To send the result to a TCP client, the connection owner must write it to the socket. The guarded server runs a local session to transform a request, then sends the resulting two bytes through `ByteStream`. [From a local session to a TCP reply](../guarded-runtime/README.md)
+To send a session result to a TCP client, the connection owner must write it to the socket. The [guarded server](../guarded-runtime/README.md) does this with `ByteStream`.

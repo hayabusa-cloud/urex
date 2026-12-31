@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex/dispatch"
 )
 
@@ -21,7 +22,7 @@ func Example() {
 		CanMove bool
 	}
 	routes := dispatch.New[Player, int, int](dispatch.Limits{})
-	routes.Require(cove.ExprAtom(func(p Player) bool { return p.CanMove }))
+	routes.Require(expr.Atom(func(p Player) bool { return p.CanMove }))
 	move := dispatch.Code(0x1001)
 	routes.Action(func(v cove.View[Player, int]) int {
 		return v.Ctx.X + v.Value
@@ -53,7 +54,7 @@ func ExampleRoutes_Action() {
 	type Handler = dispatch.Handler[Player, int, int]
 
 	routes := dispatch.New[Player, int, int](dispatch.Limits{PathBytes: 24, Depth: 2})
-	routes.RequireView(cove.ExprAtom(func(v View) bool {
+	routes.RequireView(expr.Atom(func(v View) bool {
 		return 0 < v.Value && v.Value <= v.Ctx.MaxStep
 	}))
 	routes.Use(func(next Handler) Handler {

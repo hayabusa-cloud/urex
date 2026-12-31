@@ -32,7 +32,7 @@ A caller sharing the ring through `StreamBackend.Backend()` services both pollin
 
 A multishot accept or receive carries a `RouteID` with a token and generation. Check the generation before applying control to a route. On every event, including its terminal event, inspect `HasValue` and `EventErr`. Retire the route when `More` is false. A successful accept transfers its descriptor even on that last event.
 
-`ReceiveMultiShotOp.Buf` must be nil. Provision the selected buffers and retain a slot while `CQEResult.BufferMore` is true or any application borrow remains. Preserve foreign one-shot completions in the bounded queue and apply the same queued-delivery and wait-error rules as `Backend`. [Stream recipe](../recipes/stream.md)
+Configure a provided buffer ring before subscribing with `ReceiveMultiShotOp`. Retain a selected slot while `CQEResult.BufferMore` is true or any application borrow remains. Preserve foreign one-shot completions in the bounded queue and apply the same queued-delivery and wait-error rules as `Backend`. [Stream recipe](../recipes/stream.md)
 
 ## Runtime
 
@@ -113,15 +113,21 @@ Delivered Close resumes its effect waiter once: a pure tail may finish, while an
 
 Start each registered effect or session instance once per accepted connection, even if several paths reach it. Mark the visit before the factory and clear it on the matching disconnect. Preserve downstream accept delivery per live path. Deliver each intended data input once. [Startup and retirement](../formal/reify-runner.md#reify-boundary)
 
-`EffHandler` and `EffMiddleware` start protocols on `HandleAccept` with `kont.Reify` and `kont.StepExpr`. The runtime owns each suspension and resumes it on the event loop. `SendDataOp`, `RecvDataOp`, `CloseConnOp` and `ThrowProtocol` must name the ambient `ConnContext.Conn`.
+`EffHandler` and `EffMiddleware` start protocols on `HandleAccept` with `kont.Reify` and `step.StartExpr`. On the event loop, `step.Match` identifies the pending operation from the connection view. A write also needs the matching admission and receipt. `SendDataOp`, `RecvDataOp`, `CloseConnOp` and `ThrowProtocol` must name the ambient `ConnContext.Conn`.
 
-A matching `ThrowProtocol` reports `*ProtocolError`. A foreign connection operand reports `ErrConnectionAffinity`. `DialOp`, `AcceptConnOp` and other unhandled operations report `ErrUnsupportedEffect`. For these errors, the runtime-bound bridge saves the ambient admission, calls `HandleError` and discards the original suspension. It requests close only if that admission is still open when the callback returns. A callback can close the connection and admit another with the same fd. [Effect dispatch](../../effhandler.go) · [Admission check](../../runtime_bind.go) · [Descriptor reuse test](../../conn_lifetime_test.go)
+A matching `ThrowProtocol` reports `*ProtocolError`. A foreign connection operand reports `ErrConnectionAffinity`. `DialOp`, `AcceptConnOp` and other unhandled operations report `ErrUnsupportedEffect`. For these errors, the runtime-bound bridge saves the ambient admission and discards the failed wait before calling `HandleError`. It requests close only if that admission is still open when the callback returns. A callback can close the connection and admit another with the same fd. [Effect dispatch](../../effhandler.go) · [Admission check](../../runtime_bind.go) · [Descriptor reuse test](../../conn_lifetime_test.go)
 
-`HandleData` lends bytes only for the current call. A direct receive copies the payload before a suspended successor can retain it. Input that arrives behind a non-receive effect enters a per-connection FIFO of owned copies. `WithEffPendingDataLimit` sets its positive byte bound. Overflow follows the same abort path with `ErrEffPendingDataFull`. Retirement releases the queue.
+`HandleData` lends bytes only for the current call. A direct receive copies the payload, preserving nil and non-nil empty slices. The handler queues owned copies while waiting for a write or close completion. It uses the same FIFO for nested input during a reply guard or the resumption of a read or write. `WithEffPendingDataLimit` sets its positive byte bound. Each empty input costs one byte. Overflow follows the same abort path with `ErrEffPendingDataFull`. Retirement releases the queue.
 
 ## Session Bridge
 
-`SessionMiddleware` creates an endpoint pair for each connection. It advances the local workflow with `sess.Advance` and observes suspensions with `cove.ObserveSuspension`, carrying the connection context across each step. The endpoint transport admits success and `wouldBlock`.
+`SessionHandler` and `SessionMiddleware` create an endpoint pair for each connection. A `step.View` carries the connection context with the pending operation. Peer operations use `sess.Advance`. The endpoint transport admits success and `wouldBlock`.
+
+For a [local operation](../../session_observation.go), `takt.AdvanceSuspension` passes the pending operation to the owner. `AwaitObservation` reads the current `tempo` state. `AwaitTransition` proposes one event and reads the candidate state. A `cove` command decides on that observation and the carried context. The owner checks the original admission again before acting.
+
+- On permit, publish the candidate if present, then resume with the same observation. A later block leaves the change in place.
+- On hold or an unknown decision, `iox.ErrWouldBlock` keeps the suspension and context. Retry against the latest state.
+- On rejection, discard the role. A bound `SessionHandler` also reports a guard violation and closes the original connection. Retirement during the decision prevents both publication and resumption. [Tests](../../session_observation_test.go)
 
 Session workflow is not a wire codec. `sess.Send` and `sess.Recv` stay inside endpoint workflow unless a higher layer maps them to socket payloads. `sess` does not check protocol duality or post-`Close` use; callers or a downstream protocol tool must supply that evidence.
 

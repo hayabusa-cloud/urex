@@ -117,7 +117,7 @@ func (l *Lobby) apply(s Session, q *Request) Result {
 		return Unavailable
 	}
 	p := &l.pools[q.Target.Pool]
-	if !cove.Need(p.candidate(c.player, q.Target, r), l.policy.Eligible) {
+	if l.policy.Eligible != nil && !l.policy.Eligible(p.candidate(c.player, q.Target, r)) {
 		return Ineligible
 	}
 	c.seat = p.install(q.Target)
@@ -173,7 +173,7 @@ func (p *pool) choose(poolID uint32, player Player, policy Policy) Room {
 		link = r.next
 		id := p.offer(poolID, slot)
 		c := p.candidate(player, id, r)
-		if !cove.Need(c, policy.Eligible) {
+		if policy.Eligible != nil && !policy.Eligible(c) {
 			continue
 		}
 		if policy.Cost == nil {
