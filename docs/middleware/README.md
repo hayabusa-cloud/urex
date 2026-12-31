@@ -68,9 +68,9 @@ The default `FramerMiddleware` reads `framer.BinaryStream` and removes its varia
 
 ## Sizing a line buffer
 
-`WithMessageBoundaryBufferLimit` bounds the saved suffix plus the entire incoming chunk. The decoder checks that sum before searching for a newline. Exceeding the limit closes a runtime-bound connection.
+`WithMessageBoundaryBufferLimit` bounds the saved suffix plus the entire incoming chunk. The decoder checks that sum before searching for a newline. [Nested input](safety.md#buffer-lifetime) shares this limit. Exceeding the limit closes a runtime-bound connection.
 
-If a valid line is at most *L* bytes including its newline and a read delivers at most *B* bytes, `(L - 1) + B` accepts every split of valid input. Up to `L - 1` bytes may already be waiting. Enforce the maximum line length separately.
+For sequential reads, if a valid line is at most *L* bytes including its newline and a read delivers at most *B* bytes, `(L - 1) + B` accepts every split of valid input. Up to `L - 1` bytes may already be waiting. Enforce the maximum line length separately.
 
 For eight-byte lines and four-byte reads, the limit is eleven. A saved `1234567` followed by `\n\n\n\n` must fit before even the first line can be delivered. A limit of ten would accept those same lines if their newlines arrived separately.
 
