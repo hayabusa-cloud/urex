@@ -45,7 +45,9 @@ The product keeps progress or acceptance evidence separate from control. Thus `R
 
 ## urex Constraints
 
-`SessionMiddleware` advances an endpoint pair. `SessionHandler` advances its workflow at runtime events. The application maps `sess.Send` and `sess.Recv` to any required wire exchange. Preserve all outer runtime control cases and the payload/control pair. The session transport itself admits success and `wouldBlock`.
+`SessionMiddleware` and `SessionHandler` advance a role on socket events or an explicit wake for its peer. The application maps `sess.Send` and `sess.Recv` to any required wire exchange. Preserve all outer runtime control cases and the payload/control pair. The session transport itself admits success and `wouldBlock`.
+
+An [observation](../../session_observation.go) is local to one role. It leaves both endpoint queues unchanged. A hold preserves the pending read. A refusal ends the role without sending a message to its peer. The application must arrange cleanup for a peer that would otherwise keep waiting. [First decisive attempt](../../proofs/README.md#local-session-reads)
 
 Initial stepping and successful resumption can run application code. A fresh suspension requires the original live admission before guard evaluation and again after approval. A blocked attempt retains the same suspension and context until retry or discard.
 

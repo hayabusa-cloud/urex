@@ -16,7 +16,7 @@ import (
 	"unsafe"
 	"weak"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 )
@@ -181,7 +181,7 @@ func TestNewRuntimeBindsRuntimeAwareMiddlewareChain(t *testing.T) {
 		MaxConnectionsMiddleware(1, nil),
 		IdleTimeoutMiddleware(time.Second, nil),
 		GuardMiddleware(nil, ctxMap, RequireConn("alive", IsAlive())),
-		GuardExprMiddleware(nil, ctxMap, RequireConnExpr("alive", IsAliveExpr())),
+		GuardMiddleware(nil, ctxMap, RequireConnExpr("alive", IsAliveExpr())),
 	)(NoopHandler{})
 
 	rt := newInternalTestRuntime(t, handler)
@@ -194,13 +194,13 @@ func TestNewRuntimeBindsRuntimeAwareMiddlewareChain(t *testing.T) {
 	if !ok {
 		t.Fatalf("maxConn.next = %T, want *idleTimeoutHandler", maxConn.next)
 	}
-	guard, ok := idle.next.(*guardExprHandler)
+	guard, ok := idle.next.(*guardHandler)
 	if !ok {
-		t.Fatalf("idle.next = %T, want *guardExprHandler", idle.next)
+		t.Fatalf("idle.next = %T, want *guardHandler", idle.next)
 	}
-	guardExpr, ok := guard.next.(*guardExprHandler)
+	guardExpr, ok := guard.next.(*guardHandler)
 	if !ok {
-		t.Fatalf("guard.next = %T, want *guardExprHandler", guard.next)
+		t.Fatalf("guard.next = %T, want *guardHandler", guard.next)
 	}
 
 	if got := maxConn.rt.get(); got != rt {
@@ -301,7 +301,7 @@ func TestConnContextReaderBeforePublisher(t *testing.T) {
 	ctx := t.Context()
 	m := NewConnContextMap()
 	root := new(ServeMux)
-	root.Handle(GuardExprMiddleware(nil, m, RequireConnExpr("live", IsAliveExpr()))(NoopHandler{}))
+	root.Handle(GuardMiddleware(nil, m, RequireConnExpr("live", IsAliveExpr()))(NoopHandler{}))
 	rt := newDispatchRuntimeForTest(root, conn)
 	if n := len(rt.disconnectFinalizers); n != 0 {
 		t.Fatalf("reader installed %d cleanup hooks", n)
@@ -656,7 +656,7 @@ func TestNewRuntimeBindsHandlerTreeResolvedHandlers(t *testing.T) {
 
 func TestNewRuntimeBindsGuardedCodeDispatcher(t *testing.T) {
 	tree := new(HandlerTree)
-	tree.UseGuard(0, 0, cove.ExprFalse[ConnContext]())
+	tree.UseGuard(0, 0, expr.False[ConnContext]())
 	tree.Register(0x0042, NoopHandler{})
 	tree.Build()
 

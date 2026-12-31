@@ -12,7 +12,7 @@ package urex
 import (
 	"context"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 )
 
 // EventCode is a 16-bit event discriminator used by [HandlerTree] for
@@ -51,7 +51,7 @@ type HandlerTree struct {
 // boundaries between registrations, even within a single prefix.
 type handlerGuards struct {
 	parent *handlerGuards
-	local  []ConnReqExpr
+	local  []ConnRule
 	all    ConnReqExpr
 }
 
@@ -59,11 +59,15 @@ func (g *handlerGuards) extend(local []ConnReqExpr) *handlerGuards {
 	if len(local) == 0 {
 		return g
 	}
-	all := cove.ExprAll(local...)
+	all := expr.All(local...)
 	if g != nil {
-		all = cove.ExprAll(g.all, all)
+		all = expr.All(g.all, all)
 	}
-	return &handlerGuards{parent: g, local: local, all: all}
+	rules := make([]ConnRule, len(local))
+	for i, check := range local {
+		rules[i] = RequireConnExpr("dispatch guard", check)
+	}
+	return &handlerGuards{parent: g, local: rules, all: all}
 }
 
 func (g *handlerGuards) check(ctx context.Context, event *guardedEvent) bool {
@@ -71,8 +75,8 @@ func (g *handlerGuards) check(ctx context.Context, event *guardedEvent) bool {
 	if g.parent != nil && !g.parent.check(ctx, event) {
 		return false
 	}
-	for _, req := range g.local {
-		if !event.check(ctx, ConnRuleExpr{Name: "dispatch guard", Check: req}) {
+	for _, rule := range g.local {
+		if !event.check(ctx, rule) {
 			return false
 		}
 	}
@@ -101,13 +105,17 @@ func (t *HandlerTree) Use(code EventCode, bits uint8, m Middleware) {
 }
 
 // UseGuard registers a guard on the top bits of code. [HandlerTree.Build]
-// combines inherited and local guards from root to leaf with [cove.ExprAll].
+// combines inherited and local guards from root to leaf with [expr.All].
+// An unset expression panics. Keep borrowed operands unchanged during use.
 //
 // [NewGuardedCodeDispatcher] checks the guards only when the connection
 // has a [ConnContextMap] entry. Without an entry the matched handler runs
 // unchecked. A runtime-bound dispatcher stops between registrations if a
 // guard closes the connection.
 func (t *HandlerTree) UseGuard(code EventCode, bits uint8, req ConnReqExpr) {
+	if req.IsZero() {
+		panic("urex: unset dispatch guard")
+	}
 	node := t.peekOrCreate(code, bits)
 	node.guards = append(node.guards, req)
 }
@@ -171,8 +179,8 @@ func (t *HandlerTree) Search(code EventCode) Handler {
 
 // SearchGuarded traverses the tree like [HandlerTree.Search] and returns
 // the deepest pre-resolved handler together with its accumulated
-// [ConnReqExpr] guard. The zero-value guard (ExprTrue) means no guard
-// is registered; [cove.NeedExpr] on a zero guard always returns true.
+// [ConnReqExpr] guard. A match without guards returns [expr.True].
+// A missing handler returns nil and an unset expression.
 // The returned expression checks the supplied context. [CodeDispatcher]
 // additionally tracks connection lifetime between registered guards.
 func (t *HandlerTree) SearchGuarded(code EventCode) (Handler, ConnReqExpr) {
@@ -181,7 +189,7 @@ func (t *HandlerTree) SearchGuarded(code EventCode) (Handler, ConnReqExpr) {
 		return nil, ConnReqExpr{}
 	}
 	if best.resolvedGuard == nil {
-		return best.resolved, ConnReqExpr{}
+		return best.resolved, expr.True[ConnContext]()
 	}
 	return best.resolved, best.resolvedGuard.all
 }

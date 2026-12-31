@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	cworld "code.hybscloud.com/cove/world"
 	"code.hybscloud.com/urex"
 )
 
@@ -80,7 +82,7 @@ func TestRuntimeWorldPreorder(t *testing.T) {
 		Started:   true,
 	}
 
-	if !urex.ExtendsRuntimeWorld(before, after) {
+	if !urex.RuntimeWorldExtends(before, after) {
 		t.Fatal("runtime world should extend across valid runtime snapshots")
 	}
 	if !urex.RuntimeWorldPreorder().ReflexiveAt(before) {
@@ -93,7 +95,7 @@ func TestRuntimeWorldPreorder(t *testing.T) {
 		Listeners: map[urex.Listener]struct{}{7: {}},
 		Started:   true,
 	}
-	if urex.ExtendsRuntimeWorld(before, backward) {
+	if urex.RuntimeWorldExtends(before, backward) {
 		t.Fatal("runtime world must not extend when Step moves backwards")
 	}
 
@@ -129,11 +131,12 @@ func TestRuntimeWorldObservation(t *testing.T) {
 	}
 
 	indexed := urex.ObserveIndexedRuntimeWorld(world, 2, 5)
-	relation := cove.Relate(urex.RuntimeWorldPreorder(), func(w urex.RuntimeWorld, n cove.StepIndex, value int) bool {
+	relation := cworld.Relate(urex.RuntimeWorldPreorder(), func(v cove.View[cworld.Point[urex.RuntimeWorld], int]) bool {
+		w, n, value := v.Ctx.World, v.Ctx.Index, v.Value
 		_, ok := w.OpenConns[3]
 		return ok && n <= 2 && value == 5
 	})
-	if !cove.CheckRelation(indexed, relation) {
+	if !relation.Holds(indexed) {
 		t.Fatal("indexed runtime world should satisfy relation")
 	}
 }
@@ -289,11 +292,11 @@ func TestConnSuspensionViewTypeAlias(t *testing.T) {
 func TestIsAliveExpr(t *testing.T) {
 	cc := urex.NewConnContext(5, 10)
 	req := urex.IsAliveExpr()
-	if !cove.NeedExpr(cc, req) {
+	if !req.Eval(cc) {
 		t.Fatal("valid conn should satisfy IsAliveExpr")
 	}
 	cc.Conn = -1
-	if cove.NeedExpr(cc, req) {
+	if req.Eval(cc) {
 		t.Fatal("Conn=-1 should fail IsAliveExpr")
 	}
 }
@@ -301,29 +304,57 @@ func TestIsAliveExpr(t *testing.T) {
 func TestIdleLessThanExpr(t *testing.T) {
 	cc := urex.NewConnContext(5, 10)
 	req := urex.IdleLessThanExpr(time.Hour)
-	if !cove.NeedExpr(cc, req) {
+	if !req.Eval(cc) {
 		t.Fatal("just-created conn should satisfy IdleLessThanExpr(1h)")
 	}
 }
 
 func TestConnReqExprComposition(t *testing.T) {
 	cc := urex.NewConnContext(5, 10)
-	both := cove.ExprAll(urex.IsAliveExpr(), urex.IdleLessThanExpr(time.Hour))
-	if !cove.NeedExpr(cc, both) {
-		t.Fatal("composed ExprAll should hold for valid, fresh conn")
+	both := expr.All(urex.IsAliveExpr(), urex.IdleLessThanExpr(time.Hour))
+	if !both.Eval(cc) {
+		t.Fatal("composed expr.All should hold for valid, fresh conn")
 	}
 	cc.Conn = -1
-	if cove.NeedExpr(cc, both) {
-		t.Fatal("ExprAll should fail when one child fails")
+	if both.Eval(cc) {
+		t.Fatal("expr.All should fail when one child fails")
 	}
 }
 
 func TestRequireConnExpr(t *testing.T) {
 	rule := urex.RequireConnExpr("alive", urex.IsAliveExpr())
 	cc := urex.NewConnContext(5, 10)
-	report := cove.CheckRuleExpr(cc, rule)
+	report := cove.CheckRule(cc, rule)
 	if !report.OK() {
 		t.Fatal("valid conn should pass alive rule")
+	}
+}
+
+func TestMissingGuardRejectedAtSetup(t *testing.T) {
+	var unset urex.ConnReqExpr
+	for name, setup := range map[string]func(){
+		"RequireConn":           func() { urex.RequireConn("listener", nil) },
+		"RequireConnExpr":       func() { urex.RequireConnExpr("listener", unset) },
+		"CheckConn":             func() { urex.CheckConn(nil, 5) },
+		"CheckConnExpr":         func() { urex.CheckConnExpr(unset, 5) },
+		"GuardConn":             func() { urex.GuardConn(urex.ConnRule{Name: "listener"}, 5) },
+		"effect":                func() { urex.WithEffGuard(nil) },
+		"session":               func() { urex.WithSessionGuard(nil) },
+		"session middleware":    func() { urex.WithSessionMwGuard(nil) },
+		"effect expression":     func() { urex.WithEffGuardExpr(unset) },
+		"session expression":    func() { urex.WithSessionGuardExpr(unset) },
+		"middleware expression": func() { urex.WithSessionMwGuardExpr(unset) },
+		"rule":                  func() { urex.GuardMiddleware(nil, urex.NewConnContextMap(), urex.ConnRule{}) },
+		"tree":                  func() { new(urex.HandlerTree).UseGuard(0, 0, unset) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("accepted an explicit missing guard")
+				}
+			}()
+			setup()
+		})
 	}
 }
 
@@ -331,9 +362,9 @@ func TestGuardInputs(t *testing.T) {
 	m := urex.NewConnContextMap()
 	check := func(cc urex.ConnContext) bool { return cc.Listener == 10 }
 	rules := []urex.ConnRule{urex.RequireConn("listener", check)}
-	exprs := []urex.ConnRuleExpr{urex.RequireConnExpr("listener", cove.ExprAtom(check))}
+	exprs := []urex.ConnRule{urex.RequireConnExpr("listener", expr.Atom(check))}
 	closure := urex.GuardMiddleware(nil, m, rules...)
-	expr := urex.GuardExprMiddleware(nil, m, exprs...)
+	fromExpr := urex.GuardMiddleware(nil, m, exprs...)
 	rules[0] = urex.RequireConn("allow", urex.IsAlive())
 	exprs[0] = urex.RequireConnExpr("allow", urex.IsAliveExpr())
 
@@ -357,13 +388,13 @@ func TestGuardInputs(t *testing.T) {
 		h.HandleDisconnect(ctx, 5)
 	}
 	verify(closure)
-	verify(expr)
+	verify(fromExpr)
 }
 
-func TestGuardExprMiddlewarePasses(t *testing.T) {
+func TestGuardMiddlewareExpressionPasses(t *testing.T) {
 	m := urex.NewConnContextMap()
 	rule := urex.RequireConnExpr("alive", urex.IsAliveExpr())
-	mw := urex.GuardExprMiddleware(nil, m, rule)
+	mw := urex.GuardMiddleware(nil, m, rule)
 
 	var dataSeen bool
 	inner := &testCaptureHandler{
@@ -491,26 +522,26 @@ func TestConnCountGuardExpr(t *testing.T) {
 	cc := urex.NewConnContext(1, 10)
 
 	// 0 conns: guard passes
-	if !cove.NeedExpr(cc, guard) {
+	if !guard.Eval(cc) {
 		t.Fatal("guard should pass with 0 conns, max 2")
 	}
 
 	h.HandleAccept(context.Background(), 1, 10)
 	h.HandleAccept(context.Background(), 2, 10)
 	// 2 conns: guard passes (at limit)
-	if !cove.NeedExpr(cc, guard) {
+	if !guard.Eval(cc) {
 		t.Fatal("guard should pass with 2 conns, max 2")
 	}
 
 	h.HandleAccept(context.Background(), 3, 10)
 	// 3 conns: guard fails (over limit)
-	if cove.NeedExpr(cc, guard) {
+	if guard.Eval(cc) {
 		t.Fatal("guard should fail with 3 conns, max 2")
 	}
 
 	h.HandleDisconnect(context.Background(), 3)
 	// 2 conns: guard passes again
-	if !cove.NeedExpr(cc, guard) {
+	if !guard.Eval(cc) {
 		t.Fatal("guard should pass after disconnect back to 2")
 	}
 }
@@ -604,7 +635,7 @@ func TestPullbackConnGuard(t *testing.T) {
 		alive bool
 	}
 
-	narrowGuard := cove.ExprAtom(func(nc narrowCtx) bool {
+	narrowGuard := expr.Atom(func(nc narrowCtx) bool {
 		return nc.alive
 	})
 
@@ -614,13 +645,13 @@ func TestPullbackConnGuard(t *testing.T) {
 
 	// Valid connection
 	cc := urex.ConnContext{Conn: 5}
-	if !cove.NeedExpr(cc, connGuard) {
+	if !connGuard.Eval(cc) {
 		t.Fatal("pullback guard should pass for valid conn")
 	}
 
 	// Invalid connection (negative Conn)
 	cc = urex.ConnContext{Conn: -1}
-	if cove.NeedExpr(cc, connGuard) {
+	if connGuard.Eval(cc) {
 		t.Fatal("pullback guard should fail for negative conn")
 	}
 }
@@ -630,7 +661,7 @@ func TestPullbackConnGuardComposesWithExprAll(t *testing.T) {
 		listener urex.Listener
 	}
 
-	listenerGuard := cove.ExprAtom(func(nc narrowCtx) bool {
+	listenerGuard := expr.Atom(func(nc narrowCtx) bool {
 		return nc.listener > 0
 	})
 
@@ -639,23 +670,23 @@ func TestPullbackConnGuardComposesWithExprAll(t *testing.T) {
 	})
 
 	aliveGuard := urex.IsAliveExpr()
-	combined := cove.ExprAll(aliveGuard, pullbackGuard)
+	combined := expr.All(aliveGuard, pullbackGuard)
 
 	// Both pass
 	cc := urex.ConnContext{Conn: 5, Listener: 10}
-	if !cove.NeedExpr(cc, combined) {
+	if !combined.Eval(cc) {
 		t.Fatal("combined guard should pass")
 	}
 
 	// Conn fails
 	cc = urex.ConnContext{Conn: -1, Listener: 10}
-	if cove.NeedExpr(cc, combined) {
+	if combined.Eval(cc) {
 		t.Fatal("combined guard should fail with invalid conn")
 	}
 
 	// Listener fails
 	cc = urex.ConnContext{Conn: 5, Listener: 0}
-	if cove.NeedExpr(cc, combined) {
+	if combined.Eval(cc) {
 		t.Fatal("combined guard should fail with zero listener")
 	}
 }
@@ -728,31 +759,31 @@ func TestGuardedConnIntoView(t *testing.T) {
 	}
 }
 
-func TestCheckedConnExprCheck(t *testing.T) {
+func TestCheckedConnFromExpression(t *testing.T) {
 	checked := urex.CheckConnExpr(urex.IsAliveExpr(), 5)
 	cc := urex.NewConnContext(5, 10)
 	if !checked.Check(cc) {
-		t.Fatal("CheckedConnExpr should pass for alive conn")
+		t.Fatal("expression check should pass for alive conn")
 	}
 	cc.Conn = -1
 	if checked.Check(cc) {
-		t.Fatal("CheckedConnExpr should fail for dead conn")
+		t.Fatal("expression check should fail for dead conn")
 	}
 }
 
-func TestGuardedConnExprCheck(t *testing.T) {
+func TestGuardedConnFromExpression(t *testing.T) {
 	rule := urex.RequireConnExpr("alive", urex.IsAliveExpr())
-	guarded := urex.GuardConnExpr(rule, 5)
+	guarded := urex.GuardConn(rule, 5)
 
 	cc := urex.NewConnContext(5, 10)
 	report := guarded.Check(cc)
 	if !report.OK() {
-		t.Fatal("GuardedConnExpr should pass for alive conn")
+		t.Fatal("expression rule should pass for alive conn")
 	}
 
 	cc.Conn = -1
 	report = guarded.Check(cc)
 	if report.OK() {
-		t.Fatal("GuardedConnExpr should fail for dead conn")
+		t.Fatal("expression rule should fail for dead conn")
 	}
 }

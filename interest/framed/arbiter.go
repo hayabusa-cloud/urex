@@ -86,7 +86,7 @@ func (a *Arbiter) Step(senders []*Sender) (int, urex.Receipt, error) {
 				return slot, receipt, err
 			case err == nil:
 				result = nil
-			case err != iox.ErrWouldBlock:
+			case !iox.IsWouldBlock(err):
 				return slot, receipt, err
 			}
 		}

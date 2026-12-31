@@ -9,7 +9,7 @@ import (
 
 func clientProtocol(conn urex.Conn) kont.Eff[struct{}] {
 	return urex.SendThen(conn, []byte("ping"),
-		urex.RecvBind(conn, nil, func([]byte) kont.Eff[struct{}] {
+		urex.RecvBind(conn, func([]byte) kont.Eff[struct{}] {
 			return urex.PerformClose(conn)
 		}),
 	)

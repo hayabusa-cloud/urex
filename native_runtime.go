@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"code.hybscloud.com/framer"
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/uring"
 	"code.hybscloud.com/zcall"
 )
@@ -131,7 +132,7 @@ func (f *Framed) receive(ctx context.Context, c *framedConn, cqe *uring.CQEView)
 		return
 	}
 	if err := runtimeCQEError(cqe); err != nil {
-		if err == ErrWouldBlock {
+		if iox.IsWouldBlock(err) {
 			return
 		}
 		c.endpoint.owner.abort(c.endpoint, err)
@@ -174,7 +175,7 @@ func (f *Framed) decode(c *framedConn) bool {
 			return true
 		}
 		if err := f.reserveMessage(c); err != nil {
-			if err != ErrWouldBlock {
+			if !iox.IsWouldBlock(err) {
 				e.owner.abort(e, err)
 				return true
 			}
@@ -252,7 +253,7 @@ func (f *Framed) written(c *framedConn, cqe *uring.CQEView) {
 		return
 	}
 	if err := runtimeCQEError(cqe); err != nil || cqe.Res == 0 {
-		if err == ErrWouldBlock {
+		if iox.IsWouldBlock(err) {
 			return
 		}
 		if err == nil {
@@ -390,7 +391,7 @@ func (f *Framed) pump(ctx context.Context) bool {
 		}
 		if rx {
 			if !c.inputEnd && c.cursor == c.length && (len(c.inputs) > 1 || c.loans == 0) && !c.state.isReading() {
-				if err := f.runtime.startRecv(conn, &c.state); err != ErrWouldBlock {
+				if err := f.runtime.startRecv(conn, &c.state); !iox.IsWouldBlock(err) {
 					progress = true
 					if err != nil {
 						e.owner.abort(e, err)
@@ -410,7 +411,7 @@ func (f *Framed) pump(ctx context.Context) bool {
 		}
 		if c.head >= 0 && !c.records[c.head].host {
 			head := &c.records[c.head]
-			if err := f.send(c); err != ErrWouldBlock {
+			if err := f.send(c); !iox.IsWouldBlock(err) {
 				progress = true
 				if err != nil {
 					e.owner.abort(e, err)

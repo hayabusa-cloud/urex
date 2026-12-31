@@ -242,7 +242,14 @@ resumeRecv(borrowed(data_view))
       -> successor_suspension(owned_copy(data_view))
          /\ no_alias(successor_suspension,data_view))
 
-queueWhileWaiting(data_view, non_receive_effect)
+takeReply(s, context, k, x)
+  -> table[s] = (context, no_wait, queue), owner = (k, x)
+  -> check_guard(context)
+  -> discard(k) if retired
+     or abort on rejection
+     or resume(k, x) if still authorized
+
+queueWhileWaiting(data_view, non_receive_effect or reply_in_progress)
   -> enqueue_bounded(copy(data_view))
   -> drain_in_arrival_order_when_receive_authority_returns
 
@@ -258,7 +265,8 @@ stepEffects(cc, op) where op not in {SendDataOp, RecvDataOp, CloseConnOp, kont.T
 
 abort(cc, err, close_ambient) on a bound Runtime
   -> save(conn = cc.Conn, a = cc.admission)
-  -> HandleError(err) -> discard(cc.suspension)
+  -> retire_wait(cc) -> release_queue(cc) -> discard_any_pending_suspension
+  -> HandleError(err)
   -> if still_open(conn, a) then request_close(conn) else done
 ```
 

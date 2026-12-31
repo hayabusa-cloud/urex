@@ -7,54 +7,57 @@
 package urex_test
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/urex"
 )
 
-func TestEchoProtocolTypeChecks(t *testing.T) {
-	p := urex.EchoProtocol()
-	var _ kont.Eff[struct{}] = p
+// Measure the role's receive/send pair independently of peer queues and I/O.
+func BenchmarkSessionProtocol(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		role kont.Eff[struct{}]
+	}{
+		{"Echo", urex.EchoProtocol()},
+		{"RequestReply", urex.RequestReplyProtocol(func(p []byte) []byte { return p })},
+		{"Counted", urex.CountedProtocol(func(_ int, p []byte) []byte { return p })},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var request kont.Resumed = []byte("payload")
+			_, s := sess.Step(kont.Reify(tc.role))
+			b.ReportAllocs()
+			for b.Loop() {
+				_, s = s.Resume(request)
+				_, s = s.Resume(struct{}{})
+			}
+			s.Discard()
+		})
+	}
 }
 
 func TestEchoProtocolRoundTrip(t *testing.T) {
-	epA, epB := sess.New()
-
-	// Peer side: send data then recv echoed data then close.
-	peer := kont.Reify[struct{}](
-		sess.SendThen[[]byte, struct{}]([]byte("hello"),
-			sess.RecvBind[[]byte, struct{}](func(data []byte) kont.Eff[struct{}] {
-				if string(data) != "hello" {
-					t.Errorf("echoed data = %q, want %q", data, "hello")
-				}
-				return sess.CloseDone[struct{}](struct{}{})
-			}),
-		),
-	)
-
-	// Server side: echo protocol.
-	server := kont.Reify[struct{}](urex.EchoProtocol())
-
-	// Drive both sides to completion via sess.
-	_, suspA := sess.Step[struct{}](server)
-	_, suspB := sess.Step[struct{}](peer)
-
-	// Advance peer send.
-	_, suspB, _ = sess.Advance[struct{}](epB, suspB)
-	// Advance server recv (gets data).
-	_, suspA, _ = sess.Advance[struct{}](epA, suspA)
-	// Advance server send (echoes back).
-	if suspA != nil {
-		_, suspA, _ = sess.Advance[struct{}](epA, suspA)
+	server, peer := sess.New()
+	_, role := sess.Step(kont.Reify(urex.EchoProtocol()))
+	for _, data := range [][]byte{nil, {}, []byte("hello")} {
+		_, request := sess.Step(sess.ExprSendThen(data, sess.ExprRecvBind(kont.ExprReturn[[]byte])))
+		_, receive := mustAdvance(t, peer, request)
+		_, send := mustAdvance(t, server, role)
+		requireSendBytes(t, send, string(data))
+		_, role = mustAdvance(t, server, send)
+		requireRecvBytes(t, role)
+		got, done := mustAdvance(t, peer, receive)
+		requireComplete(t, done)
+		if !bytes.Equal(got, data) || (got == nil) != (data == nil) {
+			t.Fatalf("echo = %#v, want %#v", got, data)
+		}
 	}
-	// Advance peer recv (gets echo).
-	if suspB != nil {
-		_, suspB, _ = sess.Advance[struct{}](epB, suspB)
-	}
+	role.Discard()
 }
 
 func TestRequestReplyProtocolTypeChecks(t *testing.T) {
@@ -198,6 +201,44 @@ func TestCountedProtocolCountsAndTerminates(t *testing.T) {
 			t.Fatalf("seenCounts = %v, want [0 1 2]", seenCounts)
 		}
 	}
+}
+
+func TestCountedProtocolIndependentRuns(t *testing.T) {
+	role := urex.CountedProtocol(func(count int, data []byte) []byte {
+		if count == 0 {
+			return []byte{}
+		}
+		return nil
+	})
+	_, first := sess.Step(kont.Reify(role))
+	_, second := sess.Step(kont.Reify(role))
+	server, peer := sess.New()
+	_, blocked, err := sess.Advance(server, second)
+	if !iox.IsWouldBlock(err) || blocked != second {
+		t.Fatalf("empty receive returned %p, %v, want original suspension %p and would-block", blocked, err, second)
+	}
+
+	// Discard the first run after one reply while the second still waits.
+	_, send := first.Resume([]byte("first"))
+	requireSendBytes(t, send, "")
+	_, next := send.Resume(struct{}{})
+	requireRecvBytes(t, next)
+	next.Discard()
+
+	_, request := sess.Step(sess.ExprSendThen([]byte("second"), sess.ExprRecvBind(kont.ExprReturn[[]byte])))
+	_, receive := mustAdvance(t, peer, request)
+	_, send = mustAdvance(t, server, blocked)
+	requireSendBytes(t, send, "")
+	_, next = mustAdvance(t, server, send)
+	reply, done := mustAdvance(t, peer, receive)
+	requireComplete(t, done)
+	if reply == nil || len(reply) != 0 {
+		t.Fatalf("first reply = %#v, want non-nil empty slice", reply)
+	}
+	_, closeOp := next.Resume([]byte("stop"))
+	requireClose(t, closeOp)
+	_, end := mustAdvance(t, server, closeOp)
+	requireComplete(t, end)
 }
 
 func TestBranchProtocolTypeChecks(t *testing.T) {
@@ -483,7 +524,7 @@ func TestSessionHandlerGuardExprBlocks(t *testing.T) {
 				return sess.CloseDone[struct{}](struct{}{})
 			})
 		},
-		urex.WithSessionGuardExpr(cove.ExprFalse[urex.ConnContext]()),
+		urex.WithSessionGuardExpr(expr.False[urex.ConnContext]()),
 	)
 
 	h.HandleAccept(context.Background(), 3, 7)
@@ -508,7 +549,7 @@ func TestSessionMiddlewareGuardExprBlocks(t *testing.T) {
 				return sess.CloseDone[struct{}](struct{}{})
 			})
 		},
-		urex.WithSessionMwGuardExpr(cove.ExprFalse[urex.ConnContext]()),
+		urex.WithSessionMwGuardExpr(expr.False[urex.ConnContext]()),
 	)
 	h := mw(inner)
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex/dispatch"
 )
 
@@ -75,11 +76,11 @@ func BenchmarkBuildGroups(b *testing.B) {
 	for _, count := range []int{1, 32, actions} {
 		b.Run("groups="+strconv.Itoa(count), func(b *testing.B) {
 			r := dispatch.New[bool, int, int](dispatch.Limits{})
-			r.Require(cove.ExprAtom(func(granted bool) bool { return granted }))
+			r.Require(expr.Atom(func(granted bool) bool { return granted }))
 			groups := make([]*routes, count)
 			for i := range groups {
 				g := r.Group()
-				g.Require(cove.ExprTrue[bool]())
+				g.Require(expr.True[bool]())
 				g.Use(func(h handler) handler { return h })
 				groups[i] = g
 			}
@@ -102,7 +103,7 @@ func BenchmarkBuildDepth(b *testing.B) {
 	for _, depth := range []int{0, 32, 1024} {
 		b.Run("empty="+strconv.Itoa(depth), func(b *testing.B) {
 			r := dispatch.New[bool, int, int](dispatch.Limits{})
-			r.Require(cove.ExprAtom(func(granted bool) bool { return granted }))
+			r.Require(expr.Atom(func(granted bool) bool { return granted }))
 			owner := r.Group()
 			owner.ReserveBits(0, 6)
 			parent := owner
@@ -111,7 +112,7 @@ func BenchmarkBuildDepth(b *testing.B) {
 			}
 			for i := range 1024 {
 				g := parent.Group()
-				g.Require(cove.ExprTrue[bool]())
+				g.Require(expr.True[bool]())
 				g.Action(body, dispatch.Code(uint16(i)))
 			}
 			b.ReportAllocs()
@@ -130,8 +131,8 @@ var inheritanceSites = [...]string{"root", "split", "paired", "blocked", "swappe
 // for paired checks, how the two branches occupy the code space.
 func inheritedRoutes(site string) *routes {
 	r := dispatch.New[bool, int, int](dispatch.Limits{})
-	grant := cove.ExprAtom(func(granted bool) bool { return granted })
-	positive := cove.ExprAtom(func(v cove.View[bool, int]) bool { return v.Value > 0 })
+	grant := expr.Atom(func(granted bool) bool { return granted })
+	positive := expr.Atom(func(v cove.View[bool, int]) bool { return v.Value > 0 })
 	wrap := func(h handler) handler { return h }
 	if site == "root" || site == "split" {
 		r.Require(grant)

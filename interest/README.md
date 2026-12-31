@@ -1,22 +1,20 @@
 # Spatial interest
 
-Package `interest` (`code.hybscloud.com/urex/interest`) maintains each observer’s view of a changing world. Two players can stand still and become visible to each other when they join the same room. Visibility depends on both position and eligibility. [Room example](examples/scene/README.md)
+Package `interest` (`code.hybscloud.com/urex/interest`) maintains each observer’s view based on position and eligibility. Two players can become visible to each other by joining the same room, even if neither moves. [Room example](examples/scene/README.md)
 
-A *cut* pairs a spatial version with the eligibility and values of the entities at one application revision. A `Sender` describes the changes with `Enter`, `Update` and `Leave` events. A `Checkpoint` marks the end of the cut, even when nothing changed. A `Receiver` stages the edits and publishes them together at that checkpoint. An entity that leaves a published view and reenters gets a fresh observation number.
+A *cut* pairs a spatial version with entity eligibility and values at one application revision. A `Sender` reports changes with `Enter`, `Update` and `Leave` events. Each cut ends with a `Checkpoint`, even if nothing changed. The `Receiver` publishes all staged edits at that checkpoint. An entity that leaves a published view and reenters gets a fresh observation number.
 
 ## Applying a cut
 
-In the [receiver example](example_test.go), an `Enter` event supplies the value `orchard` for key 17. A lookup still reports the key as absent. After the checkpoint for revision 12, the same lookup returns observation 1 and the value `orchard`.
+In the [receiver example](example_test.go), `Enter` stages `orchard` for key 17. The key stays hidden until the checkpoint for revision 12, when `Lookup` returns observation 1 and `orchard`.
 
-You can connect a sender and receiver directly in memory. Give each object one owner. A call to `Step` may advance the source and calls the receiving function at most once.
+To connect the sender and receiver in memory, give each one owner. Each `Step` may advance the source and invokes the callback at most once.
 
 ```go
 err := sender.Step(func(o interest.Offer) error {
 	return receiver.Apply(o.Event)
 })
 ```
-
-The receiving function tells the sender how much of the event it accepted.
 
 | Callback result | What the receiver accepted | What to do next |
 |---|---|---|
@@ -26,7 +24,19 @@ The receiving function tells the sender how much of the event it accepted.
 
 A pending edit or checkpoint keeps its source cut pinned across retries. Preserve event order and copy any bytes you keep after the callback. If a reset interrupts a partial transfer, the adapter must communicate the reset or end delivery.
 
-The source and callback may wrap their signals with `%w`. A `nil` result from `Step` means progress, which can include internal work. Call it again. If `Step` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), wait until the source or receiver can advance. The offer’s entity ID and spatial version provide local context for admission. Your application chooses the encoding, scheduling and transport.
+The source and callback may wrap their signals with `%w`. When `Step` returns `nil`, call it again. Progress can be internal. On [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), wait until the source or receiver can advance. Admission checks can use the offer’s entity ID and spatial version. The application chooses the encoding, scheduling and transport.
+
+## Checking permission before each frame
+
+The [framed sender](framed/sender.go) checks permission just before offering each sealed record. With `framed.NewSender`, `false` rejects the offer. Use `framed.NewSenderWithDecision` to distinguish a temporary hold from a rejection.
+
+| [cove decision](https://code.hybscloud.com/cove) | Sender action |
+| --- | --- |
+| `Permit` | Try to send this fragment. Only acceptance advances the offset and transfers a receipt. |
+| `Hold` | Return the unsent record and keep the cut pinned. Check again at the same offset on retry. |
+| `Reject` | Return the record and abandon the cut. Denial during recovery ends delivery. |
+
+An unknown decision holds the offer. A held sender can still read ahead on the spatial watch. If `Step` returns `iox.ErrWouldBlock`, wait for the source, capacity or permission to change. Settle every earlier receipt, even when the [remaining bytes are denied](framed/sender_test.go).
 
 ## Reading the published view
 
@@ -34,7 +44,7 @@ The source and callback may wrap their signals with `%w`. A `nil` result from `S
 
 A checkpoint publishes all edits in constant time, even when every key changes. On the first edit to a row, the receiver saves its old value descriptor and links. Lookups follow the last published revision until the checkpoint advances it. A reset drops both roots. The [key index](rows.go) visits at most 65 rows per lookup, one for the root and one per key bit.
 
-Two observers of the same region can publish at different times. After an entity leaves, one peer can still see it while the other has applied its departure. To compare both views at a chosen revision of the same application history, record each answer when its receiver publishes that revision. Copy any value bytes the comparison will need later. [Two-owner regression](framed/observers_test.go)
+Two observers of the same region can publish at different times. After an entity leaves, one peer can still see it while the other has applied its departure. To compare both views at a chosen revision of the same application history, record each answer when its receiver publishes that revision. Copy any value bytes the comparison will need later. [Two-owner regression](framed/observers_test.go) · [Compare two views at one revision](../examples/roomview/README.md#comparing-two-views-at-one-revision)
 
 When a replacement arrives in pieces, use `Receiver.ApplyPart(e, offset, total)`. Start at zero. Each call copies `e.Data` into the unpublished slot and advances the offset by its length. Keep the edit's kind, position, key, observation number and total size fixed until the value is complete. A successor reset can discard a partial replacement. A checkpoint during a partial replacement ends the receiver with `ErrSequence`. [Receiver](receiver.go)
 
@@ -70,6 +80,8 @@ The `cluster` case gives all keys 16 shared low bits and toggles the entity at p
 
 The receiver benchmarks cover two workloads. One keeps a single entity visible and compares a checkpoint alone with a one-byte update followed by a checkpoint. The other fills every slot, reads and removes the oldest key, replaces it in two parts and checks the old loan before publication. All exclude construction and baseline publication.
 
+Run the benchmarks from the repository root.
+
 ```sh
-GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|SenderChurn|ReceiverCheckpoint|ReceiverTurnover)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s
+GOWORK=off go test -mod=readonly -run='^$' -bench='^Benchmark(SenderUnchangedCut|SenderChurn|ReceiverCheckpoint|ReceiverTurnover)$' -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s ./interest
 ```

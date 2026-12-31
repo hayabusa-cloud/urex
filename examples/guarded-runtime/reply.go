@@ -8,7 +8,7 @@ package main
 import (
 	"errors"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/takt"
@@ -110,8 +110,8 @@ func (w *replyWriter) offer(policy *urex.Policy[bool], pending *pendingReply) (*
 	if !live {
 		return nil, pending, urex.ErrClosed
 	}
-	view, allowed := cove.CheckSuspensionExpr(*grant, pending, cove.ExprAtom(func(g bool) bool { return g }))
-	if !allowed {
+	view := step.Observe(*grant, pending)
+	if !view.PendingIf(func(g bool) bool { return g }) {
 		return nil, pending, nil
 	}
 	receipt, next, err := takt.AdvanceSuspension(w, view)

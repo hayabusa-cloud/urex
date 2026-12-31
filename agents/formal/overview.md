@@ -146,13 +146,16 @@ Session(conn, endpoint) =
   /\ Mu(step_state)
 
 session_progress =
-  sess.Advance(endpoint, Sigma_0)
-  -> cove.ObserveSuspension
+  peer  -> step.Observe(chi, sess.Advance(endpoint, Sigma_0).next)
+  local -> takt.AdvanceSuspension(reader, step.View(chi, Sigma_0))
+  on success
+  -> WithContext(chi')
   -> Runtime_event_frontier(Sigma_0 => Sigma_1)
 
 session_control =
   ok -> advance(Sigma_0 => Sigma_1)
-  /\ wouldBlock -> preserve(Sigma_0)
+  /\ wouldBlock -> preserve(chi, Sigma_0)
+  /\ local rejection -> discard(Sigma_0)
 ```
 
 Session workflow controls endpoint state over connection events. It does not encode socket payloads.

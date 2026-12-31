@@ -10,7 +10,8 @@ package urex
 
 import (
 	"context"
-	"errors"
+
+	"code.hybscloud.com/iox"
 )
 
 // EchoHandler echoes received data back to the sender via the [Runtime].
@@ -88,7 +89,7 @@ func (h *ForwardHandler) runtimeOwner() (*Runtime, bool) {
 
 func sendFromHandler(ctx context.Context, rt *Runtime, conn Conn, data []byte) {
 	_, err, reported := rt.send(conn, data, nil)
-	if err == nil || reported || errors.Is(err, ErrWouldBlock) || rt.handler == nil {
+	if err == nil || reported || iox.IsWouldBlock(err) || rt.handler == nil {
 		return
 	}
 	rt.handler.HandleError(ctx, err)

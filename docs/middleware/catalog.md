@@ -19,7 +19,7 @@ Use an event wrapper to intercept one kind of callback. It receives the downstre
 | `IdleTimeoutMiddleware` | A registered timer delivers ticks to check inactivity. For deadlines serviced directly by `Poll`, use a [policy](../policy.md). |
 | `ConnectionTrackingMiddleware` | You want to create a `Participant` on accept and look it up by connection. |
 | `WithConnContext` | Downstream handlers need connection metadata created on accept. |
-| `GuardMiddleware` / `GuardExprMiddleware` | Data delivery depends on rules over an existing context entry. [Guard order and outbound connections](patterns.md#context-before-guards) |
+| `GuardMiddleware` | Data delivery depends on rules over an existing context entry. [Guard order and outbound connections](patterns.md#context-before-guards) |
 | `AcceptFilterMiddleware` | An inbound connection must pass a predicate before the next accept handler runs. |
 
 ## Protocol helpers
@@ -32,3 +32,5 @@ Use an event wrapper to intercept one kind of callback. It receives the downstre
 | `EffMiddleware` | A connection-scoped effect protocol started on accept that can suspend across callbacks. |
 
 Both decoders reuse per-connection storage after it grows. Completed message slices are mutable and have capacity equal to length. Copy bytes that must outlive the callback. [Decoder examples and sizing](README.md#matching-the-wire-format) · [State cleanup](safety.md#connection-lifetime)
+
+On accept, `SessionMiddleware` parks the [local role](../../agents/guide/compile-to-go.md#session-recipe) at its first permitted operation. To give it a turn before the next data event or write completion, the event loop owner can call `WakeSession(ctx, conn, peer)` with the original peer.

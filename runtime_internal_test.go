@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	cworld "code.hybscloud.com/cove/world"
 	"code.hybscloud.com/iofd"
 	"code.hybscloud.com/sock"
 	"code.hybscloud.com/takt"
@@ -3203,7 +3203,7 @@ func TestSnapshotWorldCopiesRuntimeState(t *testing.T) {
 	if !RuntimeWorldValid(world) {
 		t.Fatalf("snapshot world should be valid: %#v", world)
 	}
-	if !ExtendsRuntimeWorld(world, world) {
+	if !RuntimeWorldPreorder().ReflexiveAt(world) {
 		t.Fatal("snapshot world should extend itself")
 	}
 	if _, ok := world.OpenConns[openConn]; !ok {
@@ -3297,13 +3297,12 @@ func TestRuntimeWorldForcingTransition(t *testing.T) {
 		OpenConns: map[Conn]struct{}{1: {}},
 		Started:   true,
 	}
-	transition := cove.Transition[RuntimeWorld]{Before: before, After: after}
-	if !cove.CheckInvariantTransition(RuntimeWorldPreorder(), RuntimeWorldValid, transition) {
+	invariant := cworld.Force(RuntimeWorldPreorder(), RuntimeWorldValid)
+	if !invariant.HoldsAcross(before, after) {
 		t.Fatal("valid runtime transition should satisfy cove invariant check")
 	}
 
-	backward := cove.Transition[RuntimeWorld]{Before: after, After: before}
-	if cove.CheckInvariantTransition(RuntimeWorldPreorder(), RuntimeWorldValid, backward) {
+	if invariant.HoldsAcross(after, before) {
 		t.Fatal("backward runtime step should fail cove transition check")
 	}
 }

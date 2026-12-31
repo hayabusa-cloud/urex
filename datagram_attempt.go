@@ -9,6 +9,7 @@ package urex
 import (
 	"time"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zcall"
 )
 
@@ -246,7 +247,7 @@ func (p *Datagrams) pumpAttempts() bool {
 			p.txWaitGeneration = p.waitGeneration
 			p.txCancelWanted, p.txCancelRequested = false, false
 			progress = true
-		} else if err != ErrWouldBlock {
+		} else if !iox.IsWouldBlock(err) {
 			return p.notifyWait(err) || progress
 		}
 	}

@@ -10,6 +10,7 @@ package match
 
 import (
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex/dispatch"
 	"code.hybscloud.com/urex/lobby"
 )
@@ -58,13 +59,13 @@ func namedOperation(name dispatch.Name) lobby.Operation {
 
 // New checks the session generation and grant supplied with each request.
 func New() (*Protocol, error) {
-	return NewGuarded(cove.ExprAtom(func(a Access) bool { return a.Session.Generation != 0 && a.Allowed }))
+	return NewGuarded(expr.Atom(func(a Access) bool { return a.Session.Generation != 0 && a.Allowed }))
 }
 
 // NewGuarded shares the binding's authorization rule across all room actions.
 // The rule must check the live grant for the supplied context. Decode evaluates
 // it after validating the message and resolving its exact name.
-func NewGuarded[C any](grant cove.ReqExpr[C]) (*dispatch.Table[C, Body, lobby.Request], error) {
+func NewGuarded[C any](grant expr.Req[C]) (*dispatch.Table[C, Body, lobby.Request], error) {
 	r := dispatch.New[C, Body, lobby.Request](dispatch.Limits{PathBytes: maxPath, Depth: 2})
 	g := r.Group()
 	g.ReserveBits(0x2100, 8)

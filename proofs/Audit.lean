@@ -54,12 +54,17 @@ import Urex.InterestCutService
 import Urex.Room
 import Urex.Registration
 import Urex.Placement
+import Urex.SessionRead
+import Urex.ProtocolTurn
 import Lean
 
 open Lean Elab Command in
 run_cmd do
   let environment ← getEnv
   let required := #[`Urex.Capacity.vector_reserve, `Urex.Retention.prefix_immutable,
+    `Urex.SessionRead.deliver_iff, `Urex.SessionRead.matching_only, `Urex.SessionRead.coalesce_iff,
+    `Urex.SessionRead.delay_permit_iff,
+    `Urex.ProtocolTurn.uniform,
     `Urex.Room.split_guard_iff, `Urex.Room.flatten_guards,
     `Urex.Room.Handoff.exact_iff, `Urex.Room.Handoff.least_observation,
     `Urex.Room.Cleanup.repeat_iff, `Urex.Room.Cleanup.reuse_iff,

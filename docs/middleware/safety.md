@@ -32,13 +32,17 @@ A custom `ConnFinalizer` must tolerate an absent entry, release only its own sta
 
 A runtime-bound mux stops forwarding the current accept, connect, data, or written event when an earlier callback closes that connection. Its disconnect and close callbacks still fan out. A runtime-bound decoder also stops delivering later messages from the same read after a downstream close. [Composition examples](patterns.md)
 
-`GuardMiddleware`, `GuardExprMiddleware` and `NewGuardedCodeDispatcher` give the registered guards one snapshot of the connection metadata for the event. If a guard closes the connection and returns true, the runtime stops before the next guard. This also applies between guards inherited from different tree prefixes. Each `cove` expression controls its own operands. Register predicates separately when they need a lifetime check between them.
+`GuardMiddleware` and `NewGuardedCodeDispatcher` give the registered guards one snapshot of the connection metadata for the event. If a guard closes the connection and returns true, the runtime stops before the next guard. This also applies between guards inherited from different tree prefixes. Each `cove` expression controls its own operands. Register predicates separately when they need a lifetime check between them.
 
 When two paths in a runtime graph reach the same effect or session handler, the first accept visit starts its protocol. This also applies to middleware, even if a session finishes immediately or its guard rejects it. Each path still forwards the accept while the connection stays live. Install separate instances for independent protocols. Route data to each protocol once per intended input. Two data deliveries remain two inputs.
 
 Effect and session handlers and their middleware start a protocol in two steps. The factory returns a computation, then `kont.Reify` runs it to the first operation or return. If the factory closes the connection, a runtime-bound handler skips the computation. If the computation closes it, the handler discards any yielded operation before calling its guard.
 
 The handler checks the original connection again after a successful guard, before advancing or storing the operation. Reusing the descriptor during any of these callbacks cannot transfer the old protocol to the new connection.
+
+Once the runtime starts closing a connection, effect and session handlers ignore data and write callbacks for that admission. This includes events a wrapper flushes during disconnect. They cannot run a reply guard, queue input or displace a pending close. The close waiter can still resume on `HandleClose`.
+
+An `EffHandler` takes a pending reply before calling its guard. A nested callback cannot answer that wait again. Data delivered while checking the reply or resuming a read or write waits in arrival order under [the pending input limit](../../agents/guide/code-rules.md#effect-bridge). Rejection and overflow remove the wait before `HandleError` runs.
 
 ## Error outcomes
 

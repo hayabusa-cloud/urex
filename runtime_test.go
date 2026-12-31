@@ -420,7 +420,7 @@ func TestEffMiddlewareAutoBoundRuntimeSkipsDownstreamAcceptAfterImmediateClose(t
 func TestEffHandlerRuntimeClosesConnOnDataCompletion(t *testing.T) {
 	recorder := &runtimeLifecycleHandler{accepted: make(chan urex.Conn, 1)}
 	eff := urex.NewEffHandler(nil, func(conn urex.Conn, rt *urex.Runtime) kont.Eff[struct{}] {
-		return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+		return urex.RecvBind(conn, func(data []byte) kont.Eff[struct{}] {
 			return kont.Pure[struct{}](struct{}{})
 		})
 	})

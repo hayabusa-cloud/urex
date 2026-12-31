@@ -124,7 +124,7 @@ func TestServeMuxLostBinding(t *testing.T) {
 		*d, dispatcherValue{*d},
 		urex.EchoHandler{}, urex.ForwardHandler{}, urex.EffHandler{}, urex.SessionHandler{},
 		*urex.NewEchoHandler(nil),
-		route, group, publicRuntimeBinder{}, legacyRuntimeBinder{}, countedConnFinalizer{},
+		route, group, publicRuntimeBinder{}, setterOnlyBinder{}, countedConnFinalizer{},
 	} {
 		m := new(urex.ServeMux)
 		m.HandleAny(v)

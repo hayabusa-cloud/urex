@@ -37,4 +37,6 @@ An accepted attempt can also report `ErrWouldBlock` when its target completes wi
 
 Specify the local actions and their duals. Use `sess` for endpoint exchanges, `kont` for suspensions, and `cove` for the guard on the action that will actually run. Map actions to payloads and own any data retained across callbacks. A connection-scoped effect can use the ambient connection. Dial and accept need an interpreter that owns acquisition. [Composition](../compose.md) · [Client duality](../guide/client-duality.md)
 
-Check an empty message, partial and coalesced input, oversized input, guard revocation, peer disconnect, and shutdown with an operation in flight. The [effect](../../examples/effect-protocol/main.go) and [session](../../examples/session-workflow/main.go) examples show how the handlers are constructed.
+For socket I/O, start with the [effect handler](../../examples/effect-protocol/main.go). Check an empty message, partial and coalesced input, oversized input, guard revocation, peer disconnect, and shutdown with an operation in flight.
+
+For a [local session](../../examples/session-workflow/README.md), keep the original peer. After a peer send or a history update, call `WakeSession` on the owner. A successful wake gives the role a turn. Check the receive to learn whether a reply is ready.

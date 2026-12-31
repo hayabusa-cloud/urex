@@ -10,59 +10,66 @@ package urex
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 )
 
-// Session pairs a connection with a [sess.Endpoint] for session-typed
-// asynchronous workflow control.
-type Session struct {
-	conn     Conn
-	endpoint *sess.Endpoint
+// SessionWaker lets the event loop owner run a parked role between socket
+// callbacks. Call it after peer progress or an update to the history used
+// by [AwaitObservation] or [AwaitTransition]. Both [SessionHandler] and the
+// handler returned by [SessionMiddleware] implement it.
+//
+// Pass the exact peer pointer supplied to the protocol factory for conn.
+// A wake targets that peer's current operation. A repeated call may reach
+// a later operation. WakeSession returns true if it gave the session a turn,
+// even if it blocked again or finished. It returns false for a missing or
+// already running session, a different peer or a stopping runtime.
+//
+// Waking checks the session guard directly. It leaves the data timestamp
+// unchanged and bypasses surrounding socket middleware. Serialize calls
+// with callbacks and configure required authorization on the session.
+// A shutdown requested during an outermost wake runs after that turn.
+type SessionWaker interface {
+	WakeSession(ctx context.Context, conn Conn, peer *sess.Endpoint) bool
 }
 
-// Conn returns the connection handle.
-func (s *Session) Conn() Conn { return s.conn }
-
-// Endpoint returns the session endpoint for protocol operations.
-func (s *Session) Endpoint() *sess.Endpoint { return s.endpoint }
-
-// SessionMiddleware creates a [Middleware] that pairs each accepted
-// connection with a [sess.Endpoint]. The protocol function receives the
-// connection handle and the peer endpoint, allowing the protocol to
-// describe a full connection lifecycle using sess session-typed effects.
+// SessionMiddleware starts a local [sess] role for each accepted connection
+// and forwards events to the next handler. The protocol factory receives
+// the connection and the peer endpoint. The application maps session values
+// to socket bytes. Use [EffMiddleware] when the role needs socket I/O.
+//
+// On accept, [kont.Reify] and [step.StartExpr] run the role to its first operation
+// or return. The middleware checks the guard and parks a permitted operation.
+// To run it immediately after accept, call [SessionWaker.WakeSession] with
+// the original peer. [SessionHandler] tries the first operation during accept.
+//
+// A wake, data event or write completion advances the role until it blocks
+// or finishes. [WithSessionMwGuard] checks each attempt. Rejection discards
+// the role. The middleware forwards data and write events afterward if the
+// original connection is still live.
+//
 // Several paths to one instance in a runtime graph start the protocol once,
 // even if it returns immediately or the guard rejects it. Each live visit
-// still forwards the accept. Standalone use must deliver each accept once.
-//
-// [kont.Reify] runs the returned [kont.Eff] up to its first operation or
-// return. [sess.Step] exposes that result. If the factory closes the
-// connection in a bound runtime, the middleware skips both the computation
-// and the next handler's accept callback.
-//
-// An optional guard requirement can be set via [WithSessionMwGuard] to gate
-// resumption before advancing the session protocol.
-// Data and written events are forwarded after advancing or discarding session
-// state, provided the same connection admission remains live.
-// Session middleware steps the per-connection sess state machine as workflow
-// control over connection state and over any data-format protocol supplied by
-// another layer; it does not automatically bridge socket payloads into
-// sess.Send/sess.Recv traffic, encode a data format, or map sess sends back to
-// socket writes. Use [EffMiddleware] or [EffHandler] when the protocol itself
-// should drive wire-level socket I/O.
+// still forwards the accept. If this connection retires or HandleStop runs
+// during the factory, the middleware skips the computation and the downstream
+// accept. Calling [Runtime.Stop] during dispatch defers teardown. If a callback
+// retires the role, the middleware drops its next wait and the triggering event.
 //
 // When installed in a Runtime, remaining session state is discarded after the
 // root Disconnect callback returns, even if a wrapper suppressed delivery.
-// Standalone use must deliver HandleDisconnect or HandleStop for cleanup.
+// Standalone use must deliver each accept once and call HandleDisconnect
+// or HandleStop for cleanup.
 // The option list is copied now and applied to each fresh handler.
 func SessionMiddleware(protocol func(conn Conn, peer *sess.Endpoint) kont.Eff[struct{}], opts ...SessionMwOption) Middleware {
 	opts = slices.Clone(opts)
 	return func(next Handler) Handler {
 		h := &sessionHandler{
+			guard:             cove.True[ConnContext](),
 			delegatingHandler: delegatingHandler{next: next},
 			rt:                new(protocolRuntime),
 			protocol:          protocol,
@@ -81,48 +88,51 @@ type SessionMwOption func(*sessionHandler)
 // WithSessionMwGuard sets a [ConnRequirement] that must hold before any
 // session resumption in the middleware. If the guard fails, the session
 // is discarded. Symmetric with [WithSessionGuard] on [SessionHandler].
+// Omit the option for unrestricted access. A nil requirement panics.
 func WithSessionMwGuard(req ConnRequirement) SessionMwOption {
-	return func(h *sessionHandler) { h.guard = reifyConnRequirement(req) }
+	requireConnCheck(req)
+	return func(h *sessionHandler) { h.guard = req }
 }
 
-// WithSessionMwGuardExpr sets an Expr-world [ConnReqExpr] that must
-// hold before any session resumption in the middleware. Expr-world
-// requirements are composable via [cove.ExprAll], [cove.ExprAny],
-// [cove.ExprNot]. Symmetric with [WithSessionGuardExpr].
+// WithSessionMwGuardExpr applies [WithSessionMwGuard] to an expression.
+// It panics if req is unset.
+// Keep borrowed operands unchanged while the handler is in use.
 func WithSessionMwGuardExpr(req ConnReqExpr) SessionMwOption {
-	return func(h *sessionHandler) { h.guard = req }
+	return WithSessionMwGuard(req.Predicate())
 }
 
 type sessionState struct {
 	driver    *sess.Endpoint
+	peer      *sess.Endpoint
 	sv        ConnSuspensionView
 	admission *connSendState
 }
 
-func (ss *sessionState) start(rt *Runtime, conn Conn, listener Listener, protocol kont.Eff[struct{}]) {
+type sessionDispatch = protocolTurn[sessionState]
+
+func (ss *sessionState) start(turn sessionDispatch, listener Listener, protocol kont.Eff[struct{}]) {
 	// The factory has returned. It may have closed conn before Reify
 	// can run the first part of the protocol.
-	if !connDispatchContinues(rt, conn, ss.admission) {
+	if !turn.live() {
 		return
 	}
 	expr := kont.Reify(protocol)
-	ctx := NewConnContext(conn, listener)
-	_, susp := sess.Step(expr)
-	ss.observe(rt, ctx, susp)
+	ctx := NewConnContext(turn.conn, listener)
+	_, first := step.StartExpr(ctx, expr)
+	ss.observe(turn, first)
 }
 
 // Initial stepping and a successful resume can both run application code.
 // Only expose a fresh suspension to its guard on the original admission.
-func (ss *sessionState) observe(rt *Runtime, ctx ConnContext, susp *kont.Suspension[struct{}]) {
-	if susp != nil && !connDispatchContinues(rt, ctx.Conn, ss.admission) {
-		susp.Discard()
-		susp = nil
+func (ss *sessionState) observe(turn sessionDispatch, next ConnSuspensionView) {
+	ss.sv = next
+	if !next.Completed() && !turn.live() {
+		ss.discard()
 	}
-	ss.sv = cove.ObserveSuspension(ctx, susp)
 }
 
 func (ss *sessionState) discard() {
-	if ss.sv.Suspension != nil {
+	if !ss.sv.Completed() {
 		ss.sv.Discard()
 		ss.sv = ConnSuspensionView{}
 	}
@@ -130,35 +140,36 @@ func (ss *sessionState) discard() {
 
 // advance returns false only on guard rejection. The caller owns the
 // detached session until the protocol ends or an operation blocks.
-func (ss *sessionState) advance(progress bool, rt *Runtime, guard ConnReqExpr) bool {
-	ctx := ss.sv.Ctx
+func (ss *sessionState) advance(progress bool, turn sessionDispatch, guard ConnRequirement) bool {
+	ctx := ss.sv.Ask()
 	if progress {
 		ctx = evolveLastDataAt(ctx)
 	}
-	for ss.sv.Suspension != nil {
-		ok := cove.NeedExpr(ss.sv.Ctx, guard)
-		if !ok || !connDispatchContinues(rt, ctx.Conn, ss.admission) {
+	for !ss.sv.Completed() {
+		ok := ss.sv.PendingIf(guard)
+		if !ok || !turn.live() {
 			ss.discard()
 			return ok
 		}
-		_, next, err := sess.Advance(ss.driver, ss.sv.Suspension)
+		next, err := ss.attempt(turn)
 		if err != nil {
 			// A blocked attempt keeps both the suspension and its original context.
-			if !errors.Is(err, ErrWouldBlock) {
+			if !iox.IsWouldBlock(err) {
 				ss.discard()
 			}
-			break
+			return err != errReadRejected
 		}
-		ss.observe(rt, ctx, next)
+		ss.observe(turn, next.WithContext(ctx))
 	}
 	return true
 }
 
 // sessionCleanup discards the session for a disconnected connection.
 func sessionCleanup(sessions map[Conn]*sessionState, conn Conn) {
-	if ss := sessions[conn]; ss != nil {
+	ss := sessions[conn]
+	delete(sessions, conn)
+	if ss != nil {
 		ss.discard()
-		delete(sessions, conn)
 	}
 }
 
@@ -174,26 +185,26 @@ type sessionHandler struct {
 	rt       *protocolRuntime
 	protocol func(Conn, *sess.Endpoint) kont.Eff[struct{}]
 	sessions map[Conn]*sessionState
-	guard    ConnReqExpr
+	guard    ConnRequirement
 }
 
 func (h *sessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	if !firstProtocolAccept(h.rt, conn, h.sessions) {
+	turn, start := h.rt.begin(conn, h.sessions)
+	if !start {
 		h.next.HandleAccept(ctx, conn, listener)
 		return
 	}
-	rt := h.rt.get()
 	driver, peer := sess.New()
-	ss := sessionState{driver: driver, admission: connAdmission(rt, conn)}
-	ss.start(rt, conn, listener, h.protocol(conn, peer))
-	if ss.sv.Suspension != nil && !cove.NeedExpr(ss.sv.Ctx, h.guard) {
+	ss := sessionState{driver: driver, peer: peer, admission: turn.admission}
+	ss.start(turn, listener, h.protocol(conn, peer))
+	if !ss.sv.Completed() && !ss.sv.PendingIf(h.guard) {
 		ss.discard()
 	}
-	if !connDispatchContinues(rt, conn, ss.admission) {
+	if !turn.leave() || !connDispatchContinues(turn.rt, conn, turn.admission) {
 		ss.discard()
 		return
 	}
-	if ss.sv.Suspension != nil {
+	if !ss.sv.Completed() {
 		h.sessions[conn] = new(ss)
 	}
 	h.next.HandleAccept(ctx, conn, listener)
@@ -201,30 +212,56 @@ func (h *sessionHandler) HandleAccept(ctx context.Context, conn Conn, listener L
 
 func (h *sessionHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 	admission := borrowAdmission(h.rt.get(), conn)
-	h.advanceSession(conn, true)
-	if admission.live() {
+	if h.advanceSession(conn, true) && admission.live() {
 		h.next.HandleData(ctx, conn, data)
 	}
 }
 
 func (h *sessionHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
 	admission := borrowAdmission(h.rt.get(), conn)
-	h.advanceSession(conn, false)
-	if admission.live() {
+	if h.advanceSession(conn, false) && admission.live() {
 		h.next.HandleWritten(ctx, conn, n)
 	}
 }
 
-func (h *sessionHandler) advanceSession(conn Conn, progress bool) {
-	ss := h.sessions[conn]
-	if ss == nil {
-		return
+func (h *sessionHandler) WakeSession(_ context.Context, conn Conn, peer *sess.Endpoint) bool {
+	return h.sessions[conn].wake(h.rt.get(), conn, peer, func() { h.advanceSession(conn, false) })
+}
+
+func (ss *sessionState) wake(rt *Runtime, conn Conn, peer *sess.Endpoint, advance func()) bool {
+	if ss == nil || ss.peer != peer {
+		return false
 	}
-	delete(h.sessions, conn)
-	ss.advance(progress, h.rt.get(), h.guard)
-	if ss.sv.Suspension != nil {
+	if rt != nil {
+		if rt.isStopping() || !connDispatchContinues(rt, conn, ss.admission) {
+			return false
+		}
+		// Between polls the wake owns the outer dispatch. Defer shutdown
+		// until the role has finished or returned its live suspension.
+		if !rt.dispatchActive {
+			rt.dispatchActive = true
+			defer rt.finishDispatch(nil)
+		}
+	}
+	advance()
+	return true
+}
+
+func (h *sessionHandler) advanceSession(conn Conn, progress bool) bool {
+	ss := h.sessions[conn]
+	if ss == nil || !protocolInputLive(ss.admission) {
+		return true
+	}
+	turn := enterProtocol(h.rt.get(), conn, h.sessions, ss.admission)
+	ss.advance(progress, turn, h.guard)
+	if !turn.leave() {
+		ss.discard()
+		return false
+	}
+	if !ss.sv.Completed() {
 		h.sessions[conn] = ss
 	}
+	return true
 }
 
 func (h *sessionHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
@@ -251,15 +288,16 @@ func (h *sessionHandler) HandleStop(ctx context.Context) {
 //
 // On accept, the handler creates two endpoints with [sess.New]. It passes
 // the connection, the peer [sess.Endpoint] and the bound [Runtime], if any,
-// to the protocol factory. The handler drives the other endpoint with
-// [sess.Advance] until the protocol finishes or an operation would block.
+// to the protocol factory. It runs the role immediately until it finishes
+// or blocks. The role can exchange messages with the peer via [sess.Advance]
+// and use [AwaitObservation] or [AwaitTransition] for local state.
 //
-// To satisfy a pending receive, send a value on the peer before the next
-// [SessionHandler.HandleData] or [SessionHandler.HandleWritten] callback.
-// These callbacks retry the pending operation. Session values travel between
-// the two local endpoints. Use [EffHandler] for socket reads and writes.
+// After a peer send or history update, call [SessionHandler.WakeSession] on
+// the event loop owner or wait for [SessionHandler.HandleData] or
+// [SessionHandler.HandleWritten]. Session values travel between the two
+// local endpoints. Use [EffHandler] for socket reads and writes.
 //
-// The handler uses [kont.Reify] and [sess.Step] to reach the first operation
+// The handler uses [kont.Reify] and [step.StartExpr] to reach the first operation
 // or return. Building subsequent protocol steps can allocate closures.
 //
 // Normal protocol completion closes the original connection if it is still
@@ -268,17 +306,14 @@ func (h *sessionHandler) HandleStop(ctx context.Context) {
 // Disconnect callback returns, even if a wrapper suppressed delivery.
 // Standalone use must deliver HandleDisconnect or HandleStop for cleanup.
 //
-// An optional guard requirement can be set via [WithSessionGuard] to gate
-// resumption, symmetric with [EffHandler]'s [WithEffGuard].
-// Handlers are invoked on the event loop goroutine only; not safe for
-// concurrent use from other goroutines. Suspended continuations are owned by
-// the runtime; do not resume them from outside the event loop.
+// [WithSessionGuard] checks each attempt. The event loop goroutine owns
+// the handler and its suspended continuations. Serialize all calls there.
 type SessionHandler struct {
 	NoopHandler
 	rt       *protocolRuntime
 	protocol func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}]
 	sessions map[Conn]*sessionState
-	guard    ConnReqExpr
+	guard    ConnRequirement
 }
 
 // SessionOption configures a [SessionHandler].
@@ -287,16 +322,17 @@ type SessionOption func(*SessionHandler)
 // WithSessionGuard sets a [ConnRequirement] that must hold before any
 // session resumption. If the guard fails, the continuation is discarded
 // and the connection closed. Symmetric with [WithEffGuard].
+// Omit the option for unrestricted access. A nil requirement panics.
 func WithSessionGuard(req ConnRequirement) SessionOption {
-	return func(h *SessionHandler) { h.guard = reifyConnRequirement(req) }
+	requireConnCheck(req)
+	return func(h *SessionHandler) { h.guard = req }
 }
 
-// WithSessionGuardExpr sets an Expr-world [ConnReqExpr] that must hold
-// before any session resumption. Expr-world requirements are composable
-// via [cove.ExprAll], [cove.ExprAny], [cove.ExprNot]. Symmetric with
-// [WithEffGuardExpr].
+// WithSessionGuardExpr applies [WithSessionGuard] to an expression.
+// It panics if req is unset.
+// Keep borrowed operands unchanged while the handler is in use.
 func WithSessionGuardExpr(req ConnReqExpr) SessionOption {
-	return func(h *SessionHandler) { h.guard = req }
+	return WithSessionGuard(req.Predicate())
 }
 
 // NewSessionHandler creates a handler that runs the given session-typed
@@ -305,6 +341,7 @@ func WithSessionGuardExpr(req ConnReqExpr) SessionOption {
 // is installed.
 func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}], opts ...SessionOption) *SessionHandler {
 	h := &SessionHandler{
+		guard:    cove.True[ConnContext](),
 		rt:       &protocolRuntime{rt: rt},
 		protocol: protocol,
 		sessions: make(map[Conn]*sessionState),
@@ -326,24 +363,20 @@ func (h *SessionHandler) runtime() *Runtime { return h.rt.get() }
 // HandleAccept starts the session protocol for conn, checking the guard before
 // each session operation. Several paths to this handler in a runtime graph
 // share one start. Standalone callers should deliver each accept once. A
-// repeated call preserves a suspended session. With a bound runtime, closing
-// conn in the factory prevents the returned computation from running.
+// repeated call preserves a running or parked session. If conn disconnects
+// or HandleStop runs during the factory, the handler skips the returned
+// computation. Calling [Runtime.Stop] during dispatch defers teardown.
 func (h *SessionHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	if !firstProtocolAccept(h.rt, conn, h.sessions) {
+	turn, start := h.rt.begin(conn, h.sessions)
+	if !start {
 		return
 	}
-	rt := h.runtime()
 	driver, peer := sess.New()
-	ss := sessionState{driver: driver, admission: connAdmission(rt, conn)}
-	ss.start(rt, conn, listener, h.protocol(conn, peer, rt))
-	if !ss.advance(false, rt, h.guard) && rt != nil {
-		rt.handler.HandleError(ctx, &GuardViolation{Conn: conn, Failed: "session accept guard"})
+	ss := sessionState{driver: driver, peer: peer, admission: turn.admission}
+	ss.start(turn, listener, h.protocol(conn, peer, turn.rt))
+	if h.run(ctx, turn, &ss, false, "session accept guard") {
+		h.sessions[conn] = new(ss)
 	}
-	if ss.sv.Suspension == nil {
-		closeConnAdmission(ctx, rt, conn, ss.admission)
-		return
-	}
-	h.sessions[conn] = new(ss)
 }
 
 // HandleData resumes the session protocol after data progress on conn.
@@ -356,23 +389,37 @@ func (h *SessionHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
 	h.advanceSession(ctx, conn, false)
 }
 
+// WakeSession retries the role for the original peer on the event loop owner.
+// See [SessionWaker] for the identity and progress contract.
+func (h *SessionHandler) WakeSession(ctx context.Context, conn Conn, peer *sess.Endpoint) bool {
+	return h.sessions[conn].wake(h.runtime(), conn, peer, func() { h.advanceSession(ctx, conn, false) })
+}
+
 func (h *SessionHandler) advanceSession(ctx context.Context, conn Conn, progress bool) {
 	ss := h.sessions[conn]
-	if ss == nil {
+	if ss == nil || !protocolInputLive(ss.admission) {
 		return
 	}
-	// The advancing suspension owns its state until it yields again. Reentrant
-	// disconnect must not discard it or remove a replacement session.
-	delete(h.sessions, conn)
-	rt := h.runtime()
-	if !ss.advance(progress, rt, h.guard) && rt != nil {
-		rt.handler.HandleError(ctx, &GuardViolation{Conn: conn, Failed: "session guard"})
-	}
-	if ss.sv.Suspension == nil {
-		closeConnAdmission(ctx, rt, conn, ss.admission)
-	} else {
+	turn := enterProtocol(h.runtime(), conn, h.sessions, ss.admission)
+	if h.run(ctx, turn, ss, progress, "session guard") {
 		h.sessions[conn] = ss
 	}
+}
+
+// run returns true only when this turn still owns a pending operation.
+func (h *SessionHandler) run(ctx context.Context, turn sessionDispatch, ss *sessionState, progress bool, failed string) bool {
+	if !ss.advance(progress, turn, h.guard) && turn.rt != nil {
+		turn.rt.handler.HandleError(ctx, &GuardViolation{Conn: turn.conn, Failed: failed})
+	}
+	if !turn.leave() {
+		ss.discard()
+		return false
+	}
+	if ss.sv.Completed() {
+		closeConnAdmission(ctx, turn.rt, turn.conn, turn.admission)
+		return false
+	}
+	return true
 }
 
 // HandleDisconnect discards the session state for conn.
@@ -399,8 +446,8 @@ func (h *SessionHandler) HandleStop(ctx context.Context) {
 // has no active session. Symmetric with [EffHandler.ConnCtx].
 func (h *SessionHandler) ConnCtx(conn Conn) (ConnContext, bool) {
 	ss := h.sessions[conn]
-	if ss == nil || ss.sv.Suspension == nil {
+	if ss == nil || ss.sv.Completed() {
 		return ConnContext{}, false
 	}
-	return ss.sv.Ctx, true
+	return ss.sv.Ask(), true
 }

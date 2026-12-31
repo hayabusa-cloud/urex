@@ -10,6 +10,8 @@ package urex
 
 import (
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/world"
+	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
 )
 
@@ -81,11 +83,9 @@ type RuntimeWorld struct {
 	Stopped  bool
 }
 
-var runtimeWorldPreorder = cove.Preorder[RuntimeWorld](RuntimeWorldExtends)
-
 // RuntimeWorldPreorder returns the conservative runtime-world transition
 // relation used for cove Kripke checks in tests and debug verification.
-func RuntimeWorldPreorder() cove.Preorder[RuntimeWorld] { return runtimeWorldPreorder }
+func RuntimeWorldPreorder() world.Preorder[RuntimeWorld] { return RuntimeWorldExtends }
 
 // RuntimeWorldValid reports whether w is internally consistent.
 func RuntimeWorldValid(w RuntimeWorld) bool {
@@ -201,11 +201,8 @@ func RuntimeWorldExtends(before, after RuntimeWorld) bool {
 	if after.Step < before.Step {
 		return false
 	}
-	if before.Stopped && !after.Stopped {
-		return false
-	}
 	if before.Stopped {
-		return RuntimeWorldValid(after)
+		return after.Stopped
 	}
 	if before.Stopping && !after.Stopping && !after.Stopped {
 		return false
@@ -214,12 +211,6 @@ func RuntimeWorldExtends(before, after RuntimeWorld) bool {
 		return false
 	}
 	return true
-}
-
-// ExtendsRuntimeWorld reports whether after is an admissible successor runtime
-// world for before under [RuntimeWorldPreorder].
-func ExtendsRuntimeWorld(before, after RuntimeWorld) bool {
-	return runtimeWorldPreorder.Extends(before, after)
 }
 
 // ObserveRuntimeWorld creates a cove view over a runtime-world snapshot.
@@ -231,8 +222,8 @@ func ObserveRuntimeWorld[A any](world RuntimeWorld, value A) cove.View[RuntimeWo
 // snapshot. The index is finite proof credit for cove step-indexed Kripke
 // checks; RuntimeWorld remains an observation-only snapshot, not runtime-owned
 // proof state.
-func ObserveIndexedRuntimeWorld[A any](world RuntimeWorld, index cove.StepIndex, value A) cove.IndexedView[RuntimeWorld, A] {
-	return cove.ObserveIndexed(world, index, value)
+func ObserveIndexedRuntimeWorld[A any](snapshot RuntimeWorld, index kont.StepIndex, value A) cove.View[world.Point[RuntimeWorld], A] {
+	return cove.Observe(world.Point[RuntimeWorld]{World: snapshot, Index: index}, value)
 }
 
 func (r *Runtime) snapshotWorld() RuntimeWorld {

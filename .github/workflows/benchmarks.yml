@@ -66,7 +66,7 @@ jobs:
           chmod u+x ./normal/*.test
           report="$RUNNER_TEMP/urex-benchmark-results"
           mkdir "$report"
-          cp compiler.txt modules.txt interest-modules.txt SHA256SUMS "$report/"
+          cp compiler.txt modules.txt SHA256SUMS "$report/"
           { uname -srmo; lscpu; taskset -pc "$$"; echo "GOMAXPROCS=$GOMAXPROCS"; } > "$report/environment.txt"
 
           # Go stops the test alarm before benchmarks. Bound the process group,

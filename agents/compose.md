@@ -24,6 +24,8 @@ On a hit, submit the command once outside that chain. The two `sess` endpoints e
 
 Install [placement middleware](../examples/match/README.md#choosing-a-room) once per lobby owner. `Require` filters rooms and `Prefer` adds costs. Bind one fixed operation with `RequireOp` or `PreferOp`. Use `RequireEffects` or `PreferEffects` for a program that can ask further questions. Each match resumes once under the remaining clauses. Keep queries pure, bounded and free of loans or session obligations. They can be skipped or discarded. Forward each committed `Change` once, including retirement, so `History` sees the same roster as the owner. A replay skips the policy.
 
+The [room comparison](../examples/roomview/README.md#comparing-two-views-at-one-revision) takes one sample per seat at the requested world revision. A missed revision is a reply to the client. A revoked grant aborts the pending read. For [framed delivery](../interest/README.md#checking-permission-before-each-frame), check each fragment before admission and settle every accepted receipt even if permission changes.
+
 ## Ordered Middleware
 
 ```text

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/urex/dispatch"
 )
 
@@ -19,6 +20,21 @@ type handler = dispatch.Handler[bool, int, int]
 
 func body(v cove.View[bool, int]) int { return v.Value }
 func program() *routes                { return dispatch.New[bool, int, int](dispatch.Limits{PathBytes: 16, Depth: 2}) }
+
+func TestUnsetGuardInvalidatesTree(t *testing.T) {
+	for _, declare := range []func(*routes){
+		func(r *routes) { r.Require(expr.Req[bool]{}) },
+		func(r *routes) { r.RequireView(expr.Req[cove.View[bool, int]]{}) },
+	} {
+		root := program()
+		child := root.Group()
+		declare(child)
+		child.Action(body, dispatch.Code(1))
+		if table, err := root.Build(); table != nil || err != dispatch.ErrRoutes {
+			t.Fatalf("unset guard built table %v with error %v", table, err)
+		}
+	}
+}
 
 func TestReservationScope(t *testing.T) {
 	// The action belongs to a leaf. Give one reservation at a time to a
@@ -211,8 +227,8 @@ func TestActionScope(t *testing.T) {
 	r := program()
 	g := r.Group()
 	made, left, checks := 0, 1, 0
-	r.Require(cove.ExprAtom(func(ok bool) bool { return ok }))
-	g.Require(cove.ExprAtom(func(bool) bool { checks++; return true }))
+	r.Require(expr.Atom(func(ok bool) bool { return ok }))
+	g.Require(expr.Atom(func(bool) bool { checks++; return true }))
 	r.Use(func(h handler) handler {
 		made++
 		return func(v cove.View[bool, int]) int {
@@ -231,7 +247,7 @@ func TestActionScope(t *testing.T) {
 	if err != nil || made != 1 {
 		t.Fatal(err, made)
 	}
-	g.Require(cove.ExprFalse[bool]())
+	g.Require(expr.False[bool]())
 	r.Action(body, dispatch.Path("/b"))
 	if _, s := tbl.Apply(names[1], cove.Observe(false, 2)); s != dispatch.Denied || checks != 0 {
 		t.Fatal(s, checks)
@@ -257,14 +273,14 @@ func TestGroupSnapshot(t *testing.T) {
 	r := program()
 	left, right := r.Group(), r.Group()
 	permit := true
-	r.Require(cove.ExprAtom(func(ok bool) bool { return ok }))
-	left.Require(cove.ExprAtom(func(bool) bool { return permit }))
+	r.Require(expr.Atom(func(ok bool) bool { return ok }))
+	left.Require(expr.Atom(func(bool) bool { return permit }))
 	made, late := 0, 0
 	r.Use(func(next handler) handler {
 		made++
 		if made == 1 {
 			// Constructors run after every group's declaration has frozen.
-			right.Require(cove.ExprFalse[bool]())
+			right.Require(expr.False[bool]())
 			left.Use(func(h handler) handler { late++; return h })
 		}
 		id := made
@@ -358,9 +374,9 @@ func TestGuardOrder(t *testing.T) {
 	g := r.Group()
 	var trace string
 	// Declare the child first. Within the root a view check precedes a context check.
-	g.RequireView(cove.ExprAtom(func(v view) bool { trace += " limit"; return v.Value <= v.Ctx }))
-	r.RequireView(cove.ExprAtom(func(v view) bool { trace += "step"; return v.Value > 0 }))
-	r.Require(cove.ExprAtom(func(limit int) bool { trace += " grant"; return limit > 0 }))
+	g.RequireView(expr.Atom(func(v view) bool { trace += " limit"; return v.Value <= v.Ctx }))
+	r.RequireView(expr.Atom(func(v view) bool { trace += "step"; return v.Value > 0 }))
+	r.Require(expr.Atom(func(limit int) bool { trace += " grant"; return limit > 0 }))
 	r.Use(func(next dispatch.Handler[int, int, int]) dispatch.Handler[int, int, int] {
 		return func(v view) int {
 			trace += " wrap"
@@ -374,7 +390,7 @@ func TestGuardOrder(t *testing.T) {
 	if err != nil || trace != "" {
 		t.Fatal(err, trace)
 	}
-	g.RequireView(cove.ExprFalse[view]()) // Only future tables see this guard.
+	g.RequireView(expr.False[view]()) // Only future tables see this guard.
 	check := func(name dispatch.Name, limit, step, want int, status dispatch.Status, calls string) {
 		t.Helper()
 		trace = ""
@@ -398,8 +414,8 @@ func TestAliasHistories(t *testing.T) {
 	for _, names := range [][]dispatch.Name{{code}, {path}, {code, path}} {
 		r := program()
 		checks := 0
-		r.Require(cove.ExprAtom(func(grant bool) bool { checks++; return grant }))
-		r.RequireView(cove.ExprAtom(func(v cove.View[bool, int]) bool { return v.Value > 0 }))
+		r.Require(expr.Atom(func(grant bool) bool { checks++; return grant }))
+		r.RequireView(expr.Atom(func(v cove.View[bool, int]) bool { return v.Value > 0 }))
 		r.Use(func(next handler) handler {
 			allowed := true
 			return func(v cove.View[bool, int]) int {

@@ -4,7 +4,6 @@
 
 //go:build linux
 
-// Package roomview composes the two checkout modules at the application boundary.
 package roomview
 
 import (
@@ -16,8 +15,6 @@ import (
 	"code.hybscloud.com/urex/interest/examples/scene"
 	"code.hybscloud.com/urex/lobby"
 )
-
-type view = scene.View[lobby.Room, lobby.Membership]
 
 // One pending intent per player. A blocked watch never occupies a reply slot.
 type game struct {
@@ -206,6 +203,7 @@ func TestStationaryPlayers(t *testing.T) {
 		t.Fatal("replay restarted projection")
 	}
 	second := play(b, q)
+	waiting := capture{seat: second.Membership, revision: g.world.Revision()}
 	before, _, _ := v.Lookup(2)
 	old := g.views[1]
 	play(b, lobby.Request{Op: lobby.Leave, Sequence: 2, Seat: second.Membership})
@@ -216,6 +214,9 @@ func TestStationaryPlayers(t *testing.T) {
 	play(b, q)
 	if after, _, _ := v.Lookup(2); after == before || g.views[1] == old {
 		t.Fatal("reused observation")
+	}
+	if waiting.Step(sample(g.views[1], g.seats[1], 1)) != waiting {
+		t.Fatal("new seat answered a query for the old one")
 	}
 }
 

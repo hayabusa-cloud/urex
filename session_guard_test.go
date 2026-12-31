@@ -11,7 +11,7 @@ import (
 	"errors"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/urex"
@@ -22,7 +22,7 @@ func guardedSession(mode string, protocol func(urex.Conn, *sess.Endpoint) kont.E
 	case "handler", "handler-expr":
 		opt := urex.WithSessionGuard(guard)
 		if mode == "handler-expr" {
-			opt = urex.WithSessionGuardExpr(cove.ReifyReq(guard))
+			opt = urex.WithSessionGuardExpr(expr.Atom(guard))
 		}
 		return urex.NewSessionHandler(nil, func(conn urex.Conn, peer *sess.Endpoint, _ *urex.Runtime) kont.Eff[struct{}] {
 			return protocol(conn, peer)
@@ -30,7 +30,7 @@ func guardedSession(mode string, protocol func(urex.Conn, *sess.Endpoint) kont.E
 	default:
 		opt := urex.WithSessionMwGuard(guard)
 		if mode == "middleware-expr" {
-			opt = urex.WithSessionMwGuardExpr(cove.ReifyReq(guard))
+			opt = urex.WithSessionMwGuardExpr(expr.Atom(guard))
 		}
 		return urex.SessionMiddleware(protocol, opt)(next)
 	}

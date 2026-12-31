@@ -4,7 +4,7 @@
 
 ## Context Plane
 
-The context `chi` consists of `ConnContext`, requirements (`ConnReqExpr`, `ConnRuleExpr`), `RuntimeWorld` snapshots and step indices. `Preorder[RuntimeWorld]` and `Relation[RuntimeWorld,A]` express how observations relate across worlds.
+The context `chi` consists of `ConnContext`, requirements (`ConnReqExpr`, `ConnRule`), `RuntimeWorld` snapshots and step indices. `world.Preorder[RuntimeWorld]` and `world.Relation[RuntimeWorld,A]` express how observations relate across worlds.
 
 ## Runner Plane
 

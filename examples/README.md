@@ -1,6 +1,6 @@
 # urex examples
 
-To try `urex` for the first time, start with the [TCP echo server](echo/README.md#run-the-server). Copy the complete program into your own Go module. You’ll use two terminals on one machine. Run the server in one and type into the client in the other.
+Start with the [TCP echo server](echo/README.md#run-the-server). Run it in one terminal and use the other as the client.
 
 | Try this in order | What to do | What to look for |
 |---|---|---|
@@ -8,22 +8,20 @@ To try `urex` for the first time, start with the [TCP echo server](echo/README.m
 | [Count lines](../docs/middleware/README.md#count-and-echo-lines) | Send `hello`, a blank line and `bye`. Stop the server with Ctrl+C. | The server prints `lines=3`. |
 | [Reply in uppercase](request-reply/README.md) | Send `hello` and `bye` on the same connection. | The client receives `HELLO` and `BYE` in order. |
 
-Each step keeps the same `main` function. Change the imports and the body of `serve` as shown in each guide.
-
-If you already have a checkout, try the [framed TCP peers](native-framed/README.md) directly from the repository root on [supported Linux](../README.md#installation). They exchange an empty message and a 16 KiB payload in each direction.
+Keep `main` and change only the imports and the body of `serve`.
 
 ## Run a server or drive a loop
 
 | Example | What you can try |
 |---|---|
-| [Framed TCP messages](native-framed/README.md) | Run both peers, observe message boundaries and see when one output record can be reused. |
+| [Framed TCP messages](native-framed/README.md) | Exchange an empty message and a 16 KiB payload in each direction. Check when you can reuse an output record. |
 | [A guarded TCP reply](guarded-runtime/README.md) | Send a two-byte request, half-close the connection and read the response. |
 | [TCP echo server](echo/README.md) | Run the complete program in your module. The separate `go run ./examples/echo` command shows how a deadline stops an idle runtime. |
 | [Manual polling](discard/README.md) | Start the runtime, poll once and stop it from your own loop. |
 
 ## Build a handler
 
-These examples show how to build a handler for `ListenAndServe`. The [echo program](echo/README.md#run-the-server) supplies the listener and shutdown logic.
+The [echo program](echo/README.md#run-the-server) supplies the listener and shutdown logic for these `ListenAndServe` handlers.
 
 | Example | What the handler does |
 |---|---|
@@ -32,9 +30,9 @@ These examples show how to build a handler for `ListenAndServe`. The [echo progr
 | [One exchange, then close](effect-protocol/README.md) | Express a receive, send and close in order. |
 | [Newline-delimited input](framed-stream/README.md) | Deliver complete lines even when reads divide a line. |
 | [Ordered middleware](middleware-chain/README.md) | Filter empty data events before another handler sees them. |
-| [Local session echo](session-workflow/README.md) | Exchange Go values with a [sess](https://code.hybscloud.com/sess) peer for a connection. |
+| [Wake a local session](session-workflow/README.md) | Wait for a repeated sensor reading or a message from a [sess](https://code.hybscloud.com/sess) peer. |
 
-The [guarded server](guarded-runtime/README.md#follow-one-reply) connects a local session to a TCP socket. Try the [sensor lookup](../README.md#run-the-lookup-service) to see how a reply can keep its original value while the server checks permission again on each send attempt.
+The [guarded server](guarded-runtime/README.md#follow-one-reply) connects a local session to a TCP socket. In the [sensor lookup](../README.md#run-the-lookup-service), each retry checks permission again and keeps the original reading.
 
 ## Admit a player to a room
 
@@ -45,13 +43,13 @@ A code or literal path can name an action on its own. When both name the same ac
 | [Share a move allowance](../dispatch/example_test.go) | In the second example, three moves produce `-3`, `3`, then `0`. Moving right by path uses up the same allowance as moving right by code. Moving left has its own allowance. |
 | [Recover a lost reply](match/README.md#retry-under-another-name) | A player switches from a code to a path on retry. The server checks permission again. If the request is still authorized, the lobby replays the original decision even after a seat opens up. |
 
-Run the movement examples and the room tests in memory.
+Run the movement and room tests in memory.
 
 ```sh
 GOWORK=off go test -v -timeout 120s -run '^(Example|ExampleRoutes_Action|TestSingleNameReplay|TestLostReply)$' ./dispatch ./examples/match
 ```
 
-Two players can stand still and become visible to each other when they join the same room. Follow the change from [room membership to a visible scene](../interest/examples/scene/README.md), then [compare the checkpoints](testdata/roomview/README.md) produced by direct calls and by [two TCP loops](lobbytcp/README.md).
+Two players can stand still and become visible to each other when they join the same room. Follow the change from [room membership to a visible scene](../interest/examples/scene/README.md), then [compare the checkpoints](roomview/README.md) produced by direct calls and by [two TCP loops](lobbytcp/README.md).
 
 ## Follow one operation through completion
 

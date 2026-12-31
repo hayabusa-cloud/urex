@@ -197,11 +197,16 @@ func TestStreamBackendReceiveAfterRefusal(t *testing.T) {
 	defer pair[0].Close()
 	defer pair[1].Close()
 
-	op := urex.ReceiveMultiShotOp{FD: pair[0].FD().Raw(), Buf: []byte{}}
-	if id, err := s.Subscribe(op); !id.IsZero() || !errors.Is(err, urex.ErrInvalidParam) {
-		t.Fatalf("subscribe with non-nil empty buffer = %v, %v", id, err)
-	}
-	op.Buf = nil
+	op := urex.ReceiveMultiShotOp{FD: pair[0].FD().Raw()}
+	func() {
+		ring := s.Ring()
+		for ext := ring.ExtSQE(); ext != nil; ext = ring.ExtSQE() {
+			defer ring.PutExtSQE(ext)
+		}
+		if id, err := s.Subscribe(op); !id.IsZero() || err != iox.ErrWouldBlock {
+			t.Fatalf("subscribe without a request slot = %v, %v", id, err)
+		}
+	}()
 	id, err := s.Subscribe(op)
 	if err != nil || id.IsZero() {
 		t.Fatalf("subscribe with buffer selection = %v, %v", id, err)

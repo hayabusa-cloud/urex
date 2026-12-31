@@ -24,7 +24,7 @@ func guardedHandler() urex.Handler {
 	return urex.Apply(
 		urex.DiscardHandler{},
 		urex.WithConnContext(contexts),
-		urex.GuardExprMiddleware(nil, contexts, alive),
+		urex.GuardMiddleware(nil, contexts, alive),
 	)
 }
 

@@ -11,34 +11,35 @@ Asynchronous network services and file I/O in Go on Linux.
 
 ## Overview
 
-Package `urex` is a Go library for building TCP and UDP services and performing asynchronous file I/O on Linux with `io_uring`.
+`urex` is an asynchronous I/O runtime for Go that uses the Linux `io_uring` interface for TCP, UDP and file operations.
 
-Imagine a server that receives one command per line. One client has sent half a command, another is waiting for a reply, and a third has just connected. A single goroutine can serve all three. It runs the `Runtime` event loop, which submits I/O to the kernel and calls your handlers as operations complete.
+`Runtime` serves many connections on one goroutine. Its event loop submits operations to the kernel and calls your handlers as results arrive.
 
-Start with an echo handler that sends back the bytes it receives. Add middleware to collect those bytes into lines, then give each connection a protocol that answers one command at a time. The event loop stays the same.
+With the default TCP API, you can handle events directly or describe a protocol as a sequence of reads and writes on one connection. [`EffHandler`](#from-a-callback-to-a-protocol) resumes the protocol as data arrives and writes complete. While the protocol waits, the loop serves other connections. You can [test the same protocol without a socket](#try-the-protocol-without-a-socket) by supplying the results yourself.
 
-A client can send a sensor key in pieces, and the reading can change while the server waits to reply. In the [lookup service](#run-the-lookup-service), the server uses [tempo](https://code.hybscloud.com/tempo) to recognize a complete request and looks up the reading once. If the write has to wait, [kont](https://code.hybscloud.com/kont) keeps the original reply pending. Before each attempt, [cove](https://code.hybscloud.com/cove) checks whether the client may still receive it.
+To manage the buffers you send over TCP, choose `ByteStream` or `Framed`. When `TrySend` accepts a record, the runtime takes ownership and returns a [receipt](#buffers-and-retries). The receipt reports the local write outcome and buffer release separately. During shutdown, a write can fail while the kernel is still using the buffer.
 
-For direct control over individual file or socket operations, use [`Backend`](#choosing-an-io-api).
+If you manage socket or file I/O directly, [`Backend`](#choosing-an-io-api) gives you a token for each accepted request so you can match it to its result.
 
-[TCP echo server](#a-tcp-echo-server) · [UDP packets](#tcp-messages-and-udp-packets) · [File reads](#reading-a-file) · [Examples by task](examples/README.md)
+[TCP echo server](#a-tcp-echo-server) · [Lookup service](#run-the-lookup-service) · [UDP packets](#tcp-messages-and-udp-packets) · [File reads](#reading-a-file) · [Examples by task](examples/README.md)
 
 ## Installation
 
 The examples require Go 1.27 or later and Linux 6.18 or later with `io_uring` enabled. Check the [platform requirements](#platform-support) for your architecture and locked memory limit.
 
-In an existing Go module, run `go get code.hybscloud.com/urex`. To follow the examples from scratch, open two terminals on the same machine. Use the first for the server and the second for the client. In the server terminal, create a module for your examples.
+Open two terminals on the same machine. In the server terminal, create the `echo` module.
 
 ```sh
 mkdir echo
 cd echo
+export GOWORK=off
 go mod init example.com/echo
 go get code.hybscloud.com/urex
 ```
 
 ## A TCP echo server
 
-An echo server sends back whatever you type. In the `echo` directory, save the [complete example](examples/echo/README.md#run-the-server) as `main.go`. Copy the whole file, including the imports. The two functions below show how it works.
+In `echo`, save the [complete example](examples/echo/README.md#run-the-server) as `main.go`. This excerpt shows how the echo server starts and stops.
 
 ```go
 func main() {
@@ -56,37 +57,37 @@ func serve(ctx context.Context) error {
 }
 ```
 
-`main` passes a context to `serve` so Ctrl+C can stop the server. With `NewEchoHandler(nil)`, `ListenAndServe` creates the runtime and connects it to the handler for you.
+`main` passes a context to `serve` so Ctrl+C can stop the server. In `serve`, `NewEchoHandler(nil)` creates the echo handler and `ListenAndServe` runs the event loop.
 
-**Server terminal** — Run the program from `echo`. It listens on port `9000` on your own machine (`127.0.0.1`) and waits silently for connections.
+In the **server terminal**, run the program from `echo`. It listens on `127.0.0.1` at port `9000` and waits silently for connections.
 
 ```sh
 go run .
 ```
 
-**Client terminal** — Use OpenBSD netcat (`nc`) as your TCP client. It sends what you type to the server and displays the reply.
+In the **client terminal**, connect with OpenBSD netcat (`nc`).
 
 ```sh
 nc 127.0.0.1 9000
 ```
 
-Type `hello` and press Enter. In a typical terminal you’ll see `hello` twice. The first line is what you typed and the second is the server’s reply.
+Type `hello` and press Enter. Most terminals show `hello` twice, first as input and then as the server’s reply.
 
-Leave this client connected. Open a third terminal, run the same `nc` command, type `world` and press Enter. Only the new client gets `world` back. Press Ctrl+C in the server terminal to close both connections. If `nc` is still waiting for input in either client terminal, press Ctrl+C there too.
+Leave the first client connected. In a third terminal, run the same `nc` command, type `world` and press Enter. Only the second client gets `world` back. Press Ctrl+C in the server terminal to close both connections. If either client is still waiting for input, press Ctrl+C there too.
 
 ### How the server handles a connection
 
 1. When a client connects, the runtime accepts the socket and calls `HandleAccept` with a `Conn` that identifies the connection.
-2. When bytes arrive, `HandleData` receives that same `Conn` and a slice of bytes. The echo handler passes both to `Runtime.Send` and returns so the loop can serve other clients.
+2. When data arrives, `HandleData` receives the same `Conn` and a byte slice valid only for the duration of the callback. The echo handler asks the runtime to send a copy back on that connection.
 3. Once the local write completes, the runtime calls `HandleWritten` with the connection and byte count. The client can keep sending data on that connection.
 
-The event loop runs one callback at a time. Keep each one brief so the loop can serve other clients. [Handler events](handler.go)
+Both clients share the event loop’s goroutine. Keep each [callback](handler.go) short and nonblocking so other clients can make progress.
 
 ## From bytes to messages
 
-Suppose you want to count the lines clients send. Counting calls to `HandleData` would count TCP reads. One read might contain just `"he"` and the next `"llo\n"`. Together they make one line. Here `\n` represents the newline you send by pressing Enter.
+TCP can split one line across reads. `HandleData` might receive `"he"` and then `"llo\n"`. To count lines, look for the newline (`\n`) sent by pressing Enter.
 
-Use *middleware* to collect the bytes into complete lines before they reach the handler. In `main.go`, add `"fmt"` to the imports. Keep `main` and the signature of `serve`. Replace only the code inside `serve` with the following.
+Add *middleware* to assemble complete lines before the handler sees them. In `main.go`, add `"fmt"` to the imports. Keep `main` and replace only the body of `serve`.
 
 ```go
 echo := urex.NewEchoHandler(nil)
@@ -102,9 +103,9 @@ fmt.Printf("lines=%d\n", lines)
 return err
 ```
 
-`splitLines` collects bytes until `LineBoundary` finds a newline. `urex.Apply` puts that step before the `ServeMux`, which calls the handlers in the order you registered them. For each complete line, the counter runs first and the echo handler sends the line back, newline included.
+`urex.Apply` places `splitLines` before the `ServeMux`. Each time `LineBoundary` finds a newline, the mux passes the complete line to the handlers in registration order. The counter runs first, then the echo handler sends the line back, newline included.
 
-Here is one way TCP might deliver `hello`, a blank line and `bye`. The second read finishes `hello`, delivers the blank line and leaves `"by"` for the next read.
+The second read completes `hello` and a blank line. The decoder saves `"by"` until the next read completes `bye`.
 
 | Bytes in this read | Lines delivered to the mux | Total count |
 |---|---|---|
@@ -112,11 +113,11 @@ Here is one way TCP might deliver `hello`, a blank line and `bye`. The second re
 | `"llo\n\nby"` | `"hello\n"` and `"\n"` | 2 |
 | `"e\n"` | `"bye\n"` | 3 |
 
-Run `go run .` again and reconnect with `nc 127.0.0.1 9000`. Type `hello` and press Enter. Press Enter again to send a blank line, then type `bye` and press Enter. After all three replies, press Ctrl+C in the server terminal to see `lines=3`. Press Ctrl+C in the client terminal if it’s still waiting. [Counting server](docs/middleware/README.md#count-and-echo-lines) · [Wire formats](docs/middleware/README.md#matching-the-wire-format)
+Restart with `go run .` and reconnect with `nc 127.0.0.1 9000`. Send `hello`, a blank line and `bye`. After all three replies, press Ctrl+C in the server terminal to see `lines=3`. [Counting server](docs/middleware/README.md#count-and-echo-lines) · [Wire formats](docs/middleware/README.md#matching-the-wire-format)
 
 ## From a callback to a protocol
 
-Now let each line be a request. The server should turn `hello` into `HELLO`, send the reply and wait for another line. That sequence is the *protocol*. Keep the same line decoder and change what happens to each line.
+With the line decoder in place, the handler can treat each line as a request. This *protocol* turns `hello` into `HELLO`, sends the reply and waits for the local write to finish before processing the next line.
 
 In `main.go`, remove `"fmt"` if you added it for the counter. Add `"bytes"` and [`"code.hybscloud.com/kont"`](https://code.hybscloud.com/kont) to the imports. Replace the body of `serve` again.
 
@@ -129,19 +130,19 @@ handler := urex.Apply(upper, splitLines)
 return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", handler)
 ```
 
-Restart the server with `go run .` and reconnect with `nc 127.0.0.1 9000`. Type `hello` and `bye`, pressing Enter after each. Keep the connection open to read `HELLO` and `BYE`. `bye` is just another request. When you’re done, press Ctrl+C in the server terminal and in the client terminal if it’s still waiting.
+Restart with `go run .` and reconnect with `nc 127.0.0.1 9000`. Send `hello` and `bye` on separate lines. The server replies `HELLO` and `BYE` and keeps the connection open. Press Ctrl+C to stop the server.
 
-`EffRequestReplyProtocol` receives a line, applies `bytes.ToUpper`, sends the result and waits for the next line. To change the service, supply your own function of type `func([]byte) []byte`. [Request/reply example](examples/request-reply/README.md)
+The function passed to `NewEffHandler` runs once per accepted connection. It returns a [`kont.Eff`](https://code.hybscloud.com/kont) describing the protocol for `conn`.
 
-`NewEffHandler` calls the function once per connection. `conn` identifies the client. The function returns a [`kont.Eff`](https://code.hybscloud.com/kont) describing what to do next. While one connection waits for I/O, the loop can serve another.
+`EffRequestReplyProtocol` calls `bytes.ToUpper` once per line. To customize the reply, pass your own `func([]byte) []byte`. Return a nonempty reply to continue or `nil` to close the connection. [Request/reply example](examples/request-reply/README.md)
 
-Both lines can arrive in a single read as `"hello\nbye\n"`. If the second line arrives while the protocol is waiting for the local write of `"HELLO\n"` to finish, `EffHandler` queues a copy of that line. When `HandleWritten` resumes the protocol, its next receive can use the queued line immediately. [Queued input](effhandler_internal_test.go)
+Both lines can arrive in one read as `"hello\nbye\n"`. While the protocol waits for the local write of `"HELLO\n"` to finish, `EffHandler` queues a copy of the second line. When `HandleWritten` resumes the protocol, the next receive can use that copy immediately. [Queued input](effhandler_internal_test.go)
 
 ### Try the protocol without a socket
 
-You can play the part of the runtime in a test. Give the protocol `"hello\n"`, inspect the reply it wants to send, then tell it that all six bytes were written. The last byte is the newline. Use `1` as a stand-in for the connection ID.
+For connection `1`, supply `"hello\n"` as the read result and inspect the proposed reply. Then report that all six bytes, including the newline, were written.
 
-[`kont.Reify`](https://code.hybscloud.com/kont) turns the protocol into an expression you can run one operation at a time. [`kont.StepExpr`](https://code.hybscloud.com/kont) runs up to the first receive. The result `recv` is a *suspension*. It holds the operation that is waiting and the code that will run when you supply its result.
+[`kont.Reify`](https://code.hybscloud.com/kont) turns the protocol into an expression you can run one operation at a time. [`kont.StepExpr`](https://code.hybscloud.com/kont) runs it up to the first receive. The result, `recv`, is a *suspension*. It holds the pending operation and the code that will run when you supply the result.
 
 Create `protocol_test.go` next to `main.go`. Use `package main` and import `"bytes"`, `"fmt"`, [`"code.hybscloud.com/kont"`](https://code.hybscloud.com/kont) and `"code.hybscloud.com/urex"`. Put the following code inside `func Example()`.
 
@@ -163,31 +164,31 @@ next.Discard()
 
 Run `go test -run '^Example$' .` in `echo`. Go compares the two printed lines with the `// Output:` comment. On success, the test reports `ok`.
 
-The first `Resume` supplies the bytes a client would send. `send.Op()` lets you inspect the proposed write. The second `Resume` supplies a byte count. The program prints the type of the next operation so you can check that the server is ready to receive again.
+Each call to `Resume` supplies one result and takes the protocol to its next operation. Inspect the proposed write with `send.Op()`, then check the type of the operation that follows the write.
 
 | Call | What the protocol does next | Expected output |
 |---|---|---|
 | `recv.Resume([]byte("hello\n"))` | Prepares the uppercase reply. | `"HELLO\n"` |
 | `send.Resume(len(reply))` | Waits for the next line. | `urex.RecvDataOp` |
 
-Each suspension can be resumed once. Here each call to `Resume` returns a new suspension. The test stops after one reply, so `next.Discard()` releases the unused receive. [Protocol tests](protocol_test.go)
+A suspension can be resumed only once. Each `Resume` in this test returns a new suspension. The test stops after one reply, so `next.Discard()` releases the unused receive. [Protocol tests](protocol_test.go)
 
 ### One exchange per connection
 
-To close after a single reply, tell the protocol what to do after the write. This version echoes the first chunk of bytes it reads, which may be only part of a line.
+This protocol echoes the first chunk it reads and closes the connection when the write completes. Without a line decoder, that chunk may be only part of a line.
 
 Keep [`"code.hybscloud.com/kont"`](https://code.hybscloud.com/kont) in `main.go` and remove `"bytes"` if you added it for the uppercase example. Replace the body of `serve` with this code.
 
 ```go
 echo := urex.NewEffHandler(nil, func(conn urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-	return urex.RecvBind(conn, nil, func(data []byte) kont.Eff[struct{}] {
+	return urex.RecvBind(conn, func(data []byte) kont.Eff[struct{}] {
 		return urex.SendThen(conn, data, urex.PerformClose(conn))
 	})
 })
 return urex.ListenAndServe(ctx, "tcp4", "127.0.0.1:9000", echo)
 ```
 
-`RecvBind` supplies the bytes to the function. `SendThen` waits for the local write to complete before running `PerformClose`.
+`RecvBind` passes the first chunk to the function. `SendThen` waits for the local write to finish before running `PerformClose`.
 
 Restart the server with `go run .`. In the client terminal, use OpenBSD netcat to send one byte.
 
@@ -195,65 +196,23 @@ Restart the server with `go run .`. In the client terminal, use OpenBSD netcat t
 printf 'x' | nc 127.0.0.1 9000 | wc -c
 ```
 
-`printf` sends a single byte, `x`, without a newline. The server echoes it and closes the connection. When the reply ends, `wc -c` prints the number of bytes it received, `1`. Run the command again to see that the server still accepts new connections. [Echo one chunk, then close](examples/effect-protocol/README.md)
+`printf` sends `x` without a newline. The server echoes the byte and closes the connection, so `wc -c` prints `1`. Repeat the command to open a new connection. [Echo one chunk, then close](examples/effect-protocol/README.md)
 
-You can use the same approach to describe both sides of an exchange. [Client and server](examples/client-dual/README.md) · [Local sessions](examples/session-workflow/README.md)
-
-<a name="design-principles"></a>
-
-## Choosing an I/O API
-
-The examples so far let `ListenAndServe` run the event loop. Underneath, `urex` follows the [Proactor pattern](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf). You submit an operation and handle its result later. That result is called a *completion*. Choose how you want to receive it.
-
-| API | How your application uses it |
-|---|---|
-| [`Runtime`](agents/surfaces/runtime.md) | Handle connections, packets and timers in callbacks. The runtime manages the sockets it accepts. |
-| [`Backend`](agents/surfaces/backend.md) | Submit individual operations, such as reading a file, and match each completion to its request by token. |
-| [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a [`takt.Loop`](https://code.hybscloud.com/takt) resume a suspended computation when its I/O completes. [Example runner](examples/runner/README.md) |
-| [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once to receive a series of events, such as successive connections on a listener. |
-
-### Running your own loop
-
-Create a runtime with `NewRuntime`, add a listener with `Listen` and call `Run` to drive the loop. For a TCP client, `Connect` starts the connection and you can use `HandleConnect` to send the first request. With the default TCP handler API, `RegisterTimer` can trigger `HandleTicked` periodically to report a request count.
-
-If your application already has an event loop, call `Start` once and `Poll` on each turn. When an idle `Poll` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), do other work or wait before polling again. Call `Shutdown` on the same goroutine when you finish. [Manual polling](examples/discard/README.md) · [Connection policies](docs/policy.md)
-
-### TCP messages and UDP packets
-
-For binary messages over TCP, `Framed` prefixes each payload with its length in the `framer.BinaryStream` format. The receiver can tell where one message ends and the next begins. If your protocol defines its own encoding, `ByteStream` lets you work with the bytes directly. Both let the server reply after the client finishes writing. [Framed peers](examples/native-framed/README.md) · [Byte streams](docs/transports.md#raw-streams)
-
-A sensor can send one reading per UDP packet. The server receives each datagram separately, along with the sender’s address. In `DatagramOptions.OnPacket`, the callback argument `view` is a `PacketView`. Use `view.Bytes()` to read the payload and `view.Info().Peer` to identify the sender. To keep the packet after the callback, call `Retain` and release the resulting loan with `Return` when you finish.
-
-Create the packet handler with `NewDatagrams`, install its `Middleware()` before constructing the runtime, then pass a bound UDP socket to `BindFD`. On success, the runtime manages the socket. [UDP setup](docs/transports.md#addressed-datagrams) · [Packet exchange](examples/README.md#observe-packet-boundaries)
-
-### Reading a file
-
-Suppose you are scanning a file and occasionally need to look ahead. With `Backend`, you can read at a specific offset without moving the file position used by the scan.
-
-Start at the beginning of a file containing `abcdefghijklmnop`. Submit one `ReadOp` at a time with a four-byte buffer. An `Offset` of `-1` reads from the current position and advances it. Other valid offsets count bytes from zero at the start of the file. In the third read, look ahead to `m` at offset `12`. The next ordinary read still starts at `i`.
-
-| `Offset` | Bytes read | Next position for the scan |
-|---|---|---|
-| `-1` | `abcd` | 4 |
-| `-1` | `efgh` | 8 |
-| `12` | `mnop` | 8 |
-| `-1` | `ijkl` | 12 |
-
-Keep the token returned by a successful `Backend.Submit`. Pass a nonempty slice to `Backend.Poll(completions)`. An idle poll returns `(0, nil)`. For `(n, nil)`, look for the matching `Completion.Token` in `completions[:n]`.
-
-Keep the file open and leave the buffer untouched until the read completes. Check the completion’s `Err` before using `Value.Res` as the number of bytes read. [File examples](operation_test.go) · [Resource lifetimes](agents/INDEX.md)
+For examples that describe both sides of an exchange, see [Client and server](examples/client-dual/README.md) and [Local sessions](examples/session-workflow/README.md).
 
 ## A reply after input EOF
 
-The line server uses a newline to mark the end of each request. The [guarded TCP server](examples/guarded-runtime/README.md#follow-one-reply) expects exactly two bytes followed by the end of input (EOF). The client sends the bytes `07 35` (shown in hexadecimal), closes only its write side and keeps reading. `ByteStream` reports the bytes and EOF separately, so the server can check the length before it flips the bits of the second byte and replies with `07 ca`.
+The [guarded TCP server](examples/guarded-runtime/README.md#follow-one-reply) expects exactly two bytes followed by the end of input (EOF). The client sends `07 35` (hexadecimal), closes its write side and keeps reading.
 
-Now use those same two bytes to identify a sensor. For the key `07 35`, we want the server to return a reading of 42. We also need to tell a reading of zero from an unknown sensor. The reply uses one byte for the status and one for the reading.
+`ByteStream` reports data and EOF separately. Once EOF confirms the length, the server flips the bits of the second byte and replies with `07 ca`.
+
+Now use those two bytes as a sensor key. For `07 35`, the lookup returns a reading of 42. The server puts a status byte before the reading so the client can distinguish a value of zero from an unknown key.
 
 ### Run the lookup service
 
-1. Inside `echo`, create a folder called `lookup`. Copy the guarded server’s [`main.go`](examples/guarded-runtime/main.go) and [`reply.go`](examples/guarded-runtime/reply.go) into it. Leave the echo server’s own `main.go` in place.
+1. In `echo`, create a `lookup` directory and copy the guarded server’s [`main.go`](examples/guarded-runtime/main.go) and [`reply.go`](examples/guarded-runtime/reply.go) into it.
 2. In `lookup/reply.go`, find `prepareReply`. Replace the entire assignment from `worker :=` through the anonymous function’s closing `})` with [`worker := sess.ExprRecvBind(lookup)`](https://code.hybscloud.com/sess).
-3. Append the following code at the end of `lookup/reply.go`, outside the existing functions. The map holds two readings. When `ok` is true, the first reply byte becomes zero and the second carries the value.
+3. Append this code to `lookup/reply.go`. When `ok` is true, the reply contains a zero status byte followed by the reading.
 
 ```go
 var readings = map[[2]byte]byte{
@@ -270,21 +229,21 @@ func lookup(key [2]byte) kont.Expr[struct{}] {
 }
 ```
 
-Stop the previous server with Ctrl+C. From `echo`, launch the lookup service in the server terminal.
+Stop the previous server with Ctrl+C. In the server terminal, start the lookup service from `echo`. Send the query within one minute of startup.
 
 ```sh
 go run ./lookup -listen 127.0.0.1:9000
 ```
 
-Run this command in the client terminal. `printf` reads the octal escapes `\007` and `\065` and sends two bytes, `07 35` in hexadecimal. OpenBSD netcat’s `-N` closes the write side so the server knows the key is complete. `od` displays the reply in hexadecimal. [OpenBSD netcat manual](https://man.openbsd.org/nc#N)
+In the client terminal, send the key with `printf`. The octal escapes `\007` and `\065` produce the bytes `07 35` in hexadecimal. OpenBSD netcat’s `-N` closes the write side when input ends, and `od` displays the reply in hexadecimal. [OpenBSD netcat manual](https://man.openbsd.org/nc#N)
 
 ```sh
 printf '\007\065' | nc -N 127.0.0.1 9000 | od -An -tx1
 ```
 
-You should see `00 2a`. The first byte, `00`, means the key exists. The second, `2a`, is 42 in hexadecimal.
+In the reply `00 2a`, `00` means the key exists and `2a` is the hexadecimal encoding of 42.
 
-The server exits after one query. For each row below, start it again and change only the second octal escape (`\065`) in the client command. Each run uses a new connection.
+The server exits after one query. To try another key, restart it and change the second octal escape (`\065`) in the client command.
 
 | Second escape | Key | Reply | Meaning |
 |---|---|---|---|
@@ -294,11 +253,13 @@ The server exits after one query. For each row below, start it again and change 
 
 ### How a reading reaches the client
 
-You’ve made all the changes the service needs. The next three snippets trace `07 35` through the code you already have, from the first byte to the reply `00 2a`.
+These excerpts trace the key `07 35` to the reply `00 2a`. No further edits are needed.
 
 #### Recognize the complete key
 
-A read can end after the first byte. Even after two bytes, the server needs to know whether a third will follow. `OnData` reports incoming bytes and `OnEnd` reports the end of input. In [`reply.go`](examples/guarded-runtime/reply.go), [`tempo.Both`](https://code.hybscloud.com/tempo) passes each event to two observers. One remembers the key and the other remembers whether the client has finished writing. You can replay a request in two pieces like this.
+`OnData` can deliver the key in pieces. Even after two bytes, a third might follow. Only `OnEnd` confirms the final length.
+
+In [`reply.go`](examples/guarded-runtime/reply.go), [`tempo.Both`](https://code.hybscloud.com/tempo) passes each event to two observers. One tracks the key and its length. The other tracks whether input has ended. Here the two bytes arrive in separate reads.
 
 ```go
 h := tempo.Both(requestPrefix{}, inputEnded(false))
@@ -307,7 +268,7 @@ h = observeBytes(h, []byte{0x35})
 h = h.Step(inputEvent{end: true})
 ```
 
-Each `Step` returns the next state. `h.Observe()` gives you both observations together. `input.Left` in the next example holds the key and its length. `input.Right` tells you whether input has ended.
+`Step` returns the next state. In the result of `h.Observe()`, `input.Left` holds the key and its length, and `input.Right` indicates EOF.
 
 | Event | Key so far | Input ended | Next action |
 |---|---|---|---|
@@ -315,11 +276,11 @@ Each `Step` returns the next state. `h.Observe()` gives you both observations to
 | Second read | `07 35` | No | Wait for EOF to confirm the length. |
 | Input EOF | `07 35` | Yes | Look up the reading. |
 
-Reading `07 35` in a single callback gives the same observation as reading the bytes separately. The server keeps only the key, its length and the EOF flag. The runtime can release each input chunk as soon as `OnData` returns.
+The server reaches the same state whether `07 35` arrives in one read or two. It keeps only the key, its length and the EOF flag, so the runtime can release each input chunk as soon as `OnData` returns.
 
 #### Prepare the reply once
 
-Inside `wireReply.prepareReply`, `front` and `worker` are two parts of the same Go program. They use [sess](https://code.hybscloud.com/sess) to exchange values locally. `front` sends the key and waits for a reply. `worker` receives the key, calls `lookup` and sends the result back.
+`wireReply.prepareReply` uses [sess](https://code.hybscloud.com/sess) to connect two local roles. `front` sends the key to `worker`, which calls `lookup` and sends the result back.
 
 ```go
 input := h.Observe()
@@ -333,36 +294,36 @@ _, pending := takt.Step(kont.ExprPerform(r))
 return pending
 ```
 
-[`sess.RunExpr`](https://code.hybscloud.com/sess) runs that exchange and stores `00 2a` in `r.body`. The client is still waiting. [`kont.ExprPerform(r)`](https://code.hybscloud.com/kont) describes the write to the socket, and [`takt.Step`](https://code.hybscloud.com/takt) pauses just before it. The server saves that step as `pending`.
+[`sess.RunExpr`](https://code.hybscloud.com/sess) runs the local exchange and stores `00 2a` in `r.body`. The next step is to send that reply to the client. [`kont.ExprPerform(r)`](https://code.hybscloud.com/kont) describes the socket write and [`takt.Step`](https://code.hybscloud.com/takt) suspends the computation just before the write. The server saves the suspension as `pending`.
 
-In the uppercase example, you resumed the send with a byte count. Here the pending write has type [`*kont.Suspension[*urex.Receipt]`](https://code.hybscloud.com/kont). It resumes with a receipt when the runtime accepts the reply.
+In the uppercase example, the send resumed with a byte count after the local write completed. Here the suspension has type [`*kont.Suspension[*urex.Receipt]`](https://code.hybscloud.com/kont). It resumes with a receipt as soon as the runtime accepts the reply. The receipt tracks the write from then on.
 
 #### Check permission on each attempt
 
-The reading is fixed, but the client’s permission can change. Each time the [event loop](examples/guarded-runtime/main.go) calls `replyWriter.offer`, `policy.Local` reads the current permission. If the client still has access, [`cove.CheckSuspensionExpr`](https://code.hybscloud.com/cove) pairs that permission with the pending write in `view`. The writer immediately passes `view` to [`takt.AdvanceSuspension`](https://code.hybscloud.com/takt) on the same goroutine.
+The reply is ready, but the client’s permission can still change. Each time the [event loop](examples/guarded-runtime/main.go) calls `replyWriter.offer`, `policy.Local` reads the current permission. [`step.Observe`](https://pkg.go.dev/code.hybscloud.com/cove/step#Observe) pairs it with the pending write in a fresh `view`. If `view.PendingIf` confirms access, the writer immediately passes `view` to [`takt.AdvanceSuspension`](https://code.hybscloud.com/takt) on the same goroutine.
 
 ```go
 grant, live := policy.Local(w.endpoint)
 if !live {
 	return nil, pending, urex.ErrClosed
 }
-view, allowed := cove.CheckSuspensionExpr(*grant, pending, cove.ExprAtom(func(g bool) bool { return g }))
-if !allowed {
+view := step.Observe(*grant, pending)
+if !view.PendingIf(func(g bool) bool { return g }) {
 	return nil, pending, nil
 }
 receipt, next, err := takt.AdvanceSuspension(w, view)
 return receipt, next.Suspension, err
 ```
 
-The writer calls `ByteStream.Borrow`, copies the reply into the buffer, seals it with `Commit` and passes the record to `TrySend`. On acceptance, [takt](https://code.hybscloud.com/takt) resumes the computation with the receipt. The server calls `receipt.Observe()` as it polls to track the outcome and byte count.
+The writer calls `ByteStream.Borrow`, copies the reply into the buffer, seals it with `Commit` and offers the record to `TrySend`. On acceptance, [takt](https://code.hybscloud.com/takt) resumes the computation with the receipt. As the server polls, it calls `receipt.Observe()` to track the outcome and byte count.
 
-If the only output buffer is busy, `Borrow` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox). The server keeps `pending` and checks permission again on the next attempt. If the check succeeds, it gets a fresh `view` of the same write without repeating the lookup.
+In the example above, the server has permission to send and its only output buffer is free. The [guarded server tests](examples/guarded-runtime/reply_test.go) also cover a busy buffer. In that case, `Borrow` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) and the server keeps `pending`. On retry, it builds a fresh `view` and checks permission again without repeating the lookup.
 
-Suppose the reading rises from 42 to 43 during the wait. With permission, the client receives `00 2a`, the original value of 42. If permission was revoked before the retry, the server discards the pending write and the client sees EOF without a reply. [Permission changes and retries](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait)
+The example uses fixed readings. With a live sensor, the reading might rise from 42 to 43 during the wait. A successful retry still sends `00 2a`, the original reading of 42. If permission was revoked before the retry, the server discards the pending write and the client sees EOF without a reply. [Permission changes and retries](examples/guarded-runtime/README.md#what-happens-when-the-write-has-to-wait)
 
 ### Check the same write twice
 
-You can try both permission decisions without starting the server. Create `lookup/lookup_test.go` alongside `reply.go`. Use `package main` and import `"fmt"`, [`"code.hybscloud.com/tempo"`](https://code.hybscloud.com/tempo) and [`"code.hybscloud.com/cove"`](https://code.hybscloud.com/cove). Put this code inside `func Example()`.
+You can try both permission decisions without starting the server. Create `lookup/lookup_test.go` alongside `reply.go`. Use `package main` and import `"fmt"`, [`"code.hybscloud.com/tempo"`](https://code.hybscloud.com/tempo) and [`"code.hybscloud.com/cove/step"`](https://pkg.go.dev/code.hybscloud.com/cove/step). Put this code inside `func Example()`.
 
 ```go
 h := tempo.Both(requestPrefix{}, inputEnded(false))
@@ -373,9 +334,9 @@ var r wireReply
 pending := r.prepareReply(h)
 defer pending.Discard()
 
-allow := cove.ExprAtom(func(grant bool) bool { return grant })
+allow := func(grant bool) bool { return grant }
 for _, grant := range []bool{true, false} {
-	_, ok := cove.CheckSuspensionExpr(grant, pending, allow)
+	ok := step.Observe(grant, pending).PendingIf(allow)
 	fmt.Printf("% x %t\n", r.body, ok)
 }
 // Output:
@@ -383,15 +344,38 @@ for _, grant := range []bool{true, false} {
 // 00 2a false
 ```
 
-From `echo`, run `go test -run '^Example$' ./lookup`. The first check allows the write and the second denies it. Both see `00 2a`. Checking permission leaves the write pending, so the example can check twice and discard it once. In the server, a successful `TrySend` hands the record to the runtime. A later permission change cannot recall that write.
+From `echo`, run `go test -run '^Example$' ./lookup`. Both checks see `00 2a`. The first allows the write and the second denies it. Checking permission leaves the write pending, so the test can check twice and discard once.
+
+Once `TrySend` succeeds, a later permission change cannot recall the write. The server keeps polling until it can return the receipt, even if the one-minute deadline expires.
+
+## Buffers and retries
+
+In the echo server, the input slice is valid only during `HandleData`. `Runtime.Send` copies the bytes it accepts, so you can reuse the send buffer as soon as the call returns.
+
+`HandleWritten` reports how many bytes were written locally. If you need to know when the peer has processed a message, have it send an acknowledgment.
+
+Both `Runtime.Send` and `ByteStream.Borrow` can return `ErrWouldBlock` from [iox](https://code.hybscloud.com/iox). Who retries depends on whether the runtime has already accepted the bytes.
+
+| Call | Result | What to do next |
+|---|---|---|
+| `Runtime.Send` | `nil` | The runtime queued the write or submitted it to the kernel. Track completion in `HandleWritten`. |
+| `Runtime.Send` | [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) | The runtime accepted the bytes. Let `Poll` retry submission while the connection stays open. Resending can duplicate the write. |
+| `Runtime.Send` | `ErrSendQueueFull` | The runtime refused the write before copying. If the data fits within `MaxPendingSendBytes`, retry after `HandleWritten` on this connection and check the result. Split larger payloads only if the protocol allows it. |
+| `ByteStream.Borrow` | [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) | You have no draft yet. Keep the data and retry the borrow when capacity is available. |
+
+If the echo server’s send queue fills up, the built-in handler calls `HandleError` with `ErrSendQueueFull` before `HandleData` returns. The example leaves `HandleError` empty, so the chunk is silently dropped. To retry in your own handler, save a bounded copy before returning.
+
+The lookup service uses `ByteStream`. With either `ByteStream` or `Framed`, `Runtime.Send` returns `ErrFramedOnly`. Call `Borrow` for a writable buffer, fill it and call `Commit` to seal a `Record`. Pass the record to `TrySend`. If the call fails, you still own the record. Retry it when appropriate or release it with `Record.Return`.
+
+On success, `TrySend` transfers the record to the runtime and returns a `Receipt`. Call `Observe` as you poll. Once `Done` is true, `Err` is final. The payload byte count (`Written`) can still increase until `Released` confirms that the runtime has finished using the buffer. When both flags are true, check the result and call `Receipt.Return` once to free the record slot, even if the write failed. [Send receipts](docs/native.md#output) · [Retry a write](agents/skills/retry-a-write.md)
 
 ## Assigning players to rooms
 
-The [room service](examples/match/README.md) shows how to build an application on these APIs. A player asks for a seat in a pool of rooms. [`dispatch`](dispatch/example_test.go) maps a request code or path to an action. [`lobby`](lobby) chooses a room and records the assignment.
+A local write can succeed even if the client never receives the reply. In the [room service](examples/match/README.md), [`dispatch`](dispatch/example_test.go) maps a request code or path to an action. [`lobby`](lobby) tries to seat the player and saves the decision, including refusals. If a player repeats the last request on the same live session and the retry passes authorization, the server returns the original decision.
 
-Use [`lobby.NewWithPolicy`](lobby/example_test.go) to choose how to fill rooms. For example, you can favor the least occupied open room.
+Use [`lobby.NewWithPolicy`](lobby/example_test.go) to favor the least occupied open room or choose another placement policy.
 
-Joining a room can change which players see one another, even when nobody moves. [`interest`](interest/examples/scene/README.md) computes the view for each player. [Follow a request through two TCP loops](examples/lobbytcp/README.md) · [Compare the players’ views](examples/testdata/roomview/README.md)
+Joining a room can change which players see one another, even when nobody moves. [`interest`](interest/examples/scene/README.md) computes the view for each player. [Follow a request through two TCP loops](examples/lobbytcp/README.md) · [Compare the players’ views](examples/roomview/README.md)
 
 ### An invitation policy
 
@@ -409,28 +393,51 @@ Player 8 never takes a seat, so the count is still one when player 9 asks to joi
 
 ### Retrying a request after a lost reply
 
-Suppose request 1 uses code `0x2101` and the server returns `PoolFull`. The reply gets lost and a seat opens up. The client can retry request 1 under the equivalent path `/match/fill`. If the player is still authorized, the same session gets the original `PoolFull` decision. A new request with sequence 2 can take the seat. [Request identity](examples/match/README.md#retry-under-another-name)
+Suppose a player requests a seat with sequence 1 and code `0x2101`. The server returns `PoolFull`, but the reply gets lost. A seat then opens up. The client retries its last request on the same live session, using the equivalent path `/match/fill`. If the player is still authorized, the server returns the original `PoolFull` decision. A new request with sequence 2 can take the seat. [Request identity](examples/match/README.md#retry-under-another-name)
 
-## Buffers and retries
+<a name="design-principles"></a>
 
-The input slice passed to `HandleData` is valid for the duration of the callback. For nonempty TCP writes, `Runtime.Send` copies the bytes it accepts, so you can reuse your own send buffer as soon as the call returns.
+## Choosing an I/O API
 
-Use `HandleWritten` to count the bytes written locally. If you need confirmation from the peer, have it acknowledge each message after processing it.
+The echo server uses `ListenAndServe` to drive the `Runtime` loop. The lookup service calls `Poll` directly. Both follow the [Proactor pattern](https://www.dre.vanderbilt.edu/~schmidt/PDF/Proactor.pdf). You submit an operation and later handle its result, called a *completion*.
 
-The `ErrWouldBlock` signal from [iox](https://code.hybscloud.com/iox) means that an operation has to wait. To decide who should retry, check whether the call already accepted the bytes.
+| API | How your application uses it |
+|---|---|
+| [`Runtime`](agents/surfaces/runtime.md) | Handle connections, packets and timers in callbacks. The runtime manages the sockets it accepts. |
+| [`Backend`](agents/surfaces/backend.md) | Submit individual operations, such as reading a file, and match each completion to its request by token. |
+| [`LoopBackend`](agents/surfaces/loop-backend.md) | Let a [`takt.Loop`](https://code.hybscloud.com/takt) resume a suspended computation when its I/O completes. [Example runner](examples/runner/README.md) |
+| [`StreamBackend`](agents/surfaces/stream.md) | Subscribe once to receive a series of events, such as successive connections on a listener. |
 
-| Call | Result | What to do next |
+### Running your own loop
+
+To configure the loop yourself, create a runtime with `NewRuntime`, add a listener with `Listen` and call `Run`. For a TCP client, start the connection with `Connect` and send the first request from `HandleConnect`. With the default TCP handler API, use `RegisterTimer` to trigger `HandleTicked` periodically, for example to report a request count.
+
+To integrate with an existing loop, call `Start` once and `Poll` on each turn. When an idle `Poll` returns [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox), do other work or wait before polling again. Call `Shutdown` on the same goroutine when you finish. If it returns `ErrDrainTimeout`, retry `Shutdown` on that goroutine. [Manual polling](examples/discard/README.md) · [Connection policies](docs/policy.md)
+
+### TCP messages and UDP packets
+
+The lookup service uses `ByteStream` because its protocol defines the wire format. For length-prefixed messages, use `Framed`. It prefixes each payload with its length in the `framer.BinaryStream` format so the receiver can identify message boundaries. Both APIs let the server reply after the client finishes writing. [Framed peers](examples/native-framed/README.md) · [Byte streams](docs/transports.md#raw-streams)
+
+UDP preserves datagram boundaries, so a sensor can send one reading per datagram. In `DatagramOptions.OnPacket`, the argument `view` is a borrowed `PacketView`. Check `view.Info().Truncated` before treating `view.Bytes()` as a complete reading. `view.Info().Peer` gives the sender’s address. To keep the packet, call `Retain` during the callback and release the resulting loan with `Return` when you finish.
+
+Create the packet handler with `NewDatagrams` and install its `Middleware()` before constructing the runtime. Then pass the file descriptor of a bound UDP socket to `BindFD`. The runtime takes ownership on success. If the call fails, you still own the descriptor. [UDP setup](docs/transports.md#addressed-datagrams) · [Packet exchange](examples/README.md#observe-packet-boundaries)
+
+### Reading a file
+
+For a file read, you can submit the operation directly with `Backend`. Suppose you’re scanning a file and occasionally need to look ahead. Reading at an explicit offset leaves the scan position unchanged.
+
+Start at the beginning of a file containing `abcdefghijklmnop`. Submit one `ReadOp` at a time with a four-byte buffer. An `Offset` of `-1` reads from the current position and advances it. Other valid offsets count bytes from zero at the start of the file. In the third read, look ahead to `m` at offset `12`. The next ordinary read still starts at `i`.
+
+| `Offset` | Bytes read | Next position for the scan |
 |---|---|---|
-| `Runtime.Send` | `nil` | The runtime queued the write or submitted it to the kernel. Track completion in `HandleWritten`. |
-| `Runtime.Send` | [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) | The runtime accepted the bytes. Let `Poll` retry submission while the connection stays open. Resending can duplicate the write. |
-| `Runtime.Send` | `ErrSendQueueFull` | The runtime refused the write before copying. If the data fits within `MaxPendingSendBytes`, retry after `HandleWritten` on this connection and check the result. Split larger payloads. |
-| `ByteStream.Borrow` | [`iox.ErrWouldBlock`](https://code.hybscloud.com/iox) | You have no draft yet. Keep the data and retry the borrow when capacity is available. |
+| `-1` | `abcd` | 4 |
+| `-1` | `efgh` | 8 |
+| `12` | `mnop` | 8 |
+| `-1` | `ijkl` | 12 |
 
-The built-in echo handler reports `ErrSendQueueFull` to `HandleError` and drops that chunk. To retry in your own handler, save a bounded copy before returning from `HandleData`.
+Keep the token returned by a successful `Backend.Submit`. Pass a nonempty slice to `Backend.Poll(completions)`. An idle poll returns `(0, nil)`. For `(n, nil)`, match every `Completion.Token` in `completions[:n]` to its request before submitting more work. A new operation can reuse any token in that batch.
 
-`ByteStream` and `Framed` use records for output. Call `Borrow` for a writable buffer, fill it and call `Commit` to seal a `Record`. If `TrySend` fails, you still own the record. Retry it when appropriate or release it with `Record.Return`.
-
-When `TrySend` succeeds, the runtime takes ownership of the record and returns a `Receipt`. Call `Observe` as you poll. Once both `Done` and `Released` are true, check the final result (`Err`) and payload byte count (`Written`). Call `Receipt.Return` even if the write failed. [Send receipts](docs/native.md#output) · [Retry a write](agents/skills/retry-a-write.md)
+Keep the file open and leave the buffer untouched until the read completes. Check the completion’s `Err` before using `Value.Res` as the number of bytes read. [File examples](operation_test.go) · [Resource lifetimes](agents/INDEX.md)
 
 ## Platform support
 

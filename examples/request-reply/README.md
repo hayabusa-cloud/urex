@@ -1,6 +1,6 @@
 # Reply to each line in uppercase
 
-Send `hello` and `bye` on separate lines over one TCP connection. The server replies with `HELLO` and `BYE` in order, even if both requests arrive in the same read. The middleware finds the lines and the protocol handles one exchange at a time.
+Send `hello` and `bye` on separate lines over one TCP connection. The server replies `HELLO` and `BYE` in order, even if both lines arrive in one read.
 
 Start with the [TCP echo program](../echo/README.md#run-the-server). In `main.go`, add `"bytes"` and [`"code.hybscloud.com/kont"`](https://code.hybscloud.com/kont) to the imports. Remove `"fmt"` if you added it for the line counter. Keep `main` and replace the body of `serve`.
 
@@ -21,7 +21,7 @@ Start the server with `go run .` and connect with `nc 127.0.0.1 9000` in another
 | Just press Enter | A blank line |
 | `bye` | `BYE` |
 
-`bye` is an ordinary request. You can keep sending lines. Press Ctrl+C in each terminal when you finish. To change the reply, replace `bytes.ToUpper` with a function that returns a nonempty byte slice to send or `nil` to close the connection.
+The connection stays open after `bye`. Press Ctrl+C in each terminal to finish. To customize replies, replace `bytes.ToUpper` with a function that returns a nonempty byte slice or `nil` to close the connection.
 
 `splitLines` collects bytes until it finds a newline, including that newline in the request. `EffRequestReplyProtocol` receives one line, sends its uppercase form and waits for the local write to finish before asking for another line.
 

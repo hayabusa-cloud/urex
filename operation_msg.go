@@ -24,8 +24,17 @@ type ReceiveMsgOp struct {
 	Msg *uring.Msghdr
 }
 
+// RecvMsg reads the descriptor through iofd.PollFd. Borrow an aligned
+// *iofd.FD after the completion metadata to avoid boxing the descriptor.
+type receiveMsgData struct {
+	_  [trackedControlOffset + 1]byte
+	fd iofd.FD
+}
+
 func (o ReceiveMsgOp) submit(r *uring.Uring, c uring.SQEContext) error {
-	return r.RecvMsg(c, extendedPollFD(c, iofd.FD(o.FD)), o.Msg)
+	data := uring.CastUserData[receiveMsgData](c.ExtSQE())
+	data.fd = iofd.FD(o.FD)
+	return r.RecvMsg(c, &data.fd, o.Msg)
 }
 
 // SendMsgOp sends one message through a caller-owned header. Keep Msg and all

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/uring"
@@ -271,7 +271,7 @@ func TestHandlerSendReportsEachFailureOnce(t *testing.T) {
 				}
 			})
 			protocol := func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
-				return urex.RecvBind(c, nil, func(data []byte) kont.Eff[struct{}] {
+				return urex.RecvBind(c, func(data []byte) kont.Eff[struct{}] {
 					return kont.Bind[kont.Resumed, int, struct{}](urex.PerformSend(c, data), func(int) kont.Eff[struct{}] {
 						t.Fatal("rejected send resumed")
 						return kont.Pure(struct{}{})
@@ -468,7 +468,7 @@ func TestDeliveryGuardDirections(t *testing.T) {
 				}
 			})
 			entries := urex.NewConnContextMap()
-			never := cove.ExprFalse[urex.ConnContext]()
+			never := expr.False[urex.ConnContext]()
 			var handler urex.Handler
 			if kind == "dispatcher" {
 				route := new(urex.ServeMux)
@@ -480,7 +480,7 @@ func TestDeliveryGuardDirections(t *testing.T) {
 				handler = urex.NewGuardedCodeDispatcher(tree, h, func([]byte) urex.EventCode { return 1 }, entries, nil)
 			} else {
 				h.OnData(record)
-				handler = urex.GuardExprMiddleware(nil, entries, urex.RequireConnExpr("refuse", never))(h)
+				handler = urex.GuardMiddleware(nil, entries, urex.RequireConnExpr("refuse", never))(h)
 			}
 			rt := policyRuntime(t, p, urex.WithConnContext(entries)(handler), true)
 			inbound := lifetimeClient(t, rt)

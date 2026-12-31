@@ -204,9 +204,9 @@ func checkGuards[C, B any](checks []guard[C, B], v *cove.View[C, B]) bool {
 		g := &checks[i]
 		var ok bool
 		if g.view != nil {
-			ok = cove.NeedExpr(*v, *g.view)
+			ok = g.view(*v)
 		} else {
-			ok = cove.NeedExpr(v.Ctx, g.context)
+			ok = g.context(v.Ctx)
 		}
 		if !ok {
 			return false

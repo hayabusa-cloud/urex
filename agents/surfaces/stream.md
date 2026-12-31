@@ -10,7 +10,7 @@ The backend owns route and generation tables plus bounded completion queues. The
 
 ## Admission
 
-`Subscribe(op)` accepts `AcceptMultiShotOp` or `ReceiveMultiShotOp` and returns a `takt.RouteID` containing token and generation. An error leaves no live route. For receive, set `Buf` to `nil` and configure provided buffers.
+`Subscribe(op)` accepts `AcceptMultiShotOp` or `ReceiveMultiShotOp` and returns a `takt.RouteID` containing token and generation. An error leaves no live route. For receives, configure a provided buffer ring before subscribing.
 
 ## Observations
 
