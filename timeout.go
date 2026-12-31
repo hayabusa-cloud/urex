@@ -42,34 +42,36 @@ type idleTimeoutHandler struct {
 	lastSeen map[Conn]time.Time
 }
 
-func (h *idleTimeoutHandler) touch(conn Conn, at time.Time) {
-	h.lastSeen[conn] = at
+func (h *idleTimeoutHandler) touch(conn Conn) bool {
+	if !h.inputLive(conn) {
+		return false
+	}
+	h.lastSeen[conn] = time.Now()
+	return true
 }
 
 func (h *idleTimeoutHandler) HandleAccept(ctx context.Context, conn Conn, listener Listener) {
-	h.touch(conn, time.Now())
-	h.next.HandleAccept(ctx, conn, listener)
+	if h.touch(conn) {
+		h.next.HandleAccept(ctx, conn, listener)
+	}
 }
 
 func (h *idleTimeoutHandler) HandleConnect(ctx context.Context, conn Conn) {
-	h.touch(conn, time.Now())
-	h.next.HandleConnect(ctx, conn)
+	if h.touch(conn) {
+		h.next.HandleConnect(ctx, conn)
+	}
 }
 
 func (h *idleTimeoutHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	if !h.inputLive(conn) {
-		return
+	if h.touch(conn) {
+		h.next.HandleData(ctx, conn, data)
 	}
-	h.touch(conn, time.Now())
-	h.next.HandleData(ctx, conn, data)
 }
 
 func (h *idleTimeoutHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
-	if !h.inputLive(conn) {
-		return
+	if h.touch(conn) {
+		h.next.HandleWritten(ctx, conn, n)
 	}
-	h.touch(conn, time.Now())
-	h.next.HandleWritten(ctx, conn, n)
 }
 
 func (h *idleTimeoutHandler) FinalizeConn(conn Conn) {

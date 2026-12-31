@@ -433,11 +433,80 @@ func TestTrackingRepeatedVisitAllocs(t *testing.T) {
 		return starts
 	})
 	first, second := track(NoopHandler{}), track(NoopHandler{})
-	newDispatchRuntimeForTest(CombineHandlers(first, second), 1)
+	rt := newDispatchRuntimeForTest(CombineHandlers(first, second), 1)
+	rt.openConn(2)
 	ctx := t.Context()
 	first.HandleAccept(ctx, 1, 0)
-	if n := testing.AllocsPerRun(100, func() { second.HandleAccept(ctx, 1, 0) }); n != 0 || starts != 1 {
+	first.HandleAccept(ctx, 2, 0)
+	if n := testing.AllocsPerRun(100, func() {
+		second.HandleAccept(ctx, 1, 0)
+		second.HandleAccept(ctx, 2, 0)
+	}); n != 0 || starts != 2 {
 		t.Fatalf("repeated visit allocated %v times per call, total starts=%d", n, starts)
+	}
+}
+
+func TestBufferedAcceptDuringDisconnect(t *testing.T) {
+	const conn = Conn(42)
+	app := new(CountingHandler)
+	contexts := NewConnContextMap()
+	starts := 0
+	track, participants := ConnectionTrackingMiddleware(func(Conn) int {
+		starts++
+		return starts
+	})
+	tracked := track(app)
+	handlers := []Handler{
+		MaxConnectionsMiddleware(1, nil)(app),
+		IdleTimeoutMiddleware(time.Second, nil)(app),
+		WithConnContext(contexts)(app),
+		tracked,
+		AcceptFilterMiddleware(nil, func(Conn, Listener) bool {
+			t.Error("ran an accept filter during disconnect")
+			return true
+		})(app),
+		EffMiddleware(nil, func(Conn, *Runtime) kont.Eff[struct{}] {
+			t.Error("started an effect during disconnect")
+			return kont.Pure(struct{}{})
+		})(app),
+		SessionMiddleware(func(Conn, *sess.Endpoint) kont.Eff[struct{}] {
+			t.Error("started a session during disconnect")
+			return kont.Pure(struct{}{})
+		})(app),
+	}
+	flushed := false
+	events := new(ServeMux)
+	events.OnDisconnect(func(ctx context.Context, c Conn) {
+		// Each wrapper flushes its first accept after graph finalization.
+		flushed = true
+		for _, h := range handlers {
+			before := app.Accepted
+			h.HandleAccept(ctx, c, 1)
+			if app.Accepted != before {
+				t.Errorf("%T forwarded a retired accept", h)
+			}
+		}
+		if contexts.Lookup(c) != nil {
+			t.Error("published a connection context during disconnect")
+		}
+	})
+	rt := newDispatchRuntimeForTest(CombineHandlers(events, CombineHandlers(handlers...)), conn)
+	rt.closeStarter = func(c Conn) error {
+		delete(rt.closing, c)
+		delete(rt.sends, c)
+		return nil
+	}
+	if err := rt.Close(conn); err != nil {
+		t.Fatal(err)
+	}
+	if !flushed || starts != 0 {
+		t.Fatalf("flushed=%t participant starts=%d", flushed, starts)
+	}
+	// The delayed accept must not consume the replacement's first visit.
+	rt.openConn(conn)
+	tracked.HandleAccept(t.Context(), conn, 2)
+	if starts != 1 || participants.Len() != 1 {
+		t.Fatal("missing participant on descriptor reuse")
 	}
 }
 

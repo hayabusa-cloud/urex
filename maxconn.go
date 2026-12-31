@@ -52,6 +52,9 @@ func (h *maxConnHandler) HandleConnect(ctx context.Context, conn Conn) {
 }
 
 func (h *maxConnHandler) admit(ctx context.Context, conn Conn) bool {
+	if !h.inputLive(conn) {
+		return false
+	}
 	if _, ok := h.conns[conn]; ok {
 		return true
 	}

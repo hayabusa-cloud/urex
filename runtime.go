@@ -135,7 +135,7 @@ type Runtime struct {
 	handler              Handler
 	opts                 RuntimeOptions
 	boundNodes           runtimeNodes
-	trackingVisits       map[any]*acceptVisit
+	trackingVisits       map[any]acceptVisits
 	connFinalizers       []ConnFinalizer
 	disconnectFinalizers []connDisconnectFinalizer
 	closeFinalizers      []connCloseFinalizer

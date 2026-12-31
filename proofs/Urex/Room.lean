@@ -500,6 +500,31 @@ def starts (known : C → List (Event C) → Bool) (past : List (Event C)) :
   | .visit c :: xs => (!known c past) :: starts known (.visit c :: past) xs
   | .retire c :: xs => starts known (.retire c :: past) xs
 
+/-- A visit tests and sets its own mark. Retirement clears only that mark. -/
+def markedStarts (marked : C → Bool) : List (Event C) → List Bool
+  | [] => []
+  | .visit c :: xs => (!marked c) :: markedStarts (fun d => if c = d then true else marked d) xs
+  | .retire c :: xs => markedStarts (fun d => if c = d then false else marked d) xs
+
+/-- Every interleaving is answered exactly iff the marks describe all
+    unretired visits. A single visit distinguishes any disagreement. -/
+theorem marked_exact_iff (marked : C → Bool) (past : List (Event C)) :
+    (∀ xs, markedStarts marked xs = starts seen past xs) ↔
+      ∀ c, marked c = seen c past := by
+  constructor
+  · intro h c
+    simpa [markedStarts, starts] using h [.visit c]
+  · intro same xs
+    induction xs generalizing marked past with
+    | nil => rfl
+    | cons e xs ih =>
+      cases e with
+      | visit c =>
+        simp only [markedStarts, starts, List.cons.injEq]
+        exact ⟨by rw [same], ih _ _ (fun d => by simp [seen, same])⟩
+      | retire c =>
+        exact ih _ _ (fun d => by simp [seen, same])
+
 /-- Every repeat belongs to the same uninterrupted block of visits.
     Other descriptors may retire inside a block. -/
 def Grouped (past : List (Event C)) : List (Event C) → Prop

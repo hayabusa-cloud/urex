@@ -35,6 +35,10 @@ func TestMaxConnectionsRetiresWithoutNotifications(t *testing.T) {
 	var second urex.Conn
 	secondClosed := false
 	events := new(urex.ServeMux)
+	events.OnDisconnect(func(ctx context.Context, conn urex.Conn) {
+		// A buffered connect must not reclaim the slot just returned.
+		h.HandleConnect(ctx, conn)
+	})
 	events.OnClose(func(_ context.Context, fd int32) {
 		secondClosed = secondClosed || urex.Conn(fd) == second
 	})
@@ -56,6 +60,9 @@ func TestMaxConnectionsRetiresWithoutNotifications(t *testing.T) {
 	}
 	if err := rt.Close(first); err != nil {
 		t.Fatal(err)
+	}
+	if accepted != 1 {
+		t.Fatal("forwarded a connect during disconnect")
 	}
 	pollLifetimeUntil(t, rt, func() bool { return accepted == 2 || secondClosed })
 	if accepted != 2 || secondClosed {
@@ -261,6 +268,7 @@ func TestIdleTimeoutRetiresWithoutNotifications(t *testing.T) {
 	events.OnConnect(func(context.Context, urex.Conn) { connected++ })
 	events.OnDisconnect(func(ctx context.Context, conn urex.Conn) {
 		// Buffered callbacks must not recreate the finalized idle timestamp.
+		h.HandleConnect(ctx, conn)
 		h.HandleData(ctx, conn, []byte("pending"))
 		h.HandleWritten(ctx, conn, 1)
 	})
@@ -276,11 +284,11 @@ func TestIdleTimeoutRetiresWithoutNotifications(t *testing.T) {
 		t.Fatal(err)
 	}
 	pollLifetimeUntil(t, rt, func() bool { return connected == 1 })
-	forwardConnect = false
 	if err := rt.Close(first); err != nil {
 		t.Fatal(err)
 	}
 	pollLifetimeUntil(t, rt, func() bool { return closed == 1 })
+	forwardConnect = false
 	replacement, err := rt.Connect("tcp4", peer.Addr().String())
 	if err != nil {
 		t.Fatal(err)

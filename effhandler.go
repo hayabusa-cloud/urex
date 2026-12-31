@@ -166,9 +166,9 @@ func (h *EffHandler) HandleAccept(ctx context.Context, conn Conn, listener Liste
 
 // accept tells the middleware whether the original event can continue.
 func (h *EffHandler) accept(ctx context.Context, conn Conn, listener Listener) bool {
-	turn, start := h.rt.begin(conn, h.conns)
-	if !start {
-		return true
+	turn, action := h.rt.begin(conn, h.conns)
+	if action != startProtocol {
+		return action == repeatAccept
 	}
 	eff := h.protocol(conn, turn.rt)
 	if !turn.live() {
