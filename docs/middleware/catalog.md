@@ -27,7 +27,7 @@ Use an event wrapper to intercept one kind of callback. It receives the downstre
 | Constructor | What the next handler or protocol receives |
 |---|---|
 | `MessageBoundaryMiddleware` | A complete message including its delimiter or header. The boundary function returns the first message’s length, zero for incomplete input, or a negative value for invalid input. A length beyond the buffered bytes is also an error. |
-| `FramerMiddleware` / `FramerMiddlewareWithLimit` | In stream mode, a decoded payload without its length prefix. Packet modes preserve each nonempty input event. The wire limit covers the unfinished frame plus the incoming batch. An oversized declared frame is rejected before payload allocation. |
+| `FramerMiddleware` / `FramerMiddlewareWithLimit` | In stream mode, a decoded payload without its length prefix. Packet modes preserve each nonempty input event. The [wire limit](safety.md#buffer-lifetime) covers the unfinished frame, unread batch bytes and queued input. An oversized declared frame is rejected before payload allocation. |
 | `SessionMiddleware` | A `sess` endpoint workflow started on accept and advanced on its connection’s events. |
 | `EffMiddleware` | A connection-scoped effect protocol started on accept that can suspend across callbacks. |
 

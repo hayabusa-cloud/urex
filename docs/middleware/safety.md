@@ -4,6 +4,10 @@
 
 `HandleData` borrows its byte slice until the callback returns. A decoder may reuse that backing on the next message, even in the same read. Copy any bytes you queue for later. A mutable view passed to several handlers is shared with the handlers that run after you.
 
+If a boundary function or message callback feeds the same decoder on the same connection, the decoder copies the nested input and keeps its context. It finishes the current batch first, then processes queued events in arrival order. Other connections can still deliver messages immediately.
+
+The buffer limit covers the incomplete message, unread bytes in the batch and queued input. A complete message leaves the budget before its callback starts. `MessageBoundaryMiddleware` charges one byte for each queued empty event. `FramerMiddleware` ignores empty input. Overflow or disconnect drops the remaining input and leaves the current message valid until the callback returns.
+
 ## Connection lifetime
 
 `Conn` and `Listener` identify descriptors that Linux can reuse. A saved number cannot identify a later admission. Borrow a `Conn` while its connection is live and use a policy `Endpoint` when work needs to identify the same admission across owner turns. [Endpoint identity](../policy.md)

@@ -57,6 +57,51 @@ func newDispatchRuntimeForTest(h Handler, conn Conn) *Runtime {
 	return rt
 }
 
+func TestFramingRetiresQueuedInput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mw   Middleware
+		wire string
+	}{
+		{"boundary", MessageBoundaryMiddleware(LineBoundary()), "a\n"},
+		{"stream", FramerMiddleware(), "\x01a"},
+		{"packet", FramerMiddleware(framer.WithReadProtocol(framer.Datagram)), "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := new(ServeMux)
+			h := tc.mw(next)
+			rt := newDispatchRuntimeForTest(h, 1)
+			calls := 0
+			next.OnData(func(ctx context.Context, conn Conn, data []byte) {
+				calls++
+				if calls == 1 {
+					h.HandleData(ctx, conn, []byte(tc.wire))
+					rt.beginClose(conn)
+					// The admission is retired even without disconnect delivery.
+					h.HandleData(ctx, conn, []byte(tc.wire))
+				}
+			})
+			h.HandleData(t.Context(), 1, []byte(tc.wire))
+			if calls != 1 {
+				t.Fatalf("delivered %d messages, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestFramingStackInputDoesNotAllocate(t *testing.T) {
+	boundary := MessageBoundaryMiddleware(LineBoundary())(NoopHandler{}).(*messageBoundaryHandler)
+	stream := FramerMiddleware()(NoopHandler{}).(*framerHandler)
+	ctx := t.Context()
+	// Build the input inside the measured call so an escaping borrow counts.
+	if n := testing.AllocsPerRun(100, func() {
+		boundary.HandleData(ctx, 1, []byte{'a', '\n'})
+		stream.HandleData(ctx, 1, []byte{1, 'a'})
+	}); n != 0 {
+		t.Fatalf("allocated %g times per prepared pair of reads", n)
+	}
+}
+
 func TestMessageBoundaryMiddlewareStopsAfterDownstreamClose(t *testing.T) {
 	next := &closeAfterFirstMessageHandler{}
 	handler := MessageBoundaryMiddleware(LineBoundary())(next)
@@ -87,7 +132,7 @@ func TestMessageBoundaryReusableStorageRetires(t *testing.T) {
 			h := MessageBoundaryMiddleware(LineBoundary(), WithMessageBoundaryBufferLimit(8))(NoopHandler{}).(*messageBoundaryHandler)
 			ctx := context.Background()
 			h.HandleData(ctx, 1, []byte("done\n"))
-			if buf, ok := h.buffers[1]; !ok || len(buf) != 0 || cap(buf) == 0 {
+			if b := h.buffers[1]; b == nil || len(b.buf) != 0 || cap(b.buf) == 0 {
 				t.Fatal("completed batch did not retain reusable storage")
 			}
 			switch mode {

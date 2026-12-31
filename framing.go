@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 
 	"code.hybscloud.com/framer"
+	"code.hybscloud.com/iox"
 )
 
 // DefaultFramerBufferLimit is the per-connection wire-byte admission limit
@@ -25,10 +26,12 @@ const DefaultFramerBufferLimit = 1 << 20
 // A persistent [framer.Decoder] consumes stream input incrementally. Partial
 // headers and payloads resume on the next data event without replay or waiting.
 //
-// Payload chunks are copied once into a reusable per-connection assembly
-// buffer. The next handler receives one mutable, callback-scoped slice per
+// The decoder assembles payloads in a reusable per-connection buffer.
+// The next handler receives one mutable, callback-scoped slice per
 // complete message, with capacity equal to its length. Packet modes copy and
 // forward each nonempty incoming event without adding or removing a prefix.
+// Nested input for the same connection is copied and decoded in arrival
+// order after the current batch. Disconnect drops all remaining input.
 // Terminal framer errors drop buffered state and use the bound Runtime's close
 // authority when available; standalone use forwards HandleDisconnect.
 // In a runtime graph, [ConnFinalizer] retires copied state independently of
@@ -50,9 +53,10 @@ func FramerMiddleware(opts ...framer.Option) Middleware {
 
 // FramerMiddlewareWithLimit is FramerMiddleware with an explicit finite
 // per-connection wire-byte limit. Non-positive limits use
-// DefaultFramerBufferLimit. An incoming event plus the incomplete frame's
-// consumed wire bytes must fit this limit. Declared frames that cannot fit,
-// including their header, are rejected before allocating payload storage.
+// DefaultFramerBufferLimit. An incoming event, the incomplete frame's
+// consumed wire bytes, the unread suffix and any queued input must fit
+// this limit. A declared frame must fit with its header before the
+// decoder allocates payload storage.
 // The same limit is the default payload limit; a stricter
 // framer.WithReadLimit option may still be supplied.
 func FramerMiddlewareWithLimit(maxBufferedBytes int, opts ...framer.Option) Middleware {
@@ -92,6 +96,7 @@ func FramerMiddlewareWithLimit(maxBufferedBytes int, opts ...framer.Option) Midd
 }
 
 type connFramer struct {
+	input    frameInput
 	decoder  framer.Decoder
 	msg      []byte
 	wireSize int
@@ -107,38 +112,41 @@ type framerHandler struct {
 }
 
 func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
-	cf := h.readers[conn]
-	buffered := 0
-	if cf != nil {
-		buffered = cf.wireSize
-	}
-	if len(data) > h.maxBufferedBytes-buffered {
-		h.fail(ctx, conn)
-		return
-	}
 	if len(data) == 0 {
 		return
 	}
+	cf := h.readers[conn]
 	if cf == nil {
+		if !borrowAdmission(h.rt.get(), conn).live() {
+			return
+		}
 		cf = &connFramer{decoder: h.decoder}
 		h.readers[conn] = cf
 	}
+	if h.packet && h.readLimit > 0 && len(data) > h.readLimit {
+		h.fail(ctx, conn)
+		return
+	}
+	run := cf.input.begin(ctx, data, h.maxBufferedBytes, func() { h.fail(ctx, conn) })
+	for run {
+		h.decode(ctx, conn, cf, data)
+		ctx, data, run = cf.input.next()
+	}
+}
+
+func (h *framerHandler) decode(ctx context.Context, conn Conn, cf *connFramer, data []byte) {
 	if h.packet {
-		if h.readLimit > 0 && len(data) > h.readLimit {
-			h.fail(ctx, conn)
-			return
-		}
 		cf.prepare(len(data))
 		cf.msg = append(cf.msg, data...)
+		cf.input.unread -= len(data)
 		h.next.HandleData(ctx, conn, cf.msg[:len(cf.msg):len(cf.msg)])
 		return
 	}
-	var admission callbackAdmission
 	for len(data) > 0 {
 		n, chunk, err := cf.decoder.Decode(data)
 		cf.wireSize += n
 		data = data[n:]
-		if err != nil && err != ErrMore {
+		if !iox.IsProgress(err) {
 			h.fail(ctx, conn)
 			return
 		}
@@ -152,13 +160,10 @@ func (h *framerHandler) HandleData(ctx context.Context, conn Conn, data []byte) 
 		}
 		cf.msg = append(cf.msg, chunk.Data...)
 		if chunk.End {
+			cf.input.unread -= cf.wireSize
 			cf.wireSize = 0
-			// Only a suffix needs authority to continue after this callback.
-			if len(data) != 0 && admission == (callbackAdmission{}) {
-				admission = borrowAdmission(h.rt.get(), conn)
-			}
 			h.next.HandleData(ctx, conn, cf.msg[:len(cf.msg):len(cf.msg)])
-			if len(data) != 0 && !admission.live() {
+			if !cf.input.running {
 				return
 			}
 		}
@@ -196,4 +201,9 @@ func (h *framerHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 	h.next.HandleDisconnect(ctx, conn)
 }
 
-func (h *framerHandler) FinalizeConn(conn Conn) { delete(h.readers, conn) }
+func (h *framerHandler) FinalizeConn(conn Conn) {
+	if cf := h.readers[conn]; cf != nil {
+		cf.input = frameInput{}
+		delete(h.readers, conn)
+	}
+}
