@@ -8,6 +8,8 @@ If a boundary function or message callback feeds the same decoder on the same co
 
 The buffer limit covers the incomplete message, unread bytes in the batch and queued input. A complete message leaves the budget before its callback starts. `MessageBoundaryMiddleware` charges one byte for each queued empty event. `FramerMiddleware` ignores empty input. Overflow or disconnect drops the remaining input and leaves the current message valid until the callback returns.
 
+Both decoders discard pending input for every connection before forwarding `HandleStop`. A callback already in progress keeps its message until it returns. Calling `Runtime.Stop` during dispatch requests shutdown. The current batch can still run while its connection stays live.
+
 ## Connection lifetime
 
 `Conn` and `Listener` identify descriptors that Linux can reuse. A saved number cannot identify a later admission. Borrow a `Conn` while its connection is live and use a policy `Endpoint` when work needs to identify the same admission across owner turns. [Endpoint identity](../policy.md)

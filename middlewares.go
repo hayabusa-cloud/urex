@@ -116,7 +116,8 @@ func WithMessageBoundaryBufferLimit(limit int) MessageBoundaryOption {
 // views with capacity equal to length; callers must not retain them.
 // Nested data for the same connection is copied and decoded in arrival order
 // after this batch. Unread and queued bytes share the limit. Each queued empty
-// event costs one byte. Disconnect drops all remaining input.
+// event costs one byte. Disconnect drops the connection's remaining input.
+// HandleStop drops pending input for all connections before forwarding stop.
 func MessageBoundaryMiddleware(boundary func(buf []byte) int, options ...MessageBoundaryOption) Middleware {
 	opts := MessageBoundaryOptions{MaxBufferedBytes: DefaultMessageBoundaryBufferLimit}
 	applyOptions(options, func(option MessageBoundaryOption) {
@@ -209,6 +210,13 @@ func (h *messageBoundaryHandler) HandleDisconnect(ctx context.Context, conn Conn
 		h.FinalizeConn(conn)
 	}
 	h.next.HandleDisconnect(ctx, conn)
+}
+
+func (h *messageBoundaryHandler) HandleStop(ctx context.Context) {
+	for conn := range h.buffers {
+		h.FinalizeConn(conn)
+	}
+	h.next.HandleStop(ctx)
 }
 
 func (h *messageBoundaryHandler) FinalizeConn(conn Conn) {

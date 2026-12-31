@@ -89,6 +89,58 @@ func TestFramingRetiresQueuedInput(t *testing.T) {
 	}
 }
 
+func TestFramingStopRetiresInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mw     Middleware
+		batch  string
+		nested string
+	}{
+		{"boundary", MessageBoundaryMiddleware(LineBoundary()), "a\nb\n", "c\n"},
+		{"stream", FramerMiddleware(), "\x01a\x01b", "\x01c"},
+		{"packet", FramerMiddleware(framer.WithReadProtocol(framer.Datagram)), "a", "c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := new(ServeMux)
+			h := tc.mw(next)
+			var trace string
+			next.OnStop(func(context.Context) {
+				trace += "!"
+				switch d := h.(type) {
+				case *messageBoundaryHandler:
+					if len(d.buffers) != 0 {
+						t.Error("stop observed live boundary buffers")
+					}
+				case *framerHandler:
+					if len(d.readers) != 0 {
+						t.Error("stop observed live frame readers")
+					}
+				}
+			})
+			next.OnData(func(ctx context.Context, conn Conn, data []byte) {
+				trace += string(data[:1])
+				if data[0] != 'a' {
+					return
+				}
+				// Stop with two active decoders, each holding queued input.
+				h.HandleData(ctx, conn, []byte(tc.nested))
+				if conn == 1 {
+					h.HandleData(ctx, 2, []byte(tc.batch))
+				} else {
+					h.HandleStop(ctx)
+				}
+				if data[0] != 'a' {
+					t.Errorf("stop changed borrowed message to %q", data)
+				}
+			})
+			h.HandleData(t.Context(), 1, []byte(tc.batch))
+			if trace != "aa!" {
+				t.Fatalf("delivery order = %q, want aa!", trace)
+			}
+		})
+	}
+}
+
 func TestFramingStackInputDoesNotAllocate(t *testing.T) {
 	boundary := MessageBoundaryMiddleware(LineBoundary())(NoopHandler{}).(*messageBoundaryHandler)
 	stream := FramerMiddleware()(NoopHandler{}).(*framerHandler)

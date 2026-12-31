@@ -31,7 +31,8 @@ const DefaultFramerBufferLimit = 1 << 20
 // complete message, with capacity equal to its length. Packet modes copy and
 // forward each nonempty incoming event without adding or removing a prefix.
 // Nested input for the same connection is copied and decoded in arrival
-// order after the current batch. Disconnect drops all remaining input.
+// order after the current batch. Disconnect drops the connection's remaining
+// input. HandleStop drops pending input for all connections before forwarding stop.
 // Terminal framer errors drop buffered state and use the bound Runtime's close
 // authority when available; standalone use forwards HandleDisconnect.
 // In a runtime graph, [ConnFinalizer] retires copied state independently of
@@ -199,6 +200,13 @@ func (h *framerHandler) HandleDisconnect(ctx context.Context, conn Conn) {
 		h.FinalizeConn(conn)
 	}
 	h.next.HandleDisconnect(ctx, conn)
+}
+
+func (h *framerHandler) HandleStop(ctx context.Context) {
+	for conn := range h.readers {
+		h.FinalizeConn(conn)
+	}
+	h.next.HandleStop(ctx)
 }
 
 func (h *framerHandler) FinalizeConn(conn Conn) {
