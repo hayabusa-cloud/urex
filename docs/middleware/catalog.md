@@ -28,7 +28,9 @@ Use an event wrapper to intercept one kind of callback. It receives the downstre
 |---|---|
 | `MessageBoundaryMiddleware` | A complete message including its delimiter or header. The boundary function returns the first message’s length, zero for incomplete input, or a negative value for invalid input. A length beyond the buffered bytes is also an error. |
 | `FramerMiddleware` / `FramerMiddlewareWithLimit` | In stream mode, a decoded payload without its length prefix. Packet modes preserve each nonempty input event. The wire limit covers the unfinished frame plus the incoming batch. An oversized declared frame is rejected before payload allocation. |
-| `SessionMiddleware` | Start a [local role](../../agents/guide/compile-to-go.md#session-recipe) on accept. Park its first permitted operation until a data event, write completion or explicit `WakeSession`. |
+| `SessionMiddleware` | A `sess` endpoint workflow started on accept and advanced on its connection’s events. |
 | `EffMiddleware` | A connection-scoped effect protocol started on accept that can suspend across callbacks. |
 
 Both decoders reuse per-connection storage after it grows. Completed message slices are mutable and have capacity equal to length. Copy bytes that must outlive the callback. [Decoder examples and sizing](README.md#matching-the-wire-format) · [State cleanup](safety.md#connection-lifetime)
+
+On accept, `SessionMiddleware` parks the [local role](../../agents/guide/compile-to-go.md#session-recipe) at its first permitted operation. To give it a turn before the next data event or write completion, the event loop owner can call `WakeSession(ctx, conn, peer)` with the original peer.
