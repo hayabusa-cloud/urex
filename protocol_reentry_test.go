@@ -7,7 +7,9 @@
 package urex_test
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/kont"
@@ -19,6 +21,94 @@ type credits int
 
 func (n credits) Step(delta int) credits { return n + credits(delta) }
 func (n credits) Observe() int           { return int(n) }
+
+func TestProtocolPolicyStop(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{{"deadline", urex.ErrDeadline}, {"send", urex.ErrPolicyGuard}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := urex.NewPolicy(urex.PolicyOptions[int]{
+				Residents: 1, Inbound: 1, MaxExpired: 1,
+				Rules: []urex.PolicyRule[int]{{At: urex.SendFrontier, Check: func(urex.PolicyView[int]) bool { return false }}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rt *urex.Runtime
+			var conn urex.Conn
+			var peer *sess.Endpoint
+			var balance credits
+			var stopped, received, closed bool
+			var checks int
+			guard := func(urex.ConnContext) bool {
+				if stopped {
+					t.Error("ran a reply guard after policy stop")
+				}
+				return true
+			}
+			next := new(urex.CountingHandler)
+			session := urex.SessionMiddleware(func(c urex.Conn, q *sess.Endpoint) kont.Eff[struct{}] {
+				conn, peer = c, q
+				wait := urex.AwaitTransition(&balance, 1, func(urex.ConnView[int]) cove.Decision {
+					checks++
+					if stopped {
+						return cove.Permit
+					}
+					return cove.Hold
+				})
+				return kont.Then(wait, sess.CloseDone(struct{}{}))
+			}, urex.WithSessionMwGuard(guard))(next)
+			effect := urex.EffMiddleware(nil, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+				return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] {
+					received = true
+					return kont.Pure(struct{}{})
+				})
+			}, urex.WithEffGuard(guard))(next)
+			waker := session.(urex.SessionWaker)
+			mux := new(urex.ServeMux)
+			mux.HandleAny(session)
+			mux.HandleAny(effect)
+			mux.OnError(func(ctx context.Context, cause error) {
+				if cause != tc.cause {
+					t.Errorf("unexpected error %v", cause)
+					return
+				}
+				stopped = true
+				if _, live := rt.Endpoint(conn); live || next.Disconnected != 0 {
+					t.Fatal("expected policy stop before disconnect")
+				}
+				if waker.WakeSession(ctx, conn, peer) {
+					t.Error("woke a stopped session")
+				}
+				// A wrapper can flush buffered callbacks during notification.
+				for _, h := range []urex.Handler{session, effect} {
+					h.HandleData(ctx, conn, []byte("pending"))
+					h.HandleWritten(ctx, conn, 1)
+				}
+			})
+			mux.OnClose(func(context.Context, int32) { closed = true })
+			rt = policyRuntime(t, p, mux, true)
+			lifetimeClient(t, rt)
+			pollLifetimeUntil(t, rt, func() bool { return peer != nil })
+			e, live := rt.Endpoint(conn)
+			if !live || !waker.WakeSession(t.Context(), conn, peer) || checks != 1 {
+				t.Fatal("session did not park on the live admission")
+			}
+			if tc.cause == urex.ErrDeadline {
+				if err := p.Deadline(e, time.Now().Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := rt.Send(conn, []byte("send")); err != tc.cause {
+				t.Fatal(err)
+			}
+			pollLifetimeUntil(t, rt, func() bool { return closed })
+			if !stopped || checks != 1 || balance != 0 || received || next.Received != 0 || next.Sent != 0 || next.Disconnected != 2 {
+				t.Fatalf("stopped=%v checks=%d balance=%d received=%v downstream=%+v", stopped, checks, balance, received, next)
+			}
+		})
+	}
+}
 
 func TestSessionRetirementDuringDecision(t *testing.T) {
 	for _, mode := range []string{"handler", "middleware"} {

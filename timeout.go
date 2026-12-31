@@ -57,11 +57,17 @@ func (h *idleTimeoutHandler) HandleConnect(ctx context.Context, conn Conn) {
 }
 
 func (h *idleTimeoutHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+	if !h.inputLive(conn) {
+		return
+	}
 	h.touch(conn, time.Now())
 	h.next.HandleData(ctx, conn, data)
 }
 
 func (h *idleTimeoutHandler) HandleWritten(ctx context.Context, conn Conn, n int) {
+	if !h.inputLive(conn) {
+		return
+	}
 	h.touch(conn, time.Now())
 	h.next.HandleWritten(ctx, conn, n)
 }

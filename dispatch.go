@@ -291,6 +291,9 @@ func (d *dispatcherBinding) runtimeOwner() (*Runtime, bool) { return d.rt, true 
 // handler matches. A missing context skips the guards on the matched route.
 func (d *CodeDispatcher) HandleData(ctx context.Context, conn Conn, data []byte) {
 	admission := borrowAdmission(d.rt, conn)
+	if !admission.live() {
+		return
+	}
 	code := d.codeFunc(data)
 	if !admission.live() {
 		return

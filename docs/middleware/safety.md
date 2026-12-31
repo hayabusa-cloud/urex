@@ -40,9 +40,15 @@ Effect and session handlers and their middleware start a protocol in two steps. 
 
 The handler checks the original connection again after a successful guard, before advancing or storing the operation. Reusing the descriptor during any of these callbacks cannot transfer the old protocol to the new connection.
 
-Once the runtime starts closing a connection, effect and session handlers ignore data and write callbacks for that admission. This includes events a wrapper flushes during disconnect. They cannot run a reply guard, queue input or displace a pending close. The close waiter can still resume on `HandleClose`.
-
 An `EffHandler` takes a pending reply before calling its guard. A nested callback cannot answer that wait again. Data delivered while checking the reply or resuming a read or write waits in arrival order under [the pending input limit](../../agents/guide/code-rules.md#effect-bridge). Rejection and overflow remove the wait before `HandleError` runs.
+
+### Buffered callbacks during error or disconnect
+
+Ordinary work ends when a policy stops an endpoint or the runtime begins closing the connection. On policy failure this happens before `HandleError`. If a wrapper flushes buffered events during notification, runtime-bound handlers apply these rules.
+
+- Decoders ignore further input, even a suffix that would complete a message. Guards and code dispatchers skip predicates and event-code extraction.
+- `WithConnContext` and `IdleTimeoutMiddleware` ignore late activity. A new connection on the same descriptor cannot inherit the old idle timestamp.
+- `WakeSession` returns false. Effect and session handlers ignore further data and write callbacks. These callbacks cannot run a reply guard, queue input or displace a pending close. The close waiter can still resume on `HandleClose`.
 
 ## Error outcomes
 

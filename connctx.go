@@ -312,6 +312,9 @@ func (h *connCtxHandler) HandleAccept(ctx context.Context, conn Conn, listener L
 }
 
 func (h *connCtxHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
+	if !h.inputLive(conn) {
+		return
+	}
 	if cc := h.contexts.entries[conn]; cc != nil {
 		cc.LastDataAt = time.Now()
 	}
@@ -393,6 +396,9 @@ func (e *guardedEvent) check(ctx context.Context, rule ConnRule) bool {
 func (h *guardHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 	rt := h.rt.get()
 	admission := borrowAdmission(rt, conn)
+	if !admission.live() {
+		return
+	}
 	if cc := h.contexts.entries[conn]; cc != nil && len(h.rules) != 0 {
 		event := guardedEvent{view: *cc, conn: conn, rt: rt, admission: admission}
 		for _, rule := range h.rules {
@@ -400,8 +406,6 @@ func (h *guardHandler) HandleData(ctx context.Context, conn Conn, data []byte) {
 				return
 			}
 		}
-	} else if !admission.live() {
-		return
 	}
 	h.next.HandleData(ctx, conn, data)
 }

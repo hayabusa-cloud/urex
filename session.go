@@ -28,7 +28,8 @@ import (
 // A wake targets that peer's current operation. A repeated call may reach
 // a later operation. WakeSession returns true if it gave the session a turn,
 // even if it blocked again or finished. It returns false for a missing or
-// already running session, a different peer or a stopping runtime.
+// already running session, a different peer, a stopped policy endpoint
+// or a stopping runtime.
 //
 // Waking checks the session guard directly. It leaves the data timestamp
 // unchanged and bypasses surrounding socket middleware. Serialize calls

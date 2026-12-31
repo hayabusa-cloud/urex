@@ -116,6 +116,12 @@ func (h *connMiddleware) bindRuntime(rt *Runtime) {
 
 func (h *connMiddleware) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
+// A wrapper can flush buffered input during error or disconnect delivery.
+// Only a registered chain takes its connection lifetime from the runtime.
+func (h *connMiddleware) inputLive(conn Conn) bool {
+	return !h.registered || borrowAdmission(h.rt.get(), conn).live()
+}
+
 // Poll excludes nested accepts on one runtime, so only the last visit
 // can repeat. Clear it on retirement before the descriptor can be reused.
 type acceptVisit struct {
@@ -157,12 +163,16 @@ func (p *protocolRuntime) get() *Runtime {
 	return p.rt
 }
 
-// Disconnect retires the admission before notifying handlers. A parked
-// role can still be visible during notification, and a close waiter can
-// outlive it. Neither may take more data or writes. Standalone roles
-// have no runtime admission.
+// Policy failure stops the endpoint before HandleError, while the connection
+// is still open. Ordinary work ends there. Close completion remains eligible.
+func (s *connSendState) live() bool {
+	e := s.endpoint
+	return !s.retired && (e.owner == nil || e.owner.live(e))
+}
+
+// Standalone roles have no runtime admission.
 func protocolInputLive(admission *connSendState) bool {
-	return admission == nil || !admission.retired
+	return admission == nil || admission.live()
 }
 
 // Startup and session turns use a nil entry while running. Effect replies
@@ -487,7 +497,7 @@ func borrowAdmission(rt *Runtime, conn Conn) callbackAdmission {
 }
 
 func (a callbackAdmission) live() bool {
-	return a.unbound || a.state != nil && !a.state.retired && a.state.endpoint.generation == a.generation
+	return a.unbound || a.state != nil && a.state.endpoint.generation == a.generation && a.state.live()
 }
 
 func startFanout(rt *Runtime, conn Conn, count int) callbackAdmission {
@@ -518,7 +528,7 @@ func connDispatchContinues(rt *Runtime, conn Conn, admission *connSendState) boo
 	// beginClose removes the open entry before marking conn closing.
 	// Send storage can outlive that entry until outstanding I/O settles.
 	_, open := rt.connBufs[conn]
-	return open && rt.sends[conn] == admission
+	return open && rt.sends[conn] == admission && protocolInputLive(admission)
 }
 
 func closeConnAdmission(ctx context.Context, rt *Runtime, conn Conn, admission *connSendState) {

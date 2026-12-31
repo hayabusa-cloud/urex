@@ -245,8 +245,7 @@ func (p *Policy[S]) finalize(i int) {
 // that callback returns. Outside a callback, end the borrow before any owner
 // operation that can stop work. Do not retain pointers across owner turns.
 func (p *Policy[S]) Local(e Endpoint) (*S, bool) {
-	s := p.state.lookup(e)
-	if s == nil || !s.life.Observe().Live {
+	if !p.state.live(e) {
 		return nil, false
 	}
 	return &p.locals[e.slot], true
@@ -283,7 +282,7 @@ func (p *Policy[S]) Check(e Endpoint, at Frontier) error {
 // Use process-local time.Now().Add values; serialized wall times do not retain
 // a monotonic clock reading. Replacement consumes no additional timer storage.
 func (p *Policy[S]) Deadline(e Endpoint, due time.Time) error {
-	if s := p.state.lookup(e); s == nil || !s.life.Observe().Live {
+	if !p.state.live(e) {
 		return ErrClosed
 	}
 	if p.state.expired(e, time.Now()) {
@@ -303,7 +302,7 @@ func (p *Policy[S]) NextDeadline() time.Time { return p.state.nextDeadline() }
 // authenticated progress. Calling it asserts that progress actually occurred;
 // would-block, admission and no-op events are not qualifying progress.
 func (p *Policy[S]) Progress(e Endpoint) error {
-	if s := p.state.lookup(e); s == nil || !s.life.Observe().Live {
+	if !p.state.live(e) {
 		return ErrClosed
 	}
 	now := time.Now()
@@ -321,7 +320,7 @@ func (p *Policy[S]) progress(e Endpoint, now time.Time) {
 	if p.options.ExplicitProgress || p.options.IdleTimeout == 0 {
 		return
 	}
-	if s := p.state.lookup(e); s != nil && s.life.live() {
+	if p.state.live(e) {
 		p.state.arm(e, 1, now.Add(p.options.IdleTimeout))
 	}
 }
@@ -376,8 +375,7 @@ func (r *Runtime) Endpoint(conn Conn) (Endpoint, bool) {
 		return Endpoint{}, false
 	}
 	e := s.endpoint
-	entry := e.owner.lookup(e)
-	return e, entry != nil && entry.life.Observe().Live
+	return e, e.owner.live(e)
 }
 
 func (r *Runtime) policyEligibility(conn Conn) error {
