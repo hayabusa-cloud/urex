@@ -469,3 +469,50 @@ func TestEffHandlerRetirementDuringReceive(t *testing.T) {
 		t.Fatalf("pending=%t got=%q starts=%d", pending, got, starts)
 	}
 }
+
+func TestEffHandlerCloseDuringReceive(t *testing.T) {
+	for _, phase := range []string{"guard", "continuation"} {
+		t.Run(phase, func(t *testing.T) {
+			mux := new(urex.ServeMux)
+			rt := newLifetimeRuntime(t, mux)
+			var conn urex.Conn
+			var closed, resumed bool
+			closeConn := func(c urex.Conn) {
+				if err := rt.Close(c); err != nil {
+					t.Error(err)
+				}
+				conn, closed = c, true
+			}
+			var h *urex.EffHandler
+			h = urex.NewEffHandler(rt, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+				return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] {
+					resumed = true
+					if phase == "continuation" {
+						closeConn(c)
+					}
+					return kont.Then(urex.PerformRecv(c), kont.Pure(struct{}{}))
+				})
+			}, urex.WithEffGuard(func(cc urex.ConnContext) bool {
+				if _, waiting := h.ConnCtx(cc.Conn); waiting && phase == "guard" {
+					closeConn(cc.Conn)
+				}
+				return true
+			}))
+			// Register only the callbacks. Disconnect cannot remove the wait
+			// for the handler, so it must notice that its admission ended.
+			mux.OnAccept(h.HandleAccept)
+			mux.OnData(h.HandleData)
+			client := lifetimeClient(t, rt)
+			if _, err := client.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			pollLifetimeUntil(t, rt, func() bool { return closed })
+			if resumed != (phase == "continuation") {
+				t.Fatalf("receive resumed=%t after close in %s", resumed, phase)
+			}
+			if _, waiting := h.ConnCtx(conn); waiting {
+				t.Fatal("left a receive parked after close")
+			}
+		})
+	}
+}
