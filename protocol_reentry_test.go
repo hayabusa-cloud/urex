@@ -123,6 +123,59 @@ func TestBufferedAcceptAfterProtocolRegistration(t *testing.T) {
 	}
 }
 
+func TestEffHandlerBindsBetweenAcceptPaths(t *testing.T) {
+	direct, target := new(urex.ServeMux), new(urex.ServeMux)
+	var h *urex.EffHandler
+	var lastOwner *urex.Runtime
+	h = urex.NewEffHandler(nil, func(c urex.Conn, owner *urex.Runtime) kont.Eff[struct{}] {
+		lastOwner = owner
+		if owner == nil {
+			target.Handle(h)
+		}
+		return urex.PerformClose(c)
+	})
+	// The direct call starts unbound. Only the second path owns the connection.
+	direct.OnAccept(h.HandleAccept)
+	app := new(urex.CountingHandler)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(direct, target, app))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return app.Disconnected == 1 })
+	if lastOwner != rt {
+		t.Fatal("standalone accept closed the connection before runtime dispatch")
+	}
+}
+
+func TestProtocolBindingRetiresStandaloneRoles(t *testing.T) {
+	direct, target := new(urex.ServeMux), new(urex.ServeMux)
+	effect := urex.NewEffHandler(nil, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+		return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	var balance credits
+	var role *urex.SessionHandler
+	role = urex.NewSessionHandler(nil, func(c urex.Conn, _ *sess.Endpoint, owner *urex.Runtime) kont.Eff[struct{}] {
+		spend := urex.AwaitTransition(&balance, 1, func(urex.ConnView[int]) cove.Decision {
+			if owner == nil {
+				// Binding ends both the parked receive and this decision.
+				target.Handle(urex.CombineHandlers(effect, role))
+				if _, ok := effect.ConnCtx(c); ok {
+					t.Error("runtime inherited a standalone receive")
+				}
+			}
+			return cove.Permit
+		})
+		return kont.Then(spend, kont.Pure(struct{}{}))
+	})
+	direct.OnAccept(effect.HandleAccept)
+	direct.OnAccept(role.HandleAccept)
+	app := new(urex.CountingHandler)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(direct, target, app))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return app.Disconnected == 1 })
+	if balance != 1 {
+		t.Fatalf("balance = %d, want one update from the runtime session", balance)
+	}
+}
+
 func TestProtocolPolicyStop(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -136,7 +189,6 @@ func TestProtocolPolicyStop(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var rt *urex.Runtime
 			var conn urex.Conn
 			var peer *sess.Endpoint
 			var balance credits
@@ -172,6 +224,18 @@ func TestProtocolPolicyStop(t *testing.T) {
 			mux.OnAccept(func(_ context.Context, _ urex.Conn, l urex.Listener) { listener = l })
 			mux.HandleAny(session)
 			mux.HandleAny(effect)
+			rt := policyRuntime(t, p, mux, true)
+
+			// These receivers have the runtime but only see their first
+			// accept when the error callback flushes it.
+			directEffect := urex.NewEffHandler(rt, func(urex.Conn, *urex.Runtime) kont.Eff[struct{}] {
+				t.Error("started an effect after policy stop")
+				return kont.Pure(struct{}{})
+			})
+			directSession := urex.NewSessionHandler(rt, func(urex.Conn, *sess.Endpoint, *urex.Runtime) kont.Eff[struct{}] {
+				t.Error("started a session after policy stop")
+				return kont.Pure(struct{}{})
+			})
 			mux.OnError(func(ctx context.Context, cause error) {
 				if cause != tc.cause {
 					t.Errorf("unexpected error %v", cause)
@@ -185,7 +249,7 @@ func TestProtocolPolicyStop(t *testing.T) {
 					t.Error("woke a stopped session")
 				}
 				// A wrapper can flush buffered callbacks during notification.
-				for _, h := range []urex.Handler{session, effect} {
+				for _, h := range []urex.Handler{session, effect, directEffect, directSession} {
 					h.HandleAccept(ctx, conn, listener)
 					h.HandleData(ctx, conn, []byte("pending"))
 					h.HandleWritten(ctx, conn, 1)
@@ -195,7 +259,6 @@ func TestProtocolPolicyStop(t *testing.T) {
 				}
 			})
 			mux.OnClose(func(context.Context, int32) { closed = true })
-			rt = policyRuntime(t, p, mux, true)
 			lifetimeClient(t, rt)
 			pollLifetimeUntil(t, rt, func() bool { return peer != nil })
 			e, live := rt.Endpoint(conn)

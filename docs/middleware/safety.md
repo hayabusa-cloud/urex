@@ -36,7 +36,9 @@ A runtime-bound mux stops forwarding the current accept, connect, data, or writt
 
 When two paths reach the same registered effect or session handler, it starts one protocol per connection. If a buffered path revisits A after B arrives, A keeps its original protocol. Middleware forwards each live accept, even if a session finishes immediately or its guard rejects it. Install separate instances for independent protocols. Route data to each protocol once per intended input. Two data deliveries remain two inputs.
 
-`mux.OnAccept(h.HandleAccept)` registers only the callback. If you constructed `h` with the same runtime and the callback already started a protocol, `mux.Handle(h)` preserves its pending operation on the live connection. A session keeps its original peer.
+`mux.OnAccept(h.HandleAccept)` registers only the callback. If `h` already uses the same runtime as `mux`, it checks that the connection is live before calling the protocol factory. Registering `h` later with `mux.Handle(h)` preserves the pending operation and the original session peer while that connection stays live.
+
+If `h` starts a protocol without a runtime, the first runtime binding ends that protocol and discards its pending operation. The next live accept starts a new protocol. [Registration tests](../../protocol_reentry_test.go)
 
 Effect and session handlers and their middleware start a protocol in two steps. The factory returns a computation, then `kont.Reify` runs it to the first operation or return. If the factory closes the connection, a runtime-bound handler skips the computation. If the computation closes it, the handler discards any yielded operation before calling its guard.
 

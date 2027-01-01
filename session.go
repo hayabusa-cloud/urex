@@ -64,7 +64,7 @@ type SessionWaker interface {
 // When installed in a Runtime, remaining session state is discarded after the
 // root Disconnect callback returns, even if a wrapper suppressed delivery.
 // Standalone use must deliver each accept once and call HandleDisconnect
-// or HandleStop for cleanup.
+// or HandleStop for cleanup. First binding ends any standalone sessions.
 // The option list is copied now and applied to each fresh handler.
 func SessionMiddleware(protocol func(conn Conn, peer *sess.Endpoint) kont.Eff[struct{}], opts ...SessionMwOption) Middleware {
 	opts = slices.Clone(opts)
@@ -176,13 +176,6 @@ func sessionCleanup(sessions map[Conn]*sessionState, conn Conn) {
 	}
 }
 
-// sessionShutdown discards all active sessions during shutdown.
-func sessionShutdown(sessions map[Conn]*sessionState) {
-	for conn := range sessions {
-		sessionCleanup(sessions, conn)
-	}
-}
-
 type sessionHandler struct {
 	delegatingHandler
 	rt       *protocolRuntime
@@ -284,7 +277,7 @@ func (h *sessionHandler) finalizeDisconnect(conn Conn) {
 }
 
 func (h *sessionHandler) HandleStop(ctx context.Context) {
-	sessionShutdown(h.sessions)
+	discardProtocols(h.sessions)
 	h.next.HandleStop(ctx)
 }
 
@@ -344,7 +337,8 @@ func WithSessionGuardExpr(req ConnReqExpr) SessionOption {
 // NewSessionHandler creates a handler that runs the given session-typed
 // protocol for each accepted connection. If rt is nil during setup,
 // [NewRuntime] binds the handler automatically when the final handler graph
-// is installed.
+// is installed. First binding ends any standalone sessions. Passing rt
+// preserves live sessions on registration with rt.
 func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime) kont.Eff[struct{}], opts ...SessionOption) *SessionHandler {
 	h := &SessionHandler{
 		guard:    cove.True[ConnContext](),
@@ -444,7 +438,7 @@ func (h *SessionHandler) HandleClose(ctx context.Context, fd int32) {}
 
 // HandleStop discards all active sessions.
 func (h *SessionHandler) HandleStop(ctx context.Context) {
-	sessionShutdown(h.sessions)
+	discardProtocols(h.sessions)
 }
 
 // ConnCtx returns the ambient [ConnContext] for a connection managed by
