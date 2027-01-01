@@ -87,6 +87,8 @@ type connCont struct {
 	pendingDataBytes int
 }
 
+func (cc *connCont) protocolAdmission() *connSendState { return cc.admission }
+
 func waitingFor[O kont.Op[O, R], R kont.Resumed](cc *connCont) bool {
 	if cc == nil {
 		return false
@@ -141,7 +143,7 @@ func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}]
 	return h
 }
 
-func (h *EffHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
+func (h *EffHandler) bindRuntime(rt *Runtime) { h.rt.bind(rt, h.conns) }
 func (h *EffHandler) runtimeOwner() (*Runtime, bool) {
 	if h == nil || h.rt == nil {
 		return nil, false

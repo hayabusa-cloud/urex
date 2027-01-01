@@ -80,6 +80,49 @@ func TestBufferedAcceptAcrossLiveConnections(t *testing.T) {
 	}
 }
 
+func TestBufferedAcceptAfterProtocolRegistration(t *testing.T) {
+	direct, target := new(urex.ServeMux), new(urex.ServeMux)
+	var flush func()
+	buffered := urex.AcceptMiddleware(func(next urex.Handler) func(context.Context, urex.Conn, urex.Listener) {
+		return func(ctx context.Context, c urex.Conn, l urex.Listener) {
+			flush = func() { next.HandleAccept(ctx, c, l) }
+		}
+	})(target)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(direct, buffered))
+	var conn urex.Conn
+	var first *sess.Endpoint
+	var sessions, effects int
+	role := urex.NewSessionHandler(rt, func(c urex.Conn, peer *sess.Endpoint, _ *urex.Runtime) kont.Eff[struct{}] {
+		sessions++
+		if first == nil {
+			conn, first = c, peer
+		}
+		return sess.RecvBind(func(int) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	effect := urex.NewEffHandler(rt, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+		effects++
+		return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	// Only the callbacks are registered when the two protocols park.
+	direct.OnAccept(role.HandleAccept)
+	direct.OnAccept(effect.HandleAccept)
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return flush != nil })
+	if _, ok := effect.ConnCtx(conn); !ok || !role.WakeSession(t.Context(), conn, first) {
+		t.Fatal("expected both protocols to be waiting before registration")
+	}
+
+	target.Handle(role)
+	target.Handle(effect)
+	flush()
+	if sessions != 1 || effects != 1 {
+		t.Errorf("session starts=%d effect starts=%d, want one each", sessions, effects)
+	}
+	if !role.WakeSession(t.Context(), conn, first) {
+		t.Error("buffered accept replaced the original session peer")
+	}
+}
+
 func TestProtocolPolicyStop(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

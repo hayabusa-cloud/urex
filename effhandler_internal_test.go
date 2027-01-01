@@ -495,6 +495,36 @@ func TestEffHandlerDisconnectPreservesCloseWait(t *testing.T) {
 	}
 }
 
+func TestEffHandlerRegistrationAfterDescriptorReuse(t *testing.T) {
+	const conn Conn = 7
+	ctx := t.Context()
+	mux := new(ServeMux)
+	rt := protocolReuseRuntime(mux, conn)
+	starts := 0
+	h := NewEffHandler(rt, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		starts++
+		if starts == 1 {
+			return PerformClose(c)
+		}
+		return RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	defer h.HandleStop(ctx)
+	h.HandleAccept(ctx, conn, 7)
+	h.HandleDisconnect(ctx, conn)
+	if !waitingFor[CloseConnOp](h.conns[conn]) || rt.sends[conn] != nil {
+		t.Fatal("expected a close wait for the retired connection")
+	}
+
+	// The descriptor is reused before the old close reaches the handler.
+	rt.openConn(conn)
+	mux.Handle(h)
+	mux.HandleClose(ctx, int32(conn))
+	mux.HandleAccept(ctx, conn, 8)
+	if cc, ok := h.ConnCtx(conn); !ok || cc.Listener != 8 || starts != 2 {
+		t.Fatalf("starts=%d context=%v active=%t, want the replacement active", starts, cc, ok)
+	}
+}
+
 func TestEffHandlerResumeGuardFailureReportsAndDiscards(t *testing.T) {
 	rec := &sessionErrorRecorder{}
 	rt := withTestSendStorage(&Runtime{

@@ -111,6 +111,8 @@ type sessionState struct {
 
 type sessionDispatch = protocolTurn[sessionState]
 
+func (ss *sessionState) protocolAdmission() *connSendState { return ss.admission }
+
 func (ss *sessionState) start(turn sessionDispatch, listener Listener, protocol kont.Eff[struct{}]) {
 	// The factory has returned. It may have closed conn before Reify
 	// can run the first part of the protocol.
@@ -268,7 +270,7 @@ func (h *sessionHandler) advanceSession(conn Conn, progress bool) bool {
 	return true
 }
 
-func (h *sessionHandler) bindRuntime(rt *Runtime)        { h.rt.bindRuntime(rt) }
+func (h *sessionHandler) bindRuntime(rt *Runtime)        { h.rt.bind(rt, h.sessions) }
 func (h *sessionHandler) runtimeOwner() (*Runtime, bool) { return h.rt.get(), true }
 
 func (h *sessionHandler) HandleDisconnect(ctx context.Context, conn Conn) {
@@ -354,7 +356,7 @@ func NewSessionHandler(rt *Runtime, protocol func(Conn, *sess.Endpoint, *Runtime
 	return h
 }
 
-func (h *SessionHandler) bindRuntime(rt *Runtime) { h.rt.bindRuntime(rt) }
+func (h *SessionHandler) bindRuntime(rt *Runtime) { h.rt.bind(rt, h.sessions) }
 func (h *SessionHandler) runtimeOwner() (*Runtime, bool) {
 	if h == nil || h.rt == nil {
 		return nil, false

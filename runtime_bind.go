@@ -139,11 +139,27 @@ type protocolRuntime struct {
 	visits acceptVisits // nil until registered with the runtime graph
 }
 
-func (p *protocolRuntime) bindRuntime(rt *Runtime) {
-	if p != nil {
+type protocolRole interface {
+	*connCont | *sessionState
+	protocolAdmission() *connSendState
+}
+
+func (p *protocolRuntime) bind[T protocolRole](rt *Runtime, roles map[Conn]T) {
+	if p == nil || p.visits != nil {
+		return
+	}
+	p.visits = make(acceptVisits, len(roles))
+	if p.rt == nil {
 		p.rt = rt
-		if p.visits == nil {
-			p.visits = make(acceptVisits)
+		return
+	}
+	// OnAccept can start a role before Handle registers the receiver.
+	// A nil entry is running. A parked close may belong to an older
+	// connection that used the same descriptor.
+	for conn, role := range roles {
+		admission := connAdmission(rt, conn)
+		if admission != nil && admission.live() && (role == nil || role.protocolAdmission() == admission) {
+			p.visits[conn] = struct{}{}
 		}
 	}
 }
