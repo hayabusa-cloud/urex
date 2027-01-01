@@ -130,7 +130,8 @@ func WithEffPendingDataLimit(maxBytes int) EffOption {
 // computation for each accepted connection. The protocol is a kont.Eff
 // that describes the connection lifecycle using algebraic effects. If rt is
 // nil during setup, [NewRuntime] binds the handler automatically when the
-// final handler graph is installed.
+// final handler graph is installed. First binding ends any standalone
+// protocols. Passing rt preserves live protocols on registration with rt.
 func NewEffHandler(rt *Runtime, protocol func(Conn, *Runtime) kont.Eff[struct{}], opts ...EffOption) *EffHandler {
 	h := &EffHandler{
 		guard:               cove.True[ConnContext](),
@@ -198,11 +199,7 @@ func (h *EffHandler) accept(ctx context.Context, conn Conn, listener Listener) b
 		closeConnAdmission(ctx, turn.rt, conn, turn.admission)
 		return true
 	}
-	cc := &connCont{sv: sv, admission: turn.admission}
-	h.stepEffects(ctx, cc)
-	if cc.sv.Completed() {
-		closeConnAdmission(ctx, turn.rt, conn, turn.admission)
-	}
+	h.stepEffects(ctx, &connCont{sv: sv, admission: turn.admission})
 	return true
 }
 
@@ -221,7 +218,7 @@ func (h *EffHandler) data(ctx context.Context, conn Conn, data []byte) bool {
 	receiving := waitingFor[RecvDataOp](cc)
 	if !receiving || len(cc.pendingData) != 0 {
 		if !h.queuePendingData(cc, data) {
-			h.abort(ctx, cc, ErrEffPendingDataFull, conn, true)
+			h.abort(ctx, cc, ErrEffPendingDataFull)
 			return true
 		}
 		if !receiving {
@@ -268,24 +265,19 @@ func (h *EffHandler) HandleClose(ctx context.Context, fd int32) {
 	if v.Completed() {
 		return
 	}
-	h.clearWait(cc)
-	_, cc.sv = v.Resume(struct{}{})
-	h.clearPendingData(cc)
-	if !cc.sv.Completed() {
+	h.discard(cc)
+	_, next := v.Resume(struct{}{})
+	if !next.Completed() {
 		// The old admission has retired. Do not dispatch a successor effect
 		// through a descriptor that may already belong to another connection.
-		h.abort(ctx, cc, ErrClosed, 0, false)
-	} else {
-		cc.sv = ConnSuspensionView{}
+		next.Discard()
+		h.reportError(ctx, ErrClosed)
 	}
 }
 
 // HandleStop discards all suspended protocols and clears internal state.
 func (h *EffHandler) HandleStop(ctx context.Context) {
-	for _, cc := range h.conns {
-		h.discard(cc)
-	}
-	clear(h.conns)
+	discardProtocols(h.conns)
 }
 
 // An effect write is offered to the entire handler graph. Its queue slot
@@ -332,7 +324,7 @@ func (h *EffHandler) written(ctx context.Context, conn Conn, n int) bool {
 	}
 	if cc.waitReceipt != 0 {
 		rt := h.runtime()
-		if rt == nil || !rt.writtenCompletion.matches(h, cc) {
+		if !rt.writtenCompletion.matches(h, cc) {
 			return true
 		}
 		// Consume the offer before a guard or continuation can run.
@@ -356,35 +348,29 @@ func (h *EffHandler) park(cc *connCont, receipt sendReceipt) {
 }
 
 func (h *EffHandler) discard(cc *connCont) {
-	if cc == nil {
-		return
-	}
 	h.clearWait(cc)
-	h.clearPendingData(cc)
+	cc.discard()
+}
+
+func (cc *connCont) discard() {
 	if !cc.sv.Completed() {
 		cc.sv.Discard()
-		cc.sv = ConnSuspensionView{}
 	}
+	*cc = connCont{}
 }
 
 func (h *EffHandler) reportError(ctx context.Context, err error) {
-	rt := h.runtime()
-	if err == nil || rt == nil {
-		return
+	if rt := h.runtime(); rt != nil {
+		rt.handler.HandleError(ctx, err)
 	}
-	rt.handler.HandleError(ctx, err)
 }
 
-func (h *EffHandler) abort(ctx context.Context, cc *connCont, err error, conn Conn, shouldClose bool) {
-	var admission *connSendState
-	if cc != nil {
-		admission = cc.admission
-	}
+// Retire the wait before the error callback can reenter the handler.
+func (h *EffHandler) abort(ctx context.Context, cc *connCont, err error) {
+	conn, admission := cc.sv.Ask().Conn, cc.admission
 	h.discard(cc)
 	h.reportError(ctx, err)
-	if shouldClose {
-		closeConnAdmission(ctx, h.runtime(), conn, admission)
-	}
+	closeConnAdmission(ctx, h.runtime(), conn, admission)
 }
 
 func (h *EffHandler) continues(cc *connCont) bool {
@@ -420,7 +406,7 @@ func (h *EffHandler) takeGuarded(ctx context.Context, cc *connCont) (ConnSuspens
 	}
 	if !allowed {
 		v.Discard()
-		h.abort(ctx, cc, &GuardViolation{Conn: conn, Failed: "eff guard"}, conn, true)
+		h.abort(ctx, cc, &GuardViolation{Conn: conn, Failed: "eff guard"})
 		return ConnSuspensionView{}, true
 	}
 	return v, true
@@ -449,17 +435,17 @@ func (h *EffHandler) resumeAndDrain(ctx context.Context, cc *connCont, value kon
 			h.discard(cc)
 			return false
 		}
-		h.clearWait(cc)
 		if cc.sv.Completed() {
-			h.clearPendingData(cc)
-			cc.sv = ConnSuspensionView{}
-		} else {
-			h.stepEffects(ctx, cc)
-		}
-		if cc.sv.Completed() {
-			closeConnAdmission(ctx, h.runtime(), conn, cc.admission)
+			admission := cc.admission
+			h.discard(cc)
+			closeConnAdmission(ctx, h.runtime(), conn, admission)
 			return true
 		}
+		h.clearWait(cc)
+		if !h.continues(cc) {
+			return false
+		}
+		h.stepEffects(ctx, cc)
 		if len(cc.pendingData) == 0 || !waitingFor[RecvDataOp](cc) {
 			return true
 		}
@@ -495,18 +481,9 @@ func (cc *connCont) takePendingData() []byte {
 	return data
 }
 
-func (h *EffHandler) clearPendingData(cc *connCont) {
-	clear(cc.pendingData)
-	cc.pendingData = nil
-	cc.pendingDataBytes = 0
-}
-
-// stepEffects dispatches one operation. It either arms the next wait or
-// aborts the protocol. Only a receive can consume queued input immediately.
+// stepEffects dispatches one pending operation on a live connection.
+// Only a receive can consume queued input immediately.
 func (h *EffHandler) stepEffects(ctx context.Context, cc *connCont) {
-	if cc.sv.Completed() || !h.continues(cc) {
-		return
-	}
 	switch op := cc.sv.Op().(type) {
 	case SendDataOp:
 		h.dispatchSendData(ctx, cc, op)
@@ -517,11 +494,11 @@ func (h *EffHandler) stepEffects(ctx context.Context, cc *connCont) {
 	case kont.Throw[ProtocolError]:
 		pe := op.Err
 		if h.checkConnAffinity(ctx, cc, pe.Conn) {
-			h.abort(ctx, cc, &pe, pe.Conn, true)
+			h.abort(ctx, cc, &pe)
 		}
 	default:
 		// Connection-scoped handlers cannot acquire other connections.
-		h.abort(ctx, cc, ErrUnsupportedEffect, cc.sv.Ask().Conn, true)
+		h.abort(ctx, cc, ErrUnsupportedEffect)
 	}
 }
 
@@ -531,7 +508,7 @@ func (h *EffHandler) dispatchSendData(ctx context.Context, cc *connCont, op Send
 	}
 	rt := h.runtime()
 	if rt == nil {
-		h.abort(ctx, cc, ErrNotStarted, 0, false)
+		h.discard(cc)
 		return
 	}
 	receipt, err, reported := rt.send(op.Conn, op.Data, h)
@@ -539,7 +516,7 @@ func (h *EffHandler) dispatchSendData(ctx context.Context, cc *connCont, op Send
 		if reported {
 			h.discard(cc)
 		} else {
-			h.abort(ctx, cc, err, op.Conn, true)
+			h.abort(ctx, cc, err)
 		}
 		return
 	}
@@ -559,28 +536,23 @@ func (h *EffHandler) dispatchCloseConn(ctx context.Context, cc *connCont, op Clo
 	}
 	rt := h.runtime()
 	if rt == nil {
-		h.abort(ctx, cc, ErrNotStarted, 0, false)
+		h.discard(cc)
 		return
 	}
 	h.park(cc, 0)
 	if err := rt.Close(op.Conn); err != nil {
-		if h.conns[op.Conn] != cc {
-			h.reportError(ctx, err)
-			return
+		if h.conns[op.Conn] == cc {
+			h.discard(cc)
 		}
-		h.abort(ctx, cc, err, op.Conn, false)
+		h.reportError(ctx, err)
 	}
 }
 
 func (h *EffHandler) checkConnAffinity(ctx context.Context, cc *connCont, target Conn) bool {
-	if cc != nil && target == cc.sv.Ask().Conn {
+	if target == cc.sv.Ask().Conn {
 		return true
 	}
-	ambient := Conn(0)
-	if cc != nil {
-		ambient = cc.sv.Ask().Conn
-	}
-	h.abort(ctx, cc, ErrConnectionAffinity, ambient, true)
+	h.abort(ctx, cc, ErrConnectionAffinity)
 	return false
 }
 
@@ -591,7 +563,7 @@ func (h *EffHandler) checkConnAffinity(ctx context.Context, cc *connCont, target
 // Suppressing an effect write completion on every path ends the protocol
 // and closes the original connection after written delivery.
 // If rt is nil during setup, [NewRuntime] binds the middleware automatically
-// when the final handler graph is installed.
+// when the final handler graph is installed. Binding follows [NewEffHandler].
 // If this connection retires or HandleStop runs during the factory, the
 // middleware skips the computation and the downstream accept. Calling
 // [Runtime.Stop] during dispatch defers teardown. If a continuation retires

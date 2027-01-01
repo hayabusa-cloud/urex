@@ -142,22 +142,34 @@ type protocolRuntime struct {
 type protocolRole interface {
 	*connCont | *sessionState
 	protocolAdmission() *connSendState
+	discard()
+}
+
+// Running turns own their detached suspensions and observe removal on return.
+func discardProtocols[T protocolRole](roles map[Conn]T) {
+	for _, role := range roles {
+		if role != nil {
+			role.discard()
+		}
+	}
+	clear(roles)
 }
 
 func (p *protocolRuntime) bind[T protocolRole](rt *Runtime, roles map[Conn]T) {
-	if p == nil || p.visits != nil {
+	if p.visits != nil {
 		return
+	}
+	if p.rt == nil {
+		// Standalone roles have no admission on the new runtime.
+		discardProtocols(roles)
+		p.rt = rt
 	}
 	p.visits = make(acceptVisits, len(roles))
-	if p.rt == nil {
-		p.rt = rt
-		return
-	}
 	// OnAccept can start a role before Handle registers the receiver.
 	// A nil entry is running. A parked close may belong to an older
 	// connection that used the same descriptor.
 	for conn, role := range roles {
-		admission := connAdmission(rt, conn)
+		admission := rt.sends[conn]
 		if admission != nil && admission.live() && (role == nil || role.protocolAdmission() == admission) {
 			p.visits[conn] = struct{}{}
 		}
@@ -207,10 +219,9 @@ const (
 )
 
 func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTurn[T], protocolAccept) {
-	rt := p.get()
-	admission := connAdmission(rt, conn)
+	admission := connAdmission(p.rt, conn)
 	// A direct callback can reach the factory before graph registration.
-	if rt != nil && (admission == nil || !admission.live()) {
+	if p.rt != nil && (admission == nil || !admission.live()) {
 		return protocolTurn[T]{}, ignoreAccept
 	}
 	if p.visits != nil {
@@ -220,7 +231,7 @@ func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTu
 	} else if _, exists := roles[conn]; exists {
 		return protocolTurn[T]{}, repeatAccept
 	}
-	return enterProtocol(rt, conn, roles, admission), startProtocol
+	return enterProtocol(p.rt, conn, roles, admission), startProtocol
 }
 
 func enterProtocol[T any](rt *Runtime, conn Conn, roles map[Conn]*T, admission *connSendState) protocolTurn[T] {
@@ -545,13 +556,8 @@ func connAdmission(rt *Runtime, conn Conn) *connSendState {
 }
 
 func connDispatchContinues(rt *Runtime, conn Conn, admission *connSendState) bool {
-	if rt == nil {
-		return true
-	}
-	// beginClose removes the open entry before marking conn closing.
-	// Send storage can outlive that entry until outstanding I/O settles.
-	_, open := rt.connBufs[conn]
-	return open && rt.sends[conn] == admission && protocolInputLive(admission)
+	// beginClose retires the admission before invoking callbacks.
+	return rt == nil || admission != nil && rt.sends[conn] == admission && admission.live()
 }
 
 func closeConnAdmission(ctx context.Context, rt *Runtime, conn Conn, admission *connSendState) {

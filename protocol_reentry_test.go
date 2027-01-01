@@ -123,6 +123,59 @@ func TestBufferedAcceptAfterProtocolRegistration(t *testing.T) {
 	}
 }
 
+func TestEffHandlerBindsBetweenAcceptPaths(t *testing.T) {
+	direct, target := new(urex.ServeMux), new(urex.ServeMux)
+	var h *urex.EffHandler
+	var lastOwner *urex.Runtime
+	h = urex.NewEffHandler(nil, func(c urex.Conn, owner *urex.Runtime) kont.Eff[struct{}] {
+		lastOwner = owner
+		if owner == nil {
+			target.Handle(h)
+		}
+		return urex.PerformClose(c)
+	})
+	// The direct call starts unbound. Only the second path owns the connection.
+	direct.OnAccept(h.HandleAccept)
+	app := new(urex.CountingHandler)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(direct, target, app))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return app.Disconnected == 1 })
+	if lastOwner != rt {
+		t.Fatal("standalone accept closed the connection before runtime dispatch")
+	}
+}
+
+func TestProtocolBindingRetiresStandaloneRoles(t *testing.T) {
+	direct, target := new(urex.ServeMux), new(urex.ServeMux)
+	effect := urex.NewEffHandler(nil, func(c urex.Conn, _ *urex.Runtime) kont.Eff[struct{}] {
+		return urex.RecvBind(c, func([]byte) kont.Eff[struct{}] { return kont.Pure(struct{}{}) })
+	})
+	var balance credits
+	var role *urex.SessionHandler
+	role = urex.NewSessionHandler(nil, func(c urex.Conn, _ *sess.Endpoint, owner *urex.Runtime) kont.Eff[struct{}] {
+		spend := urex.AwaitTransition(&balance, 1, func(urex.ConnView[int]) cove.Decision {
+			if owner == nil {
+				// Binding ends both the parked receive and this decision.
+				target.Handle(urex.CombineHandlers(effect, role))
+				if _, ok := effect.ConnCtx(c); ok {
+					t.Error("runtime inherited a standalone receive")
+				}
+			}
+			return cove.Permit
+		})
+		return kont.Then(spend, kont.Pure(struct{}{}))
+	})
+	direct.OnAccept(effect.HandleAccept)
+	direct.OnAccept(role.HandleAccept)
+	app := new(urex.CountingHandler)
+	rt := newLifetimeRuntime(t, urex.CombineHandlers(direct, target, app))
+	lifetimeClient(t, rt)
+	pollLifetimeUntil(t, rt, func() bool { return app.Disconnected == 1 })
+	if balance != 1 {
+		t.Fatalf("balance = %d, want one update from the runtime session", balance)
+	}
+}
+
 func TestProtocolPolicyStop(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

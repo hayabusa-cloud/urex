@@ -27,6 +27,8 @@ The [connection table](../../runtime_bind.go) records who owns the next operatio
 
 On first registration, a runner constructed with this runtime marks the live connections it already serves. A parked operation must belong to the current admission. A pending close for an earlier connection on the same descriptor leaves the replacement unmarked.
 
+A runner constructed without a runtime ends its standalone roles when it binds. The runner discards parked waits and removes running entries. A [decision that registers its own handler](../../protocol_reentry_test.go) therefore loses permission to publish. The first runtime accept starts a fresh role.
+
 The [effect runner](../../effhandler.go) takes the suspension out of the view before checking its guard. A nested callback can read the context or queue input, but `step.Match` finds no available operation. The runner checks that the same record remains after the guard and after resumption. [Reply tests](../../effhandler_internal_test.go)
 
 A nested `HandleDisconnect` for this connection or `HandleStop` removes the running entry. Calling `Runtime.Stop` during dispatch records a shutdown request and leaves the current turn in control.
