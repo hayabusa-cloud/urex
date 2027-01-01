@@ -136,7 +136,6 @@ func TestProtocolPolicyStop(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var rt *urex.Runtime
 			var conn urex.Conn
 			var peer *sess.Endpoint
 			var balance credits
@@ -172,6 +171,18 @@ func TestProtocolPolicyStop(t *testing.T) {
 			mux.OnAccept(func(_ context.Context, _ urex.Conn, l urex.Listener) { listener = l })
 			mux.HandleAny(session)
 			mux.HandleAny(effect)
+			rt := policyRuntime(t, p, mux, true)
+
+			// These receivers have the runtime but only see their first
+			// accept when the error callback flushes it.
+			directEffect := urex.NewEffHandler(rt, func(urex.Conn, *urex.Runtime) kont.Eff[struct{}] {
+				t.Error("started an effect after policy stop")
+				return kont.Pure(struct{}{})
+			})
+			directSession := urex.NewSessionHandler(rt, func(urex.Conn, *sess.Endpoint, *urex.Runtime) kont.Eff[struct{}] {
+				t.Error("started a session after policy stop")
+				return kont.Pure(struct{}{})
+			})
 			mux.OnError(func(ctx context.Context, cause error) {
 				if cause != tc.cause {
 					t.Errorf("unexpected error %v", cause)
@@ -185,7 +196,7 @@ func TestProtocolPolicyStop(t *testing.T) {
 					t.Error("woke a stopped session")
 				}
 				// A wrapper can flush buffered callbacks during notification.
-				for _, h := range []urex.Handler{session, effect} {
+				for _, h := range []urex.Handler{session, effect, directEffect, directSession} {
 					h.HandleAccept(ctx, conn, listener)
 					h.HandleData(ctx, conn, []byte("pending"))
 					h.HandleWritten(ctx, conn, 1)
@@ -195,7 +206,6 @@ func TestProtocolPolicyStop(t *testing.T) {
 				}
 			})
 			mux.OnClose(func(context.Context, int32) { closed = true })
-			rt = policyRuntime(t, p, mux, true)
 			lifetimeClient(t, rt)
 			pollLifetimeUntil(t, rt, func() bool { return peer != nil })
 			e, live := rt.Endpoint(conn)

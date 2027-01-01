@@ -209,10 +209,11 @@ const (
 func (p *protocolRuntime) begin[T any](conn Conn, roles map[Conn]*T) (protocolTurn[T], protocolAccept) {
 	rt := p.get()
 	admission := connAdmission(rt, conn)
+	// A direct callback can reach the factory before graph registration.
+	if rt != nil && (admission == nil || !admission.live()) {
+		return protocolTurn[T]{}, ignoreAccept
+	}
 	if p.visits != nil {
-		if admission == nil || !admission.live() {
-			return protocolTurn[T]{}, ignoreAccept
-		}
 		if !p.visits.first(conn) {
 			return protocolTurn[T]{}, repeatAccept
 		}
