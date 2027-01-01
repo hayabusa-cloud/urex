@@ -14,7 +14,10 @@ import (
 	"code.hybscloud.com/cove/expr"
 	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/kont"
+	"code.hybscloud.com/sock"
+	"code.hybscloud.com/takt"
 	"code.hybscloud.com/uring"
+	"code.hybscloud.com/zcall"
 )
 
 func exhaustExtSQEs(t *testing.T, rt *Runtime) {
@@ -492,6 +495,96 @@ func TestEffHandlerDisconnectPreservesCloseWait(t *testing.T) {
 	}
 	if !waitingFor[CloseConnOp](cc) || cc.sv.Ask().Conn != conn {
 		t.Fatalf("close wait state = %#v, want live close for conn %d", cc, conn)
+	}
+}
+
+func TestEffHandlerCloseErrorBeforeCompletion(t *testing.T) {
+	ctx := t.Context()
+	mux := new(ServeMux)
+	rt := newInternalTestRuntime(t, mux)
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := sock.UnixSocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[1].Close()
+	conn := Conn(pair[0].FD().Raw())
+	// Arm the read before delivering accept so closing must cancel it.
+	rt.openConn(conn)
+	if err := rt.startRecv(conn, rt.sends[conn]); err != nil {
+		t.Fatal(err)
+	}
+
+	h := NewEffHandler(rt, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return kont.Bind(PerformClose(c), func(struct{}) kont.Eff[struct{}] {
+			t.Error("late close resumed the failed operation")
+			return kont.Pure(struct{}{})
+		})
+	})
+	mux.Handle(h)
+	var wait *kont.Suspension[struct{}]
+	rt.cancelStarter = func(takt.Token) (takt.Token, error) {
+		rt.cancelStarter = nil // Allow Poll to retire the outstanding read.
+		wait = h.conns[conn].sv.Extract()
+		return 0, zcall.EIO
+	}
+	reports := 0
+	mux.OnError(func(_ context.Context, err error) {
+		reports++
+		if err != zcall.EIO {
+			t.Errorf("unexpected close error %v", err)
+			return
+		}
+		if _, ok := h.ConnCtx(conn); ok || wait.TryDiscard() {
+			t.Error("close wait still live during error notification")
+		}
+	})
+	var closed bool
+	mux.OnClose(func(context.Context, int32) { closed = true })
+	mux.HandleAccept(ctx, conn, 7)
+	pollNativeUntil(t, rt, func() bool { return closed })
+	if reports != 1 {
+		t.Fatalf("close errors = %d, want 1", reports)
+	}
+}
+
+func TestEffHandlerCloseErrorAfterDescriptorReuse(t *testing.T) {
+	const conn Conn = 7
+	ctx := t.Context()
+	mux := new(ServeMux)
+	rt := newDispatchRuntimeForTest(mux, conn)
+	completions := 0
+	h := NewEffHandler(rt, func(c Conn, _ *Runtime) kont.Eff[struct{}] {
+		return kont.Then(PerformRecv(c), kont.Bind(PerformClose(c), func(struct{}) kont.Eff[struct{}] {
+			completions++
+			return kont.Pure(struct{}{})
+		}))
+	})
+	defer h.HandleStop(ctx)
+	mux.Handle(h)
+	rec := new(sessionErrorRecorder)
+	mux.OnError(rec.HandleError)
+	// Close can deliver the callback before returning its error.
+	rt.closeStarter = func(c Conn) error {
+		delete(rt.closing, c)
+		delete(rt.sends, c)
+		mux.HandleClose(ctx, int32(c))
+		if completions != 1 {
+			t.Errorf("close completions before reuse = %d, want 1", completions)
+		}
+		rt.openConn(c)
+		mux.HandleAccept(ctx, c, 8)
+		return zcall.EIO
+	}
+	mux.HandleAccept(ctx, conn, 7)
+	mux.HandleData(ctx, conn, []byte("x"))
+	if len(rec.errors) != 1 || rec.errors[0] != zcall.EIO {
+		t.Fatalf("close errors = %v, want one EIO", rec.errors)
+	}
+	if cc, ok := h.ConnCtx(conn); !ok || cc.Listener != 8 {
+		t.Fatal("close error lost the replacement receive")
 	}
 }
 
